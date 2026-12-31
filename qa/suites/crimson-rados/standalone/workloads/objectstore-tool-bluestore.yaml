@@ -1,0 +1,16 @@
+roles:
+- - mon.a
+  - mgr.x
+  - osd.0
+  - client.0
+openstack:
+  - volumes: # attached to each instance
+      count: 1
+      size: 10 # GB
+tasks:
+- install:
+- workunit:
+    basedir: qa/standalone
+    clients:
+      all:
+        - crimson/objectstore-tool-bluestore.sh
