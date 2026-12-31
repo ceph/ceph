@@ -3,6 +3,7 @@
 
 #include <fmt/ranges.h>
 
+#include "crimson/common/coroutine.h"
 #include "crimson/common/log.h"
 #include "crimson/osd/pg.h"
 #include "crimson/osd/osd_operations/scrub_events.h"
@@ -25,6 +26,9 @@ void PGScrubber::on_primary_active_clean()
 {
   LOG_PREFIX(PGScrubber::on_primary_active_clean);
   DEBUGDPP("", pg);
+  if (pg.get_info().last_complete > last_applied_durable) {
+    last_applied_durable = pg.get_info().last_complete;
+  }
   handle_event(events::primary_activate_t{});
 }
 
@@ -32,6 +36,9 @@ void PGScrubber::on_replica_activate()
 {
   LOG_PREFIX(PGScrubber::on_replica_activate);
   DEBUGDPP("", pg);
+  if (pg.get_info().last_complete > last_applied_durable) {
+    last_applied_durable = pg.get_info().last_complete;
+  }
   handle_event(events::replica_activate_t{});
 }
 
@@ -44,16 +51,55 @@ void PGScrubber::on_interval_change()
    * released on the other side) */
   handle_event(events::reset_t{});
   waiting_for_update = std::nullopt;
+  pending_writes.clear();
   ceph_assert(!blocked);
+  // m_inflight_writes is not cleared here: each registration is owned by a
+  // client request, which is interrupted now, and removes it on its way out.
+  m_inflight_writes_cv.broadcast();
+  if (pg.get_info().last_complete > last_applied_durable) {
+    last_applied_durable = pg.get_info().last_complete;
+  }
+}
+
+void PGScrubber::on_rep_op_submitted(eversion_t v)
+{
+  if (v != eversion_t{}) {
+    pending_writes.insert(v);
+  }
 }
 
 void PGScrubber::on_log_update(eversion_t v)
 {
-  LOG_PREFIX(PGScrubber::on_interval_change);
-  if (waiting_for_update && v >= *waiting_for_update) {
-    DEBUGDPP("waiting_for_update: {}, v: {}", pg, *waiting_for_update, v);
-    handle_event(await_update_complete_t{});
-    waiting_for_update = std::nullopt;
+  LOG_PREFIX(PGScrubber::on_log_update);
+  pending_writes.erase(v);
+  if (v > last_applied_durable) {
+    last_applied_durable = v;
+  }
+  if (pg.get_info().last_complete > last_applied_durable) {
+    last_applied_durable = pg.get_info().last_complete;
+  }
+  // Wake the waiting scrub scan if all of the following hold:
+  //  1. a scrub is waiting for a version to become durable,
+  //  2. last_applied_durable has reached that version (the highest-versioned
+  //     write committing first may have already advanced it), and
+  //  3. there are no in-flight writes with version <= waiting_for_update.
+  //
+  // We must check condition (3) regardless of whether 'v' itself equals or
+  // exceeds waiting_for_update.  In a multi-shard Crimson OSD, transactions
+  // can commit out of version order: a later-versioned write (V+N) commits
+  // first, advancing last_applied_durable past waiting_for_update(V) and
+  // leaving V still in pending_writes.  When V finally commits, 'v < V+N'
+  // so the old "v >= *waiting_for_update" guard was false and the scan
+  // would never wake.  Checking only last_applied_durable + pending_writes
+  // is correct in both orderings.
+  if (waiting_for_update &&
+      *waiting_for_update <= last_applied_durable) {
+    auto it = pending_writes.begin();
+    if (it == pending_writes.end() || *it > *waiting_for_update) {
+      DEBUGDPP("waiting_for_update: {}, v: {}", pg, *waiting_for_update, v);
+      handle_event(await_update_complete_t{});
+      waiting_for_update = std::nullopt;
+    }
   }
 }
 
@@ -72,7 +118,7 @@ void PGScrubber::handle_scrub_message(Message &_m)
     MOSDRepScrub &m = *static_cast<MOSDRepScrub*>(&_m);
     DEBUGDPP("MOSDRepScrub: {}", pg, m);
     handle_event(events::replica_scan_t{
-	m.start, m.end, m.scrub_from, m.deep
+ m.start, m.end, m.scrub_to, m.deep
       });
     break;
   }
@@ -99,19 +145,75 @@ void PGScrubber::handle_op_stats(
   handle_event(events::op_stats_t{on_object, delta_stats});
 }
 
-PGScrubber::ifut<> PGScrubber::wait_scrub(
-  PGScrubber::BlockingEvent::TriggerI&& trigger,
-  const hobject_t &hoid)
+void write_admission_t::release()
 {
-  LOG_PREFIX(PGScrubber::wait_scrub);
+  if (!scrubber) {
+    return;
+  }
+  auto &writes = scrubber->m_inflight_writes;
+  writes.erase(writes.iterator_to(*this));
+  // a chunk might be waiting for this write before fixing its version
+  scrubber->m_inflight_writes_cv.broadcast();
+  scrubber = nullptr;
+}
+
+bool PGScrubber::has_inflight_writes(
+  const hobject_t &begin,
+  const hobject_t &end) const
+{
+  auto it = m_inflight_writes.lower_bound(begin);
+  return it != m_inflight_writes.end() && it->hoid < end;
+}
+
+bool PGScrubber::try_admit_write(
+  const hobject_t &hoid,
+  write_admission_t &admission)
+{
+  LOG_PREFIX(PGScrubber::try_admit_write);
   if (blocked && (hoid >= blocked->begin) && (hoid < blocked->end)) {
     DEBUGDPP("blocked: {}, hoid: {}", pg, *blocked, hoid);
-    return trigger.maybe_record_blocking(
-      blocked->p.get_shared_future(),
-      *this);
-  } else {
+    return false;
+  }
+  // there must be no suspension point between the check above and the
+  // registration of the write. See write_admission_t.
+  ceph_assert(!admission.is_registered());
+  admission.hoid = hoid;
+  admission.scrubber = this;
+  m_inflight_writes.insert(admission);
+  return true;
+}
+
+PGScrubber::ifut<> PGScrubber::wait_for_chunk(
+  hobject_t hoid,
+  write_admission_t &admission)
+{
+  LOG_PREFIX(PGScrubber::wait_for_chunk);
+  // entered only after try_admit_write() failed, i.e. 'blocked' is set
+  do {
+    co_await interruptor::make_interruptible(blocked->p.get_shared_future());
+    DEBUGDPP("hoid: {} woken up, re-checking", pg, hoid);
+  } while (!try_admit_write(hoid, admission));
+}
+
+PGScrubber::ifut<> PGScrubber::wait_scrub(
+  PGScrubber::BlockingEvent::TriggerI&& trigger,
+  const hobject_t &hoid,
+  bool write_ordered,
+  write_admission_t *admission)
+{
+  if (!write_ordered) {
+    // only ops that must be ordered with writes are held back by the
+    // scrubber. The scan itself only reads the store, and the scrubber's
+    // own object updates take the object lock.
     return seastar::now();
   }
+  ceph_assert(admission);
+  if (try_admit_write(hoid, *admission)) {
+    return seastar::now();
+  }
+  return trigger.maybe_record_blocking(
+    wait_for_chunk(hoid, *admission),
+    *this);
 }
 
 void PGScrubber::notify_scrub_start(bool deep)
@@ -166,12 +268,6 @@ void PGScrubber::request_range(const hobject_t &start)
     >(start, &pg);
 }
 
-/* TODO: This isn't actually enough.  Here, classic would
- * hold the pg lock from the wait_scrub through to IO submission.
- * ClientRequest, however, isn't in the processing ExclusivePhase
- * bit yet, and so this check may miss ops between the wait_scrub
- * check and adding the IO to the log. */
-
 void PGScrubber::reserve_range(const hobject_t &start, const hobject_t &end)
 {
   LOG_PREFIX(PGScrubber::reserve_range);
@@ -193,6 +289,8 @@ void PGScrubber::release_range()
   pg.background_process_lock.unlock();
   blocked->p.set_value();
   blocked = std::nullopt;
+  // the reserve op might still be waiting for in-flight writes
+  m_inflight_writes_cv.broadcast();
 }
 
 void PGScrubber::scan_range(
@@ -232,14 +330,27 @@ bool PGScrubber::await_update(const eversion_t &version)
   LOG_PREFIX(PGScrubber::await_update);
   DEBUGDPP("version: {}", pg, version);
   ceph_assert(!waiting_for_update);
-  auto& log = pg.peering_state.get_pg_log().get_log().log;
-  eversion_t current = log.empty() ? eversion_t() : log.rbegin()->version;
-  if (version <= current) {
-    return true;
-  } else {
-    waiting_for_update = version;
-    return false;
+  // Use last_applied_durable rather than the pg log tail: log entries are
+  // appended to the in-memory pg log before their transaction commits, so
+  // the log tail can appear up to date while the write is still in flight.
+  //
+  // Additionally, check pending_writes: in a multi-shard Crimson OSD,
+  // transactions can commit out of version order.  A later-versioned
+  // transaction committing first advances last_applied_durable past
+  // 'version', but an earlier in-flight write at a version <= 'version'
+  // may still be outstanding.  We must wait until all pending writes with
+  // version <= 'version' have committed before starting the scan.
+  if (pg.get_info().last_complete > last_applied_durable) {
+    last_applied_durable = pg.get_info().last_complete;
   }
+  if (version <= last_applied_durable) {
+    auto it = pending_writes.begin();
+    if (it == pending_writes.end() || *it > version) {
+      return true;
+    }
+  }
+  waiting_for_update = version;
+  return false;
 }
 
 void PGScrubber::generate_and_submit_chunk_result(

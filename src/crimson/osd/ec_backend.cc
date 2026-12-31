@@ -401,9 +401,17 @@ ECBackend::handle_sub_write(
     pg.op_applied(op.at_version);
   }
   logger().debug("{}:{}", __func__, __LINE__);
-  return crimson::os::with_store_do_transaction(
-      store, coll, std::move(txn)).then([FNAME] {
+  return interruptor::make_interruptible(
+    crimson::os::with_store_do_transaction(
+      store, coll, std::move(txn))).then_interruptible(
+      [FNAME, at_version=op.at_version, &pg] {
     DEBUG("transaction commited!");
+    // Only now is the write (including backfill/async-recovery sub-writes)
+    // actually durable in the local object store; let a waiting scrub
+    // chunk scan on this shard proceed against it.
+    if (at_version != eversion_t()) {
+      pg.on_sub_write_applied(at_version);
+    }
     return write_iertr::now();
   });
 }

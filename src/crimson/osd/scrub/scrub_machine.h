@@ -503,11 +503,25 @@ struct WaitUpdate : ScrubState<WaitUpdate, ChunkState> {
   explicit WaitUpdate(my_context ctx);
 
   using reactions = boost::mpl::list<
-    sc::custom_reaction<ScrubContext::reserve_range_complete_t>
+    sc::custom_reaction<ScrubContext::reserve_range_complete_t>,
+    sc::custom_reaction<ScrubContext::await_update_complete_t>
     >;
 
   sc::result react(const ScrubContext::reserve_range_complete_t &e) {
     context<ChunkState>().version = e.value;
+
+    // Don't scan until every write in the reserved range (including in-flight
+    // local transactions found in projected_log) is durable in the object
+    // store; otherwise the scan can see a not-yet-committed object as
+    // SHARD_MISSING.  If we must wait, PGScrubber::on_log_update() will post
+    // await_update_complete_t.
+    if (!get_scrub_context().await_update(e.value)) {
+      return discard_event();
+    }
+    return transit<ScanRange>();
+  }
+
+  sc::result react(const ScrubContext::await_update_complete_t &) {
     return transit<ScanRange>();
   }
 };
