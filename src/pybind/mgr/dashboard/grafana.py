@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import time
+from typing import Any, Dict
 
 import requests
 
@@ -24,7 +25,7 @@ class GrafanaRestClient(object):
         return response.status_code
 
     @staticmethod
-    def push_dashboard(dashboard_obj):
+    def push_dashboard(dashboard_obj: Dict[str, Any]):
         if not Settings.GRAFANA_API_URL:
             raise GrafanaError("The Grafana API URL is not set")
         if not Settings.GRAFANA_API_URL.startswith('http'):
@@ -39,8 +40,12 @@ class GrafanaRestClient(object):
             'Accept': 'application/json',
             'Content-Type': 'application/json',
         }
+        # Grafana treats a non-null 'id' as a reference to a dashboard it
+        # already stored under that id and answers 404 when there is none,
+        # so a JSON file that keeps the id it was exported with can never be
+        # pushed. Leave it to the 'uid' to decide between create and update.
         payload = {
-            'dashboard': dashboard_obj,
+            'dashboard': dict(dashboard_obj, id=None),
             'overwrite': True,
         }
         try:
