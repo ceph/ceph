@@ -4084,6 +4084,9 @@ int main(int argc, char **argv)
       goto out;
     }
 
+    // not the number of bytes read, which would become the exit status
+    ret = 0;
+
     p = bl.cbegin();
     decode(*superblock, p);
 
