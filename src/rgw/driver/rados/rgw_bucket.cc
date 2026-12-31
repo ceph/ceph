@@ -2861,6 +2861,13 @@ int RGWBucketInstanceMetadataHandler::put(std::string& entry, RGWMetadataObject*
                                           optional_yield y, const DoutPrefixProvider *dpp,
                                           RGWMDLogSyncType sync_type, bool from_remote_zone)
 {
+  auto newobj = static_cast<RGWBucketInstanceMetadataObject*>(obj);
+  RGWBucketCompleteInfo& bci = newobj->get_bci();
+
+  if (!rgw_metadata_attrs_valid(dpp, bci.attrs)) {
+    return -EINVAL;
+  }
+
   // read existing bucket instance
   std::optional old = RGWBucketCompleteInfo{};
   int ret = svc_bucket->read_bucket_instance_info(entry, &old->info, nullptr,
@@ -2870,9 +2877,6 @@ int RGWBucketInstanceMetadataHandler::put(std::string& entry, RGWMetadataObject*
   } else if (ret < 0) {
     return ret;
   }
-
-  auto newobj = static_cast<RGWBucketInstanceMetadataObject*>(obj);
-  RGWBucketCompleteInfo& bci = newobj->get_bci();
 
   // initializate/update the bucket instance info
   ret = put_prepare(dpp, y, entry, bci, old, objv_tracker, from_remote_zone);
