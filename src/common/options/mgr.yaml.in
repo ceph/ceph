@@ -297,7 +297,7 @@ options:
 - name: mgr_max_pg_num_change
   type: int
   level: advanced
-  desc: maximum change in pg_num
+  desc: Maximum change in pg_num
   default: 128
   services:
   - mgr
@@ -305,7 +305,7 @@ options:
 - name: mgr_max_pg_creating
   type: uint
   level: advanced
-  desc: bound on max creating PGs when acting to create more PGs
+  desc: Bound on max creating PGs when acting to create more PGs
   default: 1024
   services:
   - mgr
@@ -416,7 +416,7 @@ options:
 - name: mon_delta_reset_interval
   type: float
   level: advanced
-  desc: window duration for rate calculations in 'ceph status'
+  desc: Window duration for rate calculations in 'ceph status'
   fmt_desc: Seconds of inactivity before we reset the PG delta to 0. We keep
     track of the delta of the used space of each pool, so, for
     example, it would be easier for us to understand the progress of
@@ -430,7 +430,7 @@ options:
 - name: mon_stat_smooth_intervals
   type: uint
   level: advanced
-  desc: number of PGMaps stats over which we calc the average read/write throughput
+  desc: Number of PGMaps stats over which we calc the average read/write throughput
     of the whole cluster
   fmt_desc: Ceph will smooth statistics over the last ``N`` PG maps.
   default: 6
@@ -440,21 +440,21 @@ options:
 - name: mon_pool_quota_warn_threshold
   type: int
   level: advanced
-  desc: percent of quota at which to issue warnings
+  desc: Percent of quota at which to issue warnings
   default: 0
   services:
   - mgr
 - name: mon_pool_quota_crit_threshold
   type: int
   level: advanced
-  desc: percent of quota at which to issue errors
+  desc: Percent of quota at which to issue errors
   default: 0
   services:
   - mgr
 - name: mon_cache_target_full_warn_ratio
   type: float
   level: advanced
-  desc: issue CACHE_POOL_NEAR_FULL health warning when cache pool utilization exceeds
+  desc: Issue CACHE_POOL_NEAR_FULL health warning when cache pool utilization exceeds
     this ratio of usable space
   fmt_desc: Position between pool's ``cache_target_full`` and ``target_max_object``
     where we start warning
@@ -468,7 +468,7 @@ options:
 - name: mon_pg_check_down_all_threshold
   type: float
   level: advanced
-  desc: threshold of down OSDs after which we check all PGs
+  desc: Threshold of down OSDs after which we check all PGs
   fmt_desc: Percentage threshold of ``down`` OSDs above which we check all PGs
     for stale ones.
   default: 0.5
@@ -488,7 +488,7 @@ options:
 - name: mon_pg_warn_min_per_osd
   type: uint
   level: advanced
-  desc: minimal number of PGs per (in) OSD before we warn the admin
+  desc: Minimal number of PGs per (in) OSD before we warn the admin
   fmt_desc: Raise ``HEALTH_WARN`` if the average number
     of PGs per ``in`` OSD is under this number. A non-positive number
     disables this.
@@ -498,7 +498,7 @@ options:
 - name: mon_pg_warn_max_object_skew
   type: float
   level: advanced
-  desc: max skew from average object count per PG
+  desc: Max skew from average object count per PG
   fmt_desc: Raise ``HEALTH_WARN`` if the average RADOS object count per PG
     of any pool is greater than ``mon_pg_warn_max_object_skew`` times
     the average RADOS object count per PG of all pools. Zero or a non-positive
@@ -509,7 +509,7 @@ options:
 - name: mon_pg_warn_min_objects
   type: int
   level: advanced
-  desc: do not warn below this object count
+  desc: Do not warn below this object count
   fmt_desc: Do not warn if the total number of RADOS objects in cluster is below
     this number
   default: 10000
@@ -518,7 +518,7 @@ options:
 - name: mon_pg_warn_min_pool_objects
   type: int
   level: advanced
-  desc: do not warn on pools below this object count
+  desc: Do not warn on pools below this object count
   fmt_desc: Do not warn on pools whose RADOS object count is below this number
   default: 1000
   services:
@@ -534,14 +534,14 @@ options:
 - name: mon_warn_on_pool_no_app
   type: bool
   level: dev
-  desc: issue POOL_APP_NOT_ENABLED health warning if pool has not application enabled
+  desc: Issue POOL_APP_NOT_ENABLED health warning if pool has not application enabled
   default: true
   services:
   - mgr
 - name: mon_warn_on_pool_no_app_grace
   type: secs
   level: dev
-  desc: time after which POOL_APP_NOT_ENABLED health warning is issued
+  desc: Time after which POOL_APP_NOT_ENABLED health warning is issued
   default: 5_min
   services:
   - mgr
@@ -627,7 +627,7 @@ options:
 - name: mon_osd_err_op_age_ratio
   type: float
   level: advanced
-  desc: issue REQUEST_STUCK health error if OSD ops are slower than this age (seconds)
+  desc: Issue REQUEST_STUCK health error if OSD ops are slower than this age (seconds)
   default: 128
   services:
   - mgr
