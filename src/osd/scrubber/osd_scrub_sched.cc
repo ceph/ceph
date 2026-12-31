@@ -147,17 +147,16 @@ bool ScrubQueue::remove_entry_unlocked(spg_t pgid, scrub_level_t s_or_d)
 }
 
 
-void ScrubQueue::dump_scrubs(ceph::Formatter& f) const
+void ScrubQueue::dump_queued_scrub_targets(ceph::Formatter& f) const
 {
   const auto query_time = ceph_clock_now();
-  Formatter::ArraySection all_scrubs_section{f, "scrubs"};
   for_each_job(
       [&f, query_time](const Scrub::SchedEntry& e) {
         Formatter::ObjectSection job_section{f, "scrub"sv};
         e.dump(f);
         f.dump_bool("eligible", e.schedule.not_before <= query_time);
         f.dump_bool("queued", true);
-        f.dump_bool("active", false);  // not being scrubbed
+        f.dump_bool("active", false);  // queued, i.e. not being scrubbed
       },
       std::numeric_limits<int>::max());
 }

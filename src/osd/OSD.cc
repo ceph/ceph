@@ -4173,7 +4173,7 @@ void OSD::final_init()
 
   r = admin_socket->register_command("dump_scrubs",
 				     asok_hook,
-				     "print scheduled scrubs");
+				     "print scheduled and active scrubs");
   ceph_assert(r == 0);
 
   r = admin_socket->register_command("calc_objectstore_db_histogram",
