@@ -8,51 +8,43 @@ Change Grafana Dashboards and Alerts
    :description: Edit the Grafana dashboards and Prometheus alerts of Ceph in Jsonnet, generate the output and run the tests.
    :ceph-page-type: procedure
 
-We are using ``jsonnet`` and ``grafonnet-lib`` to write code for the grafana dashboards.
-All the dashboards are written inside ``grafana_dashboards.jsonnet`` file in the
-monitoring/grafana/dashboards/jsonnet directory.
+The Grafana dashboards and Prometheus alerts of Ceph are written in `Jsonnet
+<https://jsonnet.org/>`_, in the directory ``monitoring/ceph-mixin``:
 
-We generate the dashboard json files directly from this jsonnet file by running this
-command in the grafana/dashboards directory:
-``jsonnet -m . jsonnet/grafana_dashboards.jsonnet``.
-(For the above command to succeed we need ``jsonnet`` package installed and ``grafonnet-lib``
-directory cloned in our machine. Please refer -
-``https://grafana.github.io/grafonnet-lib/getting-started/`` in case you have some trouble.)
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
 
-To update an existing grafana dashboard or to create a new one, we need to update
-the ``grafana_dashboards.jsonnet`` file and generate the new/updated json files using the
-above mentioned command. For people who are not familiar with grafonnet or jsonnet implementation
-can follow this doc - ``https://grafana.github.io/grafonnet-lib/``.
+   * - Path
+     - Content
+   * - ``dashboards/*.libsonnet``
+     - The source of the dashboards
+   * - ``dashboards_out``
+     - The generated dashboards
+   * - ``prometheus_alerts.libsonnet``
+     - The source of the alerts
+   * - ``prometheus_alerts.yml``
+     - The generated alerts
+   * - ``tests_dashboards``, ``tests_alerts``
+     - The tests
 
-Example grafana dashboard in jsonnet format:
+To make a change:
 
-To specify the grafana dashboard properties such as title, uid etc we can create a local function -
+#. Install ``jsonnet``, ``jsonnet-bundler`` and ``tox``.
+#. Edit the ``.libsonnet`` file. Never edit the generated files.
+#. Generate the output and run the checks in ``monitoring/ceph-mixin``:
 
-::
+   .. prompt:: bash $
 
-    local dashboardSchema(title, uid, time_from, refresh, schemaVersion, tags,timezone, timepicker)
+      make generate
+      make lint
+      make test
 
-To add a graph panel we can specify the graph schema in a local function such as -
+#. Commit the source and the generated files together.
 
-::
+If you add a query to a dashboard, add a test for it in ``tests_dashboards``. If
+you add an alert, add a test in ``tests_alerts`` and describe the alert in
+:ref:`the monitoring documentation <monitoring>`, so that users can find out what
+to do about it.
 
-    local graphPanelSchema(title, nullPointMode, stack, formatY1, formatY2, labelY1, labelY2, min, fill, datasource)
-
-and then use these functions inside the dashboard definition like -
-
-::
-
-    {
-        radosgw-sync-overview.json: //json file name to be generated
-
-        dashboardSchema(
-          'RGW Sync Overview', 'rgw-sync-overview', 'now-1h', '15s', .., .., ..
-        )
-
-        .addPanels([
-          graphPanelSchema(
-            'Replication (throughput) from Source Zone', 'Bps', null, .., .., ..)
-        ])
-    }
-
-The valid grafonnet-lib attributes can be found here - ``https://grafana.github.io/grafonnet-lib/api-docs/``.
+See the ``README.md`` file in that directory for more.
