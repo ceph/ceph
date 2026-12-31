@@ -5,6 +5,7 @@ import signal
 from textwrap import dedent
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from tasks.cephfs.fuse_mount import FuseMount
+from tasks.cephfs.kernel_mount import KernelMount
 from teuthology.orchestra.run import Raw
 from teuthology.exceptions import CommandFailedError
 
@@ -799,6 +800,49 @@ class TestSnapUpdateSessionOpenRace(CephFSTestCase):
         self.fs.rank_asok(['config', 'set', 'mds_inject_session_open_reply_delay',
                            '0'], rank=1, status=status)
         self.mount_b.run_shell(["rmdir", "d0/.snap/s0"])
+
+
+class TestSnapFlushXattrs(CephFSTestCase):
+    CLIENTS_REQUIRED = 2
+
+    def test_snap_flush_xattrs_visible_to_other_client(self):
+        """
+        Check that xattrs a client has set and not flushed yet are visible to
+        another client as soon as a snapshot is taken.
+
+        The kernel client sends them with the snap flush, and the MDS puts
+        them into the head inode. A getattr from another client has to wait
+        for that update; without the wait it is answered with the old xattrs
+        until the next MDS tick.
+        See https://tracker.ceph.com/issues/85835
+        """
+        if not isinstance(self.mount_a, KernelMount):
+            self.skipTest("Requires the kernel client")
+
+        self.fs.set_allow_new_snaps(True)
+        self.mount_a.run_shell(["mkdir", "d"])
+
+        # more than one round, so that an MDS tick cannot hide a stale read
+        nrounds = 5
+        for i in range(nrounds):
+            # the client holds a cap snap back while the file has dirty
+            # pages, hence the fsync
+            self.mount_a.run_python(dedent(f"""
+                import os
+                root = "{self.mount_a.mountpoint}"
+                fd = os.open(os.path.join(root, "d/f{i}"),
+                             os.O_WRONLY | os.O_CREAT, 0o644)
+                os.write(fd, b"x" * 4096)
+                os.fsync(fd)
+                os.setxattr(fd, "user.test", b"v{i}")
+                os.close(fd)
+                os.mkdir(os.path.join(root, "d/.snap/s{i}"))
+                """))
+            self.assertEqual(self.mount_b.getfattr(f"d/f{i}", "user.test"),
+                             f"v{i}")
+
+        for i in range(nrounds):
+            self.mount_a.run_shell(["rmdir", f"d/.snap/s{i}"])
 
 
 class TestMonSnapsAndFsPools(CephFSTestCase):
