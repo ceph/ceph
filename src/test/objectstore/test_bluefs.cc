@@ -1387,6 +1387,54 @@ TEST_F(BlueFS_wal, wal_v2_truncate)
   fs.umount();
 }
 
+TEST_F(BlueFS_wal, wal_v2_append_try_flush_multi_iter)
+{
+  SKIP_IF_NO_LIBAIO();
+  ConfSaver conf(g_ceph_context->_conf);
+  conf.SetVal("bluefs_min_flush_size", "65536");
+  conf.SetVal("bluefs_wal_envelope_mode", "true");
+  conf.ApplyChanges();
+
+  Create(1048576 * 256, 1048576 * 128, 1048576 * 64);
+  fs.debug_max_append_buffer_size = 256 * 1024;
+  ASSERT_EQ(0, fs.mount());
+  ASSERT_EQ(0, fs.mkdir("db.wal"));
+  BlueFS::FileWriter *writer;
+  ASSERT_EQ(0, fs.open_for_write("db.wal", "wal_multi.log", &writer, false));
+  ASSERT_NE(nullptr, writer);
+
+  // Zero-length append on empty buffer must not reserve an envelope header.
+  fs.append_try_flush(writer, "", 0);
+  EXPECT_EQ(0u, writer->get_buffer_length());
+
+  // Single append larger than max_size forces multiple while (len > 0) iterations.
+  const size_t total_len = 256 * 1024 + 4096;
+  std::string payload(total_len, 'A');
+  std::fill(payload.begin() + (256 * 1024 - 16), payload.end(), 'B');
+  fs.append_try_flush(writer, payload.data(), payload.size());
+
+  const std::string tail(1024, 'C');
+  fs.append_try_flush(writer, tail.data(), tail.size());
+  fs.fsync(writer);
+  fs.close_writer(writer);
+  fs.umount();
+
+  ASSERT_EQ(0, fs.mount());
+  uint64_t stat_size = 0;
+  ASSERT_EQ(0, fs.stat("db.wal", "wal_multi.log", &stat_size, nullptr));
+  EXPECT_EQ(payload.size() + tail.size(), stat_size);
+
+  BlueFS::FileReader *reader;
+  ASSERT_EQ(0, fs.open_for_read("db.wal", "wal_multi.log", &reader));
+  bufferlist bl;
+  int64_t r = fs.read(reader, 0, payload.size() + tail.size() + 4096, &bl, nullptr);
+  delete reader;
+  fs.umount();
+
+  ASSERT_EQ((int64_t)(payload.size() + tail.size()), r);
+  ASSERT_EQ(payload + tail, bl.to_str());
+}
+
 TEST_F(BlueFS_wal, wal_v2_simulate_crash)
 {
   SKIP_IF_NO_LIBAIO();
