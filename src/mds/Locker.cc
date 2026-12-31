@@ -5537,6 +5537,40 @@ void Locker::mark_updated_scatterlock(ScatterLock *lock)
   }
 }
 
+/* A periodic nudge of a scatterlock of the inode can cancel an export of
+ * a dirfrag of the inode.
+ *
+ * Migrator::export_frozen() must get a wrlock on the filelock and the
+ * nestlock of the inode of the subtree root. It only tries once and
+ * cancels the export when a lock is in a change, for example a replica
+ * in (inest lock flushing) after a nudge. scatter_nudge() does not nudge
+ * an inode in a frozen tree, but the inode of the subtree root is outside
+ * the tree.
+ *
+ * A freeze under client load completes when the journal write of the log
+ * flush of a tick commits, because the commit releases the last auth pin.
+ * scatter_tick() runs in the same tick, and a dirty lock comes back to the
+ * queue on each tick. Thus the nudge can cancel each retry of the export.
+ * A stopping rank exports its subtrees again on each tick, and its nudge
+ * can start a lock change just before the export starts. Thus a stopping
+ * rank also defers the nudge for all of its subtree roots, except its MDS
+ * directory, which it does not export.
+ *
+ * The deferral is safe: a nudge only pushes the dirty fragstat and rstat
+ * up early. A lock change that a request needs is not deferred, and the
+ * dirty fnode moves with the exported dirfrag.
+ */
+bool Locker::defer_nudge_for_export(CInode *in)
+{
+  for (const auto& dir : in->get_dirfrags()) {
+    if (dir->is_auth() && dir->is_subtree_root() &&
+        (dir->is_exporting() || (mds->is_stopping() && !in->is_mdsdir()))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /*
  * this is called by scatter_tick and LogSegment::try_to_trim() when
  * trying to flush dirty scattered data (i.e. updated fnode) back to
@@ -5555,6 +5589,14 @@ void Locker::scatter_nudge(ScatterLock *lock, MDSContext *c, bool forcelockchang
       p->add_waiter(MDSCacheObject::WAIT_UNFREEZE, c);
     else if (lock->is_dirty())
       // just requeue.  not ideal.. starvation prone..
+      updated_scatterlocks.push_back(lock->get_updated_item());
+    return;
+  }
+
+  if (!c && defer_nudge_for_export(p)) {
+    dout(10) << "scatter_nudge deferred for an export of a subtree of "
+             << *p << dendl;
+    if (lock->is_dirty())
       updated_scatterlocks.push_back(lock->get_updated_item());
     return;
   }
