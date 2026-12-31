@@ -100,14 +100,14 @@
   </ng-template>
 
   <cd-label
-    [value]="row.info.type"
-    *ngIf="row.info.type !== 'subvolume'"
+    [value]="row?.info?.type"
+    *ngIf="row?.info?.type !== 'subvolume'"
   ></cd-label>
 
   <cd-label
     value="namespaced"
-    *ngIf="row.info.pool_namespace"
-    [tooltipText]="row.info.pool_namespace"
+    *ngIf="row?.info?.pool_namespace"
+    [tooltipText]="row?.info?.pool_namespace"
   ></cd-label>
 </ng-template>
 

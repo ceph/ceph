@@ -2,11 +2,11 @@ import { PageHelper } from '../page-helper.po';
 
 export class NavigationPageHelper extends PageHelper {
   pages = {
-    index: { url: '#/overview', id: 'cd-overview' }
+    index: { url: '#/overview', id: 'cd-dashboard' }
   };
 
   navigations = [
-    { menu: 'Overview', component: 'cd-overview' },
+    { menu: 'Overview', component: 'cd-dashboard' },
     {
       menu: 'Multi-Cluster',
       submenus: [

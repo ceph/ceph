@@ -6,7 +6,7 @@ export class UrlsCollection extends PageHelper {
     onboarding: { url: '#/add-storage?welcome=true', id: 'cd-create-cluster' },
 
     // Landing page
-    overview: { url: '#/overview', id: 'cd-overview' },
+    overview: { url: '#/overview', id: 'cd-dashboard' },
 
     // Hosts
     hosts: { url: '#/hosts', id: 'cd-hosts' },

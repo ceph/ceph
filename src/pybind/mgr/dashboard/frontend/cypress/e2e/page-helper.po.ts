@@ -232,7 +232,8 @@ export abstract class PageHelper {
       this.searchTable(content);
       return cy.contains('[cdstablerow] [cdstabledata]', content);
     } else {
-      return cy.get('[cdstablerow] [cdstabledata]').first();
+      // Skip the 'No data' row that is shown until the data is loaded
+      return cy.get('[cdstablerow] [cdstabledata]:not(.no-data)').first();
     }
   }
 
@@ -297,7 +298,9 @@ export abstract class PageHelper {
   searchTable(text: string, delay = 35) {
     this.waitDataTableToLoad();
 
-    cy.get('.cds--search-input').first().clear({ force: true }).type(text, { delay });
+    // the input can be re-rendered on clear, so query it again before typing
+    cy.get('.cds--search-input').first().clear({ force: true });
+    cy.get('.cds--search-input').first().type(text, { delay });
   }
 
   clearTableSearchInput() {
@@ -342,7 +345,7 @@ export abstract class PageHelper {
       .find('[cdstabledata] [data-testid="table-action-btn"]')
       .click({ force: true });
     cy.wait(waitTime);
-    cy.get(`button.${action}`).click({ force: true });
+    cy.get(`button.${action}`).should('not.be.disabled').click({ force: true });
   }
 
   /**

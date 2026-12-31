@@ -30,7 +30,7 @@ describe('when cluster creation is completed', () => {
       cy.get('button').contains('Review').click();
     });
     cy.get('button[aria-label="Next"]').click();
-    cy.get('cd-overview').should('exist');
+    cy.get('cd-dashboard').should('exist');
   });
 
   describe('Hosts page', () => {

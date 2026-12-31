@@ -100,12 +100,7 @@
   #hostNameTpl
   let-row="data.row"
 >
-  <span
-    data-testid="hostname"
-    [ngClass]="row"
-  >
-    {{ row.hostname }} </span
-  ><br />
+  <span data-testid="hostname"> {{ row.hostname }} </span><br />
   <span
     class="text-muted fst-italic"
     *ngIf="row.addr"

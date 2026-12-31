@@ -34,7 +34,7 @@ describe('Add storage - create osds page', () => {
           cy.get('button').contains('Review').click();
         });
         cy.get('button[aria-label="Next"]').click();
-        cy.get('cd-overview').should('exist');
+        cy.get('cd-dashboard').should('exist');
         onboarding.navigateTo();
         onboarding.onboarding();
         cy.get('cd-wizard').within(() => {

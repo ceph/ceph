@@ -71,7 +71,7 @@ export class ConfigurationPageHelper extends PageHelper {
 
     // Clicks save button then waits until the desired config is visible, clicks it,
     // then checks that each desired value appears with the desired number
-    cy.get('[data-testid=submitBtn]').click();
+    cy.get('[data-cy=submitBtn]').click();
     cy.url().should('include', '#/configuration');
     cy.get(this.pages.index.id);
 

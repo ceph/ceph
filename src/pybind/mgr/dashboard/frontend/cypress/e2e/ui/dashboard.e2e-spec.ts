@@ -43,7 +43,7 @@ describe('Dashboard Main Page', () => {
       };
 
       for (const [linkText, breadcrumbText] of Object.entries(expectationMap)) {
-        cy.location('hash').should('eq', '#/dashboard');
+        cy.location('hash').should('eq', '#/overview');
         dashboard.clickInfoCardLink(linkText);
         dashboard.expectBreadcrumbText(breadcrumbText);
         dashboard.navigateBack();
@@ -79,7 +79,7 @@ describe('Dashboard Main Page', () => {
     });
 
     it('should verify that info card group titles are present and in the right order', () => {
-      cy.location('hash').should('eq', '#/dashboard');
+      cy.location('hash').should('eq', '#/overview');
       dashboard.infoGroupTitle(0).should('eq', 'Status');
       dashboard.infoGroupTitle(1).should('eq', 'Capacity');
       dashboard.infoGroupTitle(2).should('eq', 'Performance');
