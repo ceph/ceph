@@ -82,6 +82,12 @@ public:
   void queue_delayed(CDentry *dn);
 
   /**
+   * Remove a dentry from the list of delayed evaluations. Call this
+   * before the dentry is deleted.
+   */
+  void dequeue_delayed(CDentry *dn);
+
+  /**
    * Eval strays in the delayed_eval_stray list
    */
   void advance_delayed();
