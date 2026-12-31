@@ -30,6 +30,19 @@ options:
   services:
   - mds_client
   with_legacy: true
+- name: client_debug_target_mds
+  type: int
+  level: dev
+  desc: send each new request to this MDS rank
+  long_desc: Testing only. When this value is 0 or more, the client sends each
+    request that has no resend hint to this rank, also when the rank leaves
+    and the client has no open session with it. A forward of the rank, or
+    of a rank that has stopped, still selects the rank of the next try.
+  default: -1
+  services:
+  - mds_client
+  flags:
+  - runtime
 - name: client_mount_timeout
   type: secs
   level: advanced

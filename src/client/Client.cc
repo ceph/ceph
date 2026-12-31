@@ -2151,6 +2151,13 @@ mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
     goto out;
   }
 
+  if (mds_rank_t target = get_debug_target_mds(); target >= 0) {
+    mds = target;
+    ldout(cct, 10) << __func__ << " client_debug_target_mds is mds." << mds
+		   << dendl;
+    goto out;
+  }
+
   if (cct->_conf->client_use_random_mds)
     goto random_mds;
 
@@ -2252,6 +2259,12 @@ random_mds:
 out:
   ldout(cct, 20) << "mds is " << mds << dendl;
   return mds;
+}
+
+mds_rank_t Client::get_debug_target_mds() const
+{
+  auto target = cct->_conf.get_val<int64_t>("client_debug_target_mds");
+  return target >= 0 ? mds_rank_t(target) : MDS_RANK_NONE;
 }
 
 void Client::connect_mds_targets(mds_rank_t mds)
@@ -2508,10 +2521,11 @@ int Client::make_request(MetaRequest *request,
      * rank with the active role. That rank forwards the request to the
      * auth rank if necessary. After a forward to the rank, open the
      * session and wait: the rank is the auth, and an active rank would
-     * forward the request back to it.
+     * forward the request back to it. A test can send the request to
+     * the rank with client_debug_target_mds.
      */
-    if (mds != fwd_mds && mdsmap->is_leaving(mds) &&
-	!have_open_session(mds)) {
+    if (mds != fwd_mds && mds != get_debug_target_mds() &&
+	mdsmap->is_leaving(mds) && !have_open_session(mds)) {
       mds_rank_t other = _get_random_active_mds();
       if (other != MDS_RANK_NONE) {
 	ldout(cct, 10) << " target mds." << mds << " is "
