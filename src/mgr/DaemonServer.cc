@@ -1117,7 +1117,8 @@ void DaemonServer::_check_offlines_pgs(
       report->bad_already_inactive.insert(q.first);
       dangerous = true;
     }
-    if (pg_acting.size() < pi->min_size) {
+    if (pi && (pg_acting.size() < pi->min_size ||
+               !pi->stretch_set_can_peer(pg_acting, osdmap, nullptr))) {
       report->bad_become_inactive.insert(q.first);
       dangerous = true;
     }
