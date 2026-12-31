@@ -256,7 +256,7 @@ static void rebind_agent_callback(std::shared_ptr<QuiesceAgent> agt, std::shared
 }
 
 void MDSRank::quiesce_cluster_update() {
-  // the quiesce leader is the lowest rank with the highest state up to ACTIVE
+  // the monitor selects the quiesce leader, see MDSMap::calc_quiesce_db_cluster()
   QuiesceClusterMembership membership;
   QuiesceInterface::PeerId me = mds_gid_t(monc->get_global_id());
 
@@ -330,7 +330,15 @@ void MDSRank::quiesce_cluster_update() {
     inject_request = new CancelAll(whoami);
   }
 
-  if (!is_active()) {
+  /* A rank in up:stopping serves clients until it has
+   * exported its metadata: it keeps its agent and quiesces its metadata
+   * like an active rank. An older monitor does not make a rank in
+   * up:stopping a member. Then the db manager of the rank does not notify
+   * the agent, so reset the agent like on an inactive rank.
+   */
+  const bool keep_agent = is_active() ||
+    (is_stopping() && membership.members.contains(me));
+  if (!keep_agent) {
     quiesce_db_manager->reset_agent_callback([whoami = whoami, degraded, is_sr = is_standby_replay()](QuiesceMap& quiesce_map) {
       for (auto it = quiesce_map.roots.begin(); it != quiesce_map.roots.end();) {
         switch (it->second.state) {
