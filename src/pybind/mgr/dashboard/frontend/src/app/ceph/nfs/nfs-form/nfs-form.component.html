@@ -80,7 +80,7 @@
         </ng-template>
       </div>
 
-      <!-- RGW Export Type -->
+      <!-- RGW Share Type -->
       <div
         *ngIf="storageBackend === 'RGW' && !isEdit"
         class="form-item"
@@ -395,7 +395,7 @@
             class="invalid-feedback"
             *ngIf="nfsForm.get('path').hasError('isIsolatedSlash') && nfsForm.get('path').touched"
             i18n
-            >Export on CephFS volume "<code>/</code>" not allowed.</span
+            >Share on CephFS volume "<code>/</code>" not allowed.</span
           >
           <span
             class="invalid-feedback"
@@ -524,10 +524,10 @@
           />
         </cds-text-label>
         <ng-template #pseudoHelper>
-          <span i18n>The position this export occupies in the Pseudo FS. It must be unique.</span
+          <span i18n>The position this share occupies in the Pseudo FS. It must be unique.</span
           ><br />
           <span i18n
-            >By using different Pseudo options, the same Path may be exported multiple times.</span
+            >By using different Pseudo options, the same Path may be shared multiple times.</span
           >
         </ng-template>
         <ng-template #pseudoError>
@@ -541,7 +541,7 @@
             class="invalid-feedback"
             *ngIf="nfsForm.showError('pseudo', formDir, 'pseudoAlreadyExists')"
             i18n
-            >The pseudo is already in use by another export.</span
+            >The pseudo is already in use by another share.</span
           >
           <span
             class="invalid-feedback"
@@ -664,7 +664,7 @@
             i18n
             >Maps the root user on the NFS client to an anonymous user/group with limited
             privileges. This prevents a root client user from having total control over the NFS
-            export.</span
+            share.</span
           >
 
           <span
@@ -678,7 +678,7 @@
             *ngIf="nfsForm.getValue('squash') === 'all_squash'"
             i18n
             >Maps all users on the NFS client to an anonymous user/group with limited privileges,
-            ensuring that no user has special privileges on the NFS export.</span
+            ensuring that no user has special privileges on the NFS share.</span
           >
 
           <span
