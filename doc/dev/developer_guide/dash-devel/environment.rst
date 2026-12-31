@@ -8,176 +8,225 @@ Set Up a Development Environment
    :description: Run a Ceph cluster for Ceph Dashboard development with ceph-dev containers, vstart, or cephadm virtual machines.
    :ceph-page-type: procedure
 
-The following documentation chapters expect a running Ceph cluster and at
-least a running ``dashboard`` manager module (with few exceptions). This
-chapter gives an introduction on how to set up such a system for development,
-without the need to set up a full-blown production environment. All options
-introduced in this chapter are based on a so called ``vstart`` environment.
+To work on the Dashboard you need a running cluster to talk to. Choose one:
 
-.. note::
+.. list-table::
+   :header-rows: 1
+   :widths: 22 38 40
 
-  Every ``vstart`` environment needs Ceph `to be compiled`_ from its GitHub
-  repository, though Docker environments simplify that step by providing a
-  shell script that contains those instructions.
+   * - Environment
+     - Use it for
+     - What you need
+   * - `ceph-dev`_
+     - Most work. Starts in minutes and has Prometheus, Grafana, SSO and
+       multisite ready to use.
+     - Docker with Compose. You don't need to compile Ceph.
+   * - vstart
+     - Changes that also touch the Ceph daemons
+     - A compiled Ceph source tree
+   * - cephadm in virtual machines
+     - Hosts, services, upgrades and everything else that needs an orchestrator
+     - KCLI, libvirt and Node.js
 
-  One exception to this rule are the `build-free`_ capabilities of
-  `ceph-dev`_. See below for more information.
+.. _ceph-dev: https://github.com/rhcs-dashboard/ceph-dev
 
-.. _to be compiled: https://docs.ceph.com/docs/master/install/build-ceph/
+ceph-dev
+--------
+
+#. Clone both repositories:
+
+   .. prompt:: bash $
+
+      git clone https://github.com/ceph/ceph.git
+      git clone https://github.com/rhcs-dashboard/ceph-dev.git
+
+#. Create the settings file, and set ``CEPH_REPO_DIR`` in it to the path of your
+   Ceph clone:
+
+   .. prompt:: bash $
+
+      cd ceph-dev
+      cp .env.example .env
+
+#. Start Ceph:
+
+   .. prompt:: bash $
+
+      docker compose pull
+      docker compose up -d ceph
+
+   Leave out ``ceph`` in the second command to start the monitoring stack too.
+
+#. Wait until the log says ``All done.``:
+
+   .. prompt:: bash $
+
+      docker compose logs -f ceph
+
+#. Open https://127.0.0.1:11000 and sign in as ``admin`` with the password
+   ``admin``.
+
+The `ceph-dev README <https://github.com/rhcs-dashboard/ceph-dev#readme>`_
+explains how to run the tests in the container and how to start the SSO,
+multisite and monitoring setups.
 
 vstart
 ------
 
-"vstart" is actually a shell script in the ``src/`` directory of the Ceph
-repository (``src/vstart.sh``). It is used to start a single node Ceph
-cluster on the machine where it is executed. Several required and some
-optional Ceph internal services are started automatically when it is used to
-start a Ceph cluster. vstart is the basis for the three most commonly used
-development environments in Ceph Dashboard.
+``vstart.sh`` starts a cluster on your own machine from a compiled source tree.
+:ref:`Build Ceph <dev_deploying_a_development_cluster>` first, then run this in
+the ``build`` directory:
 
-You can read more about vstart in :ref:`Deploying a development cluster
-<dev_deploying_a_development_cluster>`. Additional information for developers
-can also be found in the `Developer Guide`_.
+.. prompt:: bash $
 
-.. _Developer Guide: https://docs.ceph.com/docs/master/dev/quick_guide/
+   ../src/vstart.sh -n -d
 
-Host-based vs Docker-based Development Environments
----------------------------------------------------
+``-n`` creates a new cluster and ``-d`` turns on debug messages. The address and
+the login of the Dashboard are at the end of the output::
 
-This document introduces you to three different development environments, all
-based on vstart. Those are:
+  dashboard urls: https://192.168.178.84:41259
+    w/ user/pass: admin / admin
 
-- vstart running on your host system
+The port changes each time. To look it up later:
 
-- vstart running in a Docker environment
+.. prompt:: bash $
 
-  * ceph-dev-docker_
-  * ceph-dev_
+   ./bin/ceph mgr services
 
-  Besides their independent development branches and sometimes slightly
-  different approaches, they also differ with respect to their underlying
-  operating systems.
+cephadm in virtual machines
+---------------------------
 
-  ========= ======================  ========
-  Release   ceph-dev-docker         ceph-dev
-  ========= ======================  ========
-  Mimic     openSUSE Leap 15        CentOS 7
-  Nautilus  openSUSE Leap 15        CentOS 7
-  Octopus   openSUSE Leap 15.2      CentOS 8
-  --------- ----------------------  --------
-  Master    openSUSE Tumbleweed     CentOS 8
-  ========= ======================  ========
+Two scripts in ``src/pybind/mgr/dashboard/ci/cephadm`` start a cluster of virtual
+machines that uses your source tree. Set up KCLI first, see
+:ref:`dashdevel-e2e`.
+
+Quick bootstrap
+~~~~~~~~~~~~~~~
+
+``quick-bootstrap.sh`` is the fastest way to get a cephadm cluster. It downloads
+the Ceph image once and shares it with all the virtual machines.
+
+#. Build the frontend:
+
+   .. prompt:: bash $
+
+      cd src/pybind/mgr/dashboard/frontend
+      npm ci
+      npm run build
+
+#. Run the script in its own directory, with the full path of your Ceph clone:
+
+   .. prompt:: bash $
+
+      cd ../ci/cephadm
+      ./quick-bootstrap.sh --ceph-dir=/path/to/ceph --expanded-cluster
+
+#. When the log shows that the bootstrap is complete, open
+   https://192.168.100.100:8443 and sign in as ``admin`` with the password
+   ``password``.
+
+These options are useful:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - Option
+     - What it does
+   * - ``-e``, ``--expanded-cluster``
+     - Adds all the hosts and creates OSDs
+   * - ``-u``, ``--use-cached-image``
+     - Uses the image that you downloaded before
+   * - ``-n=``, ``--nodes=``
+     - Sets the number of virtual machines for each cluster. The default is 3.
+   * - ``-c=``, ``--clusters=``
+     - Creates more than one cluster, for example to work on multi-cluster or
+       mirroring
+   * - ``-i=``, ``--ceph-image=``
+     - Uses another Ceph image, such as a build of your own branch
+
+To delete the cluster:
+
+.. prompt:: bash $
+
+   kcli delete plan -y ceph
+
+Full setup with live rebuild
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``start-cluster.sh`` is the script that the end-to-end tests use. With
+``--dev-mode`` it rebuilds the frontend each time you change it. Run it in the
+top directory of your Ceph clone:
+
+.. prompt:: bash $
+
+   ./src/pybind/mgr/dashboard/ci/cephadm/start-cluster.sh --dev-mode
+
+Add ``--expanded`` to get a cluster with enough hosts and OSDs to deploy
+services.
+
+.. _dashdevel-pre-commit:
+
+Turn on the pre-commit hook
+---------------------------
+
+The hook formats and lints your frontend changes each time you commit, so that
+you find problems before the CI does. Turn it on once for each clone:
+
+.. prompt:: bash $
+
+   cd src/pybind/mgr/dashboard/frontend
+   npm ci
+   npm run prepare-husky
+
+When you commit TypeScript, SCSS or Gherkin files, the hook runs ``npm run fix``
+and then ``npm run lint``. When you commit only HTML files, it runs
+``npm run lint:html``.
 
 .. note::
 
-  Independently of which of these environments you will choose, you need to
-  compile Ceph in that environment. If you compiled Ceph on your host system,
-  you would have to recompile it on Docker to be able to switch to a Docker
-  based solution. The same is true vice versa. If you previously used a
-  Docker development environment and compiled Ceph there and you now want to
-  switch to your host system, you will also need to recompile Ceph (or
-  compile Ceph using another separate repository).
+   After ``npm run fix``, the hook adds all changes in the ``frontend`` directory
+   to your commit. Stash the changes that don't belong to it first.
 
-  `ceph-dev`_ is an exception to this rule as one of the options it provides
-  is `build-free`_. This is accomplished through a Ceph installation using
-  RPM system packages. You will still be able to work with a local GitHub
-  repository like you are used to.
+.. _dashdevel-dev-server:
 
+Run the frontend with live reload
+---------------------------------
 
-Development environment on your host system
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The development server shows your frontend changes in the browser as soon as you
+save them, and sends API requests to your cluster.
 
-- No need to learn or have experience with Docker, jump in right away.
+#. Install the packages. You need the Node.js version that is in the
+   ``.nvmrc`` file, see :ref:`dashdevel-frontend`.
 
-- Limited amount of scripts to support automation (like Ceph compilation).
+   .. prompt:: bash $
 
-- No pre-configured easy-to-start services (Prometheus, Grafana, etc).
+      cd src/pybind/mgr/dashboard/frontend
+      npm ci
 
-- Limited amount of host operating systems supported, depending on which
-  Ceph version is supposed to be used.
+#. Copy ``proxy.conf.json.sample`` to ``proxy.conf.json`` and set each
+   ``target`` to the address of your Dashboard.
+#. Start the server:
 
-- Dependencies need to be installed on your host.
+   .. prompt:: bash $
 
-- You might find yourself in the situation where you need to upgrade your
-  host operating system (for instance due to a change of the GCC version used
-  to compile Ceph).
+      npm start
 
+#. Open https://localhost:4200.
 
-Development environments based on Docker
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+See your backend changes
+------------------------
 
-- Some overhead in learning Docker if you are not used to it yet.
+The Manager loads the Python code when the module starts, so restart the module
+after a change. With vstart:
 
-- Both Docker projects provide you with scripts that help you getting started
-  and automate recurring tasks.
+.. prompt:: bash $
 
-- Both Docker environments come with partly pre-configured external services
-  which can be used to attach to or complement Ceph Dashboard features, like
+   ./bin/ceph mgr module disable dashboard
+   ./bin/ceph mgr module enable dashboard
 
-  - Prometheus
-  - Grafana
-  - Node-Exporter
-  - Shibboleth
-  - HAProxy
+With ceph-dev:
 
-- Works independently of the operating system you use on your host.
+.. prompt:: bash $
 
-
-.. _build-free: https://github.com/rhcs-dashboard/ceph-dev#quick-install-rpm-based
-
-vstart on your host system
---------------------------
-
-The vstart script is usually called from your `build/` directory like so:
-
-.. code::
-
-  ../src/vstart.sh -n -d
-
-In this case ``-n`` ensures that a new vstart cluster is created and that a
-possibly previously created cluster isn't re-used. ``-d`` enables debug
-messages in log files. There are several more options to chose from. You can
-get a list using the ``--help`` argument.
-
-At the end of the output of vstart, there should be information about the
-dashboard and its URLs::
-
-  vstart cluster complete. Use stop.sh to stop. See out/* (e.g. 'tail -f out/????') for debug output.
-
-  dashboard urls: https://192.168.178.84:41259, https://192.168.178.84:43259, https://192.168.178.84:45259
-    w/ user/pass: admin / admin
-
-During development (especially in backend development), you also want to
-check on occasions if the dashboard manager module is still running. To do so
-you can call `./bin/ceph mgr services` manually. It will list all the URLs of
-successfully enabled services. Only URLs of services which are available over
-HTTP(S) will be listed there. Ceph Dashboard is one of these services. It
-should look similar to the following output:
-
-.. code::
-
-  $ ./bin/ceph mgr services
-  {
-      "dashboard": "https://home:41931/"
-  }
-
-By default, this environment uses a randomly chosen port for Ceph Dashboard
-and you need to use this command to find out which one it has become.
-
-Docker
-------
-
-Docker development environments usually ship with a lot of useful scripts.
-``ceph-dev-docker`` for instance contains a file called `start-ceph.sh`,
-which cleans up log files, always starts a Rados Gateway service, sets some
-Ceph Dashboard configuration options and automatically runs a frontend proxy,
-all before or after starting up your vstart cluster.
-
-Instructions on how to use those environments are contained in their
-respective repository README files.
-
-- ceph-dev-docker_
-- ceph-dev_
-
-.. _ceph-dev-docker: https://github.com/ricardoasmarques/ceph-dev-docker
-.. _ceph-dev: https://github.com/rhcs-dashboard/ceph-dev
+   docker compose exec ceph /docker/restart-dashboard.sh
