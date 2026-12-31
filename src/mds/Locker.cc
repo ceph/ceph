@@ -3510,7 +3510,7 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
 	  << " flags 0x" << std::hex << m->flags << std::dec << dendl;
 
   Session *session = mds->get_session(m);
-  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping()) {
+  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping_or_draining()) {
     if (!session) {
       dout(5) << " no session, dropping " << *m << dendl;
       return;
@@ -4385,7 +4385,7 @@ void Locker::handle_client_cap_release(const cref_t<MClientCapRelease> &m)
   client_t client = m->get_source().num();
   dout(10) << "handle_client_cap_release " << *m << dendl;
 
-  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping()) {
+  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping_or_draining()) {
     mds->wait_for_replay(new C_MDS_RetryMessage(mds, m));
     return;
   }
@@ -4829,7 +4829,7 @@ SimpleLock *Locker::get_lock(int lock_type, const MDSCacheObjectInfo &info)
 void Locker::handle_lock(const cref_t<MLock> &m)
 {
   // nobody should be talking to us during recovery.
-  ceph_assert(mds->is_rejoin() || mds->is_clientreplay() || mds->is_active() || mds->is_stopping());
+  ceph_assert(mds->is_rejoin() || mds->is_clientreplay() || mds->is_active() || mds->is_stopping_or_draining());
 
   SimpleLock *lock = get_lock(m->get_lock_type(), m->get_object_info());
   if (!lock) {
@@ -5578,7 +5578,7 @@ bool Locker::defer_nudge_for_export(CInode *in)
 {
   for (const auto& dir : in->get_dirfrags()) {
     if (dir->is_auth() && dir->is_subtree_root() &&
-        (dir->is_exporting() || (mds->is_stopping() && !in->is_mdsdir()))) {
+        (dir->is_exporting() || (mds->is_leaving() && !in->is_mdsdir()))) {
       return true;
     }
   }

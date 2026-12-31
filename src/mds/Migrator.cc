@@ -913,6 +913,24 @@ bool Migrator::export_try_grab_locks(CDir *dir, MutationRef& mut)
 }
 
 
+/* Rank 0 drains with the active role (see
+ * MDCache::drain_root_rank_pass()). It ignores an export pin to a rank
+ * that cannot take metadata, for example a pin to rank 0. A rank that
+ * leaves (up:stopping, or up:draining of a rank other than 0) ignores all
+ * export pins.
+ */
+static bool ignores_export_pin(MDSRank *mds, const CDir *dir)
+{
+  if (mds->is_leaving())
+    return true;
+  if (!mds->mdsmap->is_drain_requested(mds->get_nodeid()))
+    return false;
+  const mds_rank_t pin = dir->get_export_pin();
+  return pin >= 0 &&
+         (!mds->mdsmap->has_active_role(pin) ||
+          mds->mdsmap->is_draining_or_drained(pin));
+}
+
 /** export_dir(dir, dest)
  * public method to initiate an export.
  * will fail if the directory is freezing, frozen, unpinnable, or a system
@@ -934,16 +952,16 @@ void Migrator::export_dir(CDir *dir, mds_rank_t dest)
    */
   const bool in_dest_stray = in_stray &&
     parent->get_parent_dir()->ino() == MDS_INO_MDSDIR(dest);
-  if (!mds->is_stopping() && !dir->is_exportable(dest) && dir->get_num_head_items() > 0) {
+  if (!ignores_export_pin(mds, dir) && !dir->is_exportable(dest) && dir->get_num_head_items() > 0) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": dir is export pinned" << dendl;
     return;
-  } else if (!(mds->is_active() || mds->is_stopping())) {
+  } else if (!(mds->is_active() || mds->is_stopping_or_draining())) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": not active" << dendl;
     return;
   } else if (mdcache->is_readonly()) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": read-only FS, no exports for now" << dendl;
     return;
-  } else if (!mds->mdsmap->is_active(dest)) {
+  } else if (!mds->mdsmap->has_active_role(dest)) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": destination not active" << dendl;
     return;
   } else if (mds->mdsmap->is_draining_or_drained(dest) && !in_dest_stray) {
@@ -2473,7 +2491,7 @@ void Migrator::handle_export_discover(const cref_t<MExportDirDiscover> &m, bool 
   // note import state
   dirfrag_t df = m->get_dirfrag();
 
-  if (!started && !mds->is_active()) {
+  if (!started && !mds->has_active_role()) {
     dout(7) << " not active, send NACK " << dendl;
     mds->send_message_mds(make_message<MExportDirDiscoverAck>(df, m->get_tid(), false), from);
     return;
@@ -2497,7 +2515,7 @@ void Migrator::handle_export_discover(const cref_t<MExportDirDiscover> &m, bool 
       return;
     }
     ceph_assert(it->second.state == IMPORT_DISCOVERING);
-    if (!mds->is_active()) {
+    if (!mds->has_active_role()) {
       // e.g. went up:stopping while waiting on path_traverse; nothing is
       // pinned yet, so just drop the import state and NACK the exporter.
       dout(7) << " no longer active, send NACK " << dendl;
@@ -2769,7 +2787,7 @@ void Migrator::handle_export_prep(const cref_t<MExportDirPrep> &m, bool did_assi
 
 
   bool success = true;
-  if (mds->is_active()) {
+  if (mds->has_active_role()) {
     // open all bounds
     set<CDir*> import_bounds;
     for (map<inodeno_t,fragset_t>::iterator p = import_bound_fragset.begin();
@@ -3786,7 +3804,7 @@ void Migrator::decode_import_dir(bufferlist::const_iterator& blp,
 
 void Migrator::handle_export_notify(const cref_t<MExportDirNotify> &m)
 {
-  if (!(mds->is_clientreplay() || mds->is_active() || mds->is_stopping())) {
+  if (!(mds->is_clientreplay() || mds->is_active() || mds->is_stopping_or_draining())) {
     return;
   }
 

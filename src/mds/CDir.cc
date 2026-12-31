@@ -3176,7 +3176,10 @@ bool CDir::can_rep() const
   if (!is_rep()) 
     return true;
 
-  unsigned mds_num = mdcache->mds->get_mds_map()->get_num_mds(MDSMap::STATE_ACTIVE);
+  // count rank 0 in up:draining, like MDCache::send_dir_updates()
+  std::set<mds_rank_t> active;
+  mdcache->mds->get_mds_map()->get_active_role_mds_set(active);
+  unsigned mds_num = active.size();
   if ((mds_num - 1) > get_replicas().size()) 
     return true;
   

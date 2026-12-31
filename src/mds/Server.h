@@ -407,9 +407,10 @@ public:
 
 private:
   /**
-   * Return true if this rank drops a session open request: a rank in
-   * up:stopping that is the root rank, that capped its log, or for which
-   * MDCache::has_auth_subtree_except_mdsdir() is false.
+   * Return true if this rank drops a session open request: a rank that
+   * leaves (MDSRank::is_leaving()) and that is the root rank, that capped
+   * its log, or for which MDCache::has_auth_subtree_except_mdsdir() is
+   * false. Rank 0 in up:draining does not leave: it accepts the request.
    */
   bool drops_session_open() const;
 

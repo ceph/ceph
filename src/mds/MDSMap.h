@@ -404,11 +404,13 @@ public:
    * Get a rank of `mask` that can take the metadata of a rank that stops or
    * drains: the rank is lower than max_mds, it is up:active, and it is not
    * in the draining set or the drained set. Return `prefer` if it fits.
-   * Else return the lowest rank that fits, or MDS_RANK_NONE if no rank
-   * fits.
+   * Else return the rank at the index `key` modulo the number of ranks
+   * that fit, in the order of the ranks. With `key` 0, this is the lowest
+   * rank that fits. Return MDS_RANK_NONE if no rank fits.
    */
   mds_rank_t get_active_import_rank(const max_mds_bitset_t& mask,
-                                    mds_rank_t prefer) const {
+                                    mds_rank_t prefer,
+                                    uint64_t key = 0) const {
     auto fits = [&](mds_rank_t r) {
       return r >= 0 && r < max_mds && r < MAX_MDS && mask.test(r) &&
              is_active(r) && !is_draining_or_drained(r);
@@ -416,12 +418,16 @@ public:
     if (fits(prefer)) {
       return prefer;
     }
+    std::vector<mds_rank_t> ranks;
     for (mds_rank_t r = 0; r < max_mds && r < MAX_MDS; ++r) {
       if (fits(r)) {
-        return r;
+        ranks.push_back(r);
       }
     }
-    return MDS_RANK_NONE;
+    if (ranks.empty()) {
+      return MDS_RANK_NONE;
+    }
+    return ranks[key % ranks.size()];
   }
 
   mds_rank_t get_tableserver() const { return tableserver; }
@@ -666,6 +672,33 @@ public:
   /* The rank is drained and no daemon holds it. */
   bool is_drained_down(mds_rank_t m) const {
     return drained.count(m) && !up.count(m);
+  }
+  /**
+   * Get the state that the daemon of rank `rank` requests when its cache
+   * is empty at the end of up:rejoin (MDSRank::rejoin_done()). The rank
+   * finished its drain or its stop before the last failure.
+   *
+   * Return STATE_DRAINED for a rank other than 0 in the draining set:
+   * "fs drain" needs monitors of Vampire or later. Also return
+   * STATE_DRAINED for a rank other than 0 that is below max_mds or below
+   * the highest rank in "in", if `min_mon_release` is Vampire or later.
+   * Else return STATE_STOPPED, as before Vampire.
+   * STATE_STOPPED removes the rank from "in", and "in" must have no gap.
+   * A monitor older than Vampire does not know STATE_DRAINED.
+   */
+  DaemonState get_empty_rejoin_state(mds_rank_t rank,
+                                     ceph_release_t min_mon_release) const {
+    if (rank == 0) {
+      return STATE_STOPPED;
+    }
+    if (is_drain_requested(rank)) {
+      return STATE_DRAINED;
+    }
+    if (min_mon_release >= ceph_release_t::vampire &&
+        (rank < max_mds || rank < get_last_in_mds())) {
+      return STATE_DRAINED;
+    }
+    return STATE_STOPPED;
   }
   /**
    * True if the rank must not receive metadata: it drains or it is drained.
