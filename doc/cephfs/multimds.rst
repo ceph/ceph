@@ -428,7 +428,12 @@ This option can be set via:
     setfattr -n ceph.dir.bal.mask -v 1,2 /usr/share/images
     setfattr -n ceph.dir.bal.mask -v 3,4 /usr/share/backups
 
-.. note:: The ``balance_automate`` setting must be ``true`` for ``ceph.dir.bal.mask`` to have any effect.
+.. note:: While ``mds_bal_export_pin`` is ``true``, a directory whose rank is
+   not in its ``ceph.dir.bal.mask`` moves to a rank of the mask. This move
+   also occurs when ``balance_automate`` is ``false``. The directory does not
+   move if it is empty, if it has an export pin or inherits one, or if no rank
+   of the mask is below ``max_mds``. To balance the load among the ranks of
+   the mask, ``balance_automate`` must be ``true``.
 
 ``/usr/share/images`` and ``/usr/share/backups`` are distributed within the MDS rank groups 1,2 and 3,4, respectively.
 
