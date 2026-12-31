@@ -74,6 +74,10 @@ public:
     const hobject_t& soid,
     std::string&& key) const final;
 
+  bool has_snapsets() const final {
+    return !sinfo.is_nonprimary_shard(get_shard());
+  }
+
   // used by PG::PGLogEntryHandler, see osd/PGLogTrimmer.h
   const ECUtil::stripe_info_t &ec_get_sinfo() const {
     return sinfo;

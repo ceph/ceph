@@ -490,6 +490,9 @@ public:
   virtual seastar::future<> stop() = 0;
   virtual void on_actingset_changed(bool same_primary) = 0;
   virtual bool auto_repair_supported() const { return false; }
+  /// false on an EC shard that cannot be the primary: it keeps only the
+  /// object info, so its heads have no snapset
+  virtual bool has_snapsets() const { return true; }
 
   /// The allocation unit of the store. The store is asked only once.
   seastar::future<uint64_t> get_store_min_alloc_size();

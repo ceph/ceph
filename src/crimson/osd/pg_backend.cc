@@ -146,7 +146,10 @@ PGBackend::decode_metadata2(
         crimson::ct_error::enoent::make()));
   }
 
-  if (oid.is_head()) {
+  if (oid.is_head() && !has_snapsets()) {
+    // an empty snapset, as the classic get_snapset_context() makes
+    ret->ssc = new crimson::osd::SnapSetContext(oid.get_snapdir());
+  } else if (oid.is_head()) {
     // Returning object_corrupted when the object exsits and the
     // Snapset is either not found or empty.
     bool object_corrupted = true;
