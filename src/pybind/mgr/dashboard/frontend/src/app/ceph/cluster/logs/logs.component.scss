@@ -41,12 +41,10 @@
 
 // Action buttons (download/copy)
 .log-actions {
-  position: absolute;
-  top: var(--cds-spacing-03);
-  right: var(--cds-spacing-03);
   display: flex;
+  justify-content: flex-end;
   gap: var(--cds-spacing-02);
-  z-index: 1;
+  margin-bottom: var(--cds-spacing-03);
 }
 
 // Log entries container
