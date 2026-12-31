@@ -22,8 +22,8 @@ const StorageType = {
 export class OverviewStorageService {
   private readonly prom = inject(PrometheusService);
   private readonly formatter = inject(FormatterService);
-  private readonly AVG_CONSUMPTION_QUERY = 'sum(rate(ceph_osd_stat_bytes_used[7d])) * 86400';
-  private readonly TIME_UNTIL_FULL_QUERY = `(sum(ceph_osd_stat_bytes)) / (sum(rate(ceph_osd_stat_bytes_used[7d])) * 86400)`;
+  private readonly AVG_CONSUMPTION_QUERY = 'sum(deriv(ceph_osd_stat_bytes_used[7d])) * 86400';
+  private readonly TIME_UNTIL_FULL_QUERY = `(sum(ceph_osd_stat_bytes) - sum(ceph_osd_stat_bytes_used)) / (sum(deriv(ceph_osd_stat_bytes_used[7d])) * 86400)`;
   private readonly TOTAL_RAW_USED_QUERY = 'sum(ceph_osd_stat_bytes_used)';
   private readonly OBJECT_POOLS_COUNT_QUERY = 'count(ceph_pool_metadata{application="Object"})';
   private readonly RAW_USED_BY_STORAGE_TYPE_QUERY =
