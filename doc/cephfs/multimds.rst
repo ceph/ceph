@@ -520,6 +520,13 @@ Therefore, max_mds should be adjusted carefully because MDS performance may decr
 
     # The subtree is now moved to MDS rank 0.
 
+A rank that stops sends a subtree with a mask directly to a rank of the mask
+if a rank of the mask is active and lower than ``max_mds``. The rank uses the
+mask in its cache, which can be some seconds older than a change of the mask
+with ``setfattr``. Then the subtree can go to a rank of the old mask. That
+rank sends the subtree on if the rank is not in the new mask and the directory
+is not empty.
+
 **Restrictions**: Since the inode of the root directory is always implicitly pinned to MDS rank 0,
 it's required to include MDS rank 0 when adjusting the ``ceph.dir.bal.mask`` for the ``/`` directory.
 
