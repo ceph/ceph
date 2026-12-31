@@ -37,3 +37,19 @@
     </cd-table-actions>
   </div>
 </cd-table>
+<ng-template
+  #hostNameTpl
+  let-value="data.value"
+>
+  @if (value && canReadHosts) {
+    <a
+      cdsLink
+      [routerLink]="[hostViewUrl, value | encodeUri]"
+      (click)="$event.stopPropagation()"
+    >
+      {{ value }}
+    </a>
+  } @else {
+    <span>{{ value || '-' }}</span>
+  }
+</ng-template>

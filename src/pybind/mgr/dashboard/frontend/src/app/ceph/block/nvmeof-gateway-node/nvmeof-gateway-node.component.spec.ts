@@ -97,6 +97,7 @@ describe('NvmeofGatewayNodeComponent', () => {
   ];
 
   configureTestBed({
+    declarations: [NvmeofGatewayNodeComponent],
     imports: [
       BrowserAnimationsModule,
       CephSharedModule,
@@ -385,6 +386,7 @@ describe('NvmeofGatewayNodeComponent', () => {
     spyOn(nvmeofService, 'listGatewayGroups').and.returnValue(of([[]]));
     spyOn(hostService, 'checkHostsFactsAvailable').and.returnValue(true);
     fixture.detectChanges();
+    tick(100);
 
     component.getHosts(context);
 
@@ -516,6 +518,64 @@ describe('NvmeofGatewayNodeComponent', () => {
       placement: {
         hosts: ['host2']
       }
+    });
+  });
+  describe('Gateway hostname navigation', () => {
+    function renderHostname(value: string) {
+      const view = component.hostNameTpl.createEmbeddedView({
+        data: { value }
+      });
+      view.detectChanges();
+
+      const span = view.rootNodes.find((node) => node.nodeName === 'SPAN') as HTMLElement;
+
+      const link = span.querySelector('a');
+      const text = span.textContent.trim();
+      const href = link?.getAttribute('href');
+
+      view.destroy();
+
+      return { text, href };
+    }
+
+    it('should link to the host in details mode with read permission', () => {
+      component.mode = 'details';
+      component.canReadHosts = true;
+
+      const result = renderHostname('gateway-node-1');
+
+      expect(result.text).toBe('gateway-node-1');
+      expect(result.href).toBe('/hosts/gateway-node-1');
+    });
+
+    it('should display plain text without host read permission', () => {
+      component.mode = 'details';
+      component.canReadHosts = false;
+
+      const result = renderHostname('gateway-node-1');
+
+      expect(result.text).toBe('gateway-node-1');
+      expect(result.href).toBeUndefined();
+    });
+
+    it('should not display a host link in selector mode', () => {
+      component.mode = 'selector';
+      component.canReadHosts = true;
+
+      const result = renderHostname('gateway-node-1');
+
+      expect(result.text).toBe('gateway-node-1');
+      expect(result.href).toBeUndefined();
+    });
+
+    it('should display a placeholder for a missing hostname', () => {
+      component.mode = 'details';
+      component.canReadHosts = true;
+
+      const result = renderHostname('');
+
+      expect(result.text).toBe('-');
+      expect(result.href).toBeUndefined();
     });
   });
 });

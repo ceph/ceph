@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, TemplateRef, ViewChild } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { NvmeofService } from '~/app/shared/api/nvmeof.service';
 import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
@@ -17,6 +17,7 @@ import { DeleteConfirmationModalComponent } from '~/app/shared/components/delete
 import { NvmeofStateService } from '../nvmeof-state.service';
 import { combineLatest, Subject } from 'rxjs';
 import { catchError, takeUntil, tap } from 'rxjs/operators';
+import { ImageSpec } from '~/app/shared/models/image-spec';
 
 @Component({
   selector: 'cd-nvmeof-subsystem-namespaces-list',
@@ -27,6 +28,16 @@ import { catchError, takeUntil, tap } from 'rxjs/operators';
 export class NvmeofSubsystemNamespacesListComponent implements OnInit, OnDestroy {
   subsystemNQN: string;
   group: string;
+  @ViewChild('poolNameTpl', { static: true })
+  poolNameTpl!: TemplateRef<any>;
+  @ViewChild('imageNameTpl', { static: true })
+  imageNameTpl!: TemplateRef<any>;
+
+  readonly imageViewUrl = '/block/rbd';
+  canReadImages = false;
+
+  readonly poolViewUrl = '/pool/view';
+  canReadPools = false;
   namespacesColumns: any;
   tableActions: CdTableAction[];
   selection = new CdTableSelection();
@@ -47,7 +58,18 @@ export class NvmeofSubsystemNamespacesListComponent implements OnInit, OnDestroy
     private route: ActivatedRoute,
     private nvmeofStateService: NvmeofStateService
   ) {
-    this.permission = this.authStorageService.getPermissions().nvmeof;
+    const permissions = this.authStorageService.getPermissions();
+    this.permission = permissions.nvmeof;
+    this.canReadPools = !!permissions.pool?.read;
+    this.canReadImages = !!permissions.rbdImage?.read;
+  }
+
+  getImageUri(row: NvmeofSubsystemNamespace): string {
+    return new ImageSpec(
+      row.rbd_pool_name,
+      row.rados_namespace_name || '',
+      row.rbd_image_name
+    ).toStringEncoded();
   }
 
   ngOnInit() {
@@ -74,11 +96,13 @@ export class NvmeofSubsystemNamespacesListComponent implements OnInit, OnDestroy
       {
         name: $localize`Pool`,
         prop: 'rbd_pool_name',
+        cellTemplate: this.poolNameTpl,
         flexGrow: 2
       },
       {
         name: $localize`Image`,
         prop: 'rbd_image_name',
+        cellTemplate: this.imageNameTpl,
         flexGrow: 3
       },
       {

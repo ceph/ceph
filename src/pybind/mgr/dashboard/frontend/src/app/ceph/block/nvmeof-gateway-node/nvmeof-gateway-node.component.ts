@@ -77,6 +77,8 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
   gatewayDetails: DetailItem[] = [];
 
   permission: Permission;
+  readonly hostViewUrl = '/hosts';
+  canReadHosts: boolean;
   columns: CdTableColumn[] = [];
   hosts: Host[] = [];
   isLoadingHosts = false;
@@ -102,7 +104,9 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
     private taskWrapper: TaskWrapperService,
     private notificationService: NotificationService
   ) {
-    this.permission = this.authStorageService.getPermissions().nvmeof;
+    const permissions = this.authStorageService.getPermissions();
+    this.permission = permissions.nvmeof;
+    this.canReadHosts = !!permissions.hosts?.read;
   }
 
   ngOnInit(): void {
