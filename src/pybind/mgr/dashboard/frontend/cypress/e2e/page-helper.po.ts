@@ -37,7 +37,7 @@ export abstract class PageHelper {
     name = name || 'index';
     const page = this.pages[name];
 
-    cy.visit(page.url);
+    cy.softVisit(page.url);
     cy.get(page.id);
   }
 
