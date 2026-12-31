@@ -1221,6 +1221,15 @@ void Client::_fragmap_remove_stopped_mds(Inode *in, mds_rank_t mds)
       in->fragmap.erase(p++);
     else
       ++p;
+  // Only a reply of the auth rank changes the replica map, so a stopped
+  // rank can stay in it. Remove the rank, and each list with no rank.
+  for (auto p = in->frag_repmap.begin(); p != in->frag_repmap.end(); ) {
+    std::erase(p->second, mds);
+    if (p->second.empty())
+      p = in->frag_repmap.erase(p);
+    else
+      ++p;
+  }
 }
 
 Inode * Client::add_update_inode(InodeStat *st, utime_t from,
@@ -2202,6 +2211,8 @@ mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
           auto& repmap = repmapit->second;
           auto r = ceph::util::generate_random_number<uint64_t>(0, repmap.size()-1);
           mds = repmap.at(r);
+          if (phash_diri)
+            *phash_diri = in;
         }
       } else {
         auto it = in->fragmap.find(fg);
@@ -2461,8 +2472,16 @@ int Client::make_request(MetaRequest *request,
 	  ldout(cct, 10) << " target mds." << mds << " has stopped, remove it from fragmap" << dendl;
 	  _fragmap_remove_stopped_mds(hash_diri, mds);
 	} else {
-	  ldout(cct, 10) << " target mds." << mds << " has stopped, trying a random mds" << dendl;
-	  request->resend_mds = _get_random_up_mds();
+	  mds_rank_t other = _get_random_up_mds();
+	  if (other == MDS_RANK_NONE) {
+	    // without a wait, the loop would hold client_lock, and no new
+	    // MDSMap could come in
+	    ldout(cct, 10) << " target mds." << mds << " has stopped and no mds is up, waiting for new mdsmap" << dendl;
+	    wait_on_list(waiting_for_mdsmap);
+	  } else {
+	    ldout(cct, 10) << " target mds." << mds << " has stopped, trying mds." << other << dendl;
+	    request->resend_mds = other;
+	  }
 	}
       } else {
 	ldout(cct, 10) << " target mds." << mds << " not active, waiting for new mdsmap" << dendl;
