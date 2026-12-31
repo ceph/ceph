@@ -15,7 +15,7 @@ export class RolesPageHelper extends PageHelper {
     cy.get('cd-rgw-account-roles-list cd-table-actions button[aria-label="Create"]')
       .should('exist')
       .click();
-    cy.get('cds-modal').should('be.visible');
+    cy.get('cds-modal .cds--modal-container').should('be.visible');
     cy.get('#role_name').type(name);
     cy.get('#role_assume_policy_doc')
       .clear()
@@ -33,7 +33,7 @@ export class RolesPageHelper extends PageHelper {
       .should('exist')
       .click();
     cy.get('cds-overflow-menu-option[aria-label="Edit"]').should('exist').click();
-    cy.get('cds-modal').should('be.visible');
+    cy.get('cds-modal .cds--modal-container').should('be.visible');
 
     cy.get('cds-number[formControlName="max_session_duration"] input')
       .clear()
@@ -58,7 +58,7 @@ export class RolesPageHelper extends PageHelper {
       .should('exist')
       .click();
     cy.get('cds-overflow-menu-option[aria-label="Delete"]').should('exist').click();
-    cy.get('cds-modal').should('be.visible');
+    cy.get('cds-modal .cds--modal-container').should('be.visible');
     cy.get('cds-modal [aria-label="confirmation"]').click({ force: true });
     cy.get('cds-modal').contains('button', 'Delete Role').click();
     cy.get('cds-modal').should('not.exist');

@@ -32,7 +32,7 @@ cypress_run () {
 
     rm -f cypress/reports/results-*.xml || true
 
-    npx --no-install cypress run ${CYPRESS_ARGS} --browser chrome --headless --config "$override_config"
+    npx --no-install cypress run ${CYPRESS_ARGS} --browser electron --headless --config "$override_config"
 }
 
 : ${CEPH_DEV_FOLDER:=${PWD}}

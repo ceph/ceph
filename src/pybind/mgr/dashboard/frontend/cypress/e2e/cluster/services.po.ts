@@ -51,7 +51,7 @@ export class ServicesPageHelper extends PageHelper {
           cy.get('#service_id').type('foo');
           unmanaged
             ? cy.get('cds-checkbox#unmanaged input[type="checkbox"]').check({ force: true })
-            : cy.get('#count').clear().type(String(count));
+            : cy.get('cds-number#count input').clear().type(String(count));
           break;
 
         case 'ingress':
@@ -69,14 +69,14 @@ export class ServicesPageHelper extends PageHelper {
           cy.get('#service_id').type('testnfs');
           unmanaged
             ? cy.get('cds-checkbox#unmanaged input[type="checkbox"]').check({ force: true })
-            : cy.get('#count').clear().type(String(count));
+            : cy.get('cds-number#count input').clear().type(String(count));
           break;
 
         case 'smb':
           cy.get('#service_id').type('testsmb');
           unmanaged
             ? cy.get('cds-checkbox#unmanaged input[type="checkbox"]').check({ force: true })
-            : cy.get('#count').clear().type(String(count));
+            : cy.get('cds-number#count input').clear().type(String(count));
           cy.get('#cluster_id').type('cluster_foo');
           cy.get('#config_uri').type('rados://.smb/foo/scc.toml');
           break;
@@ -117,7 +117,7 @@ export class ServicesPageHelper extends PageHelper {
           cy.get('#service_id').type('test');
           unmanaged
             ? cy.get('cds-checkbox#unmanaged input[type="checkbox"]').check({ force: true })
-            : cy.get('#count').clear().type(String(count));
+            : cy.get('cds-number#count input').clear().type(String(count));
           break;
       }
       cy.wait(1000);
@@ -136,7 +136,10 @@ export class ServicesPageHelper extends PageHelper {
     cy.get(`${this.pages.create.id}`).within(() => {
       cy.get('cds-select#service_type select').should('be.disabled');
       cy.get('#service_id').should('be.disabled');
-      cy.get('#count').clear().type(daemonCount);
+      // wait for the form to be populated with the existing spec, otherwise
+      // the async response would overwrite the count typed below
+      cy.get('cds-number#count input').should('not.have.value', '');
+      cy.get('cds-number#count input').clear().type(daemonCount);
       cy.get('cd-submit-button').click();
     });
   }
@@ -180,7 +183,7 @@ export class ServicesPageHelper extends PageHelper {
 
   checkExist(serviceName: string, exist: boolean) {
     this.getTableCell(this.columnIndex.service_name, serviceName).should(($elements) => {
-      const services = $elements.map((_, el) => el.textContent).get();
+      const services = $elements.map((_, el) => (el.textContent || '').trim()).get();
       if (exist) {
         expect(services).to.include(serviceName);
       } else {

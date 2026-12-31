@@ -285,7 +285,6 @@ export class OsdFormComponent extends CdForm implements OnInit, OnDestroy {
     this.osdService.getDeploymentOptions().subscribe((options) => {
       this.deploymentOptions = options;
       if (!this.osdService.selectedFormValues) {
-        this.form.get('deploymentMode').setValue('automatic', { emitEvent: false });
         this.form.get('deploymentOption').setValue(this.deploymentOptions?.recommended_option);
       }
 
@@ -570,7 +569,6 @@ export class OsdFormComponent extends CdForm implements OnInit, OnDestroy {
           complete: () => {
             this.isSubmitLoading = false;
             this.navigateAfterCreate();
-            this.previewButtonPanel.submitButton.loading = false;
           }
         });
     }

@@ -23,7 +23,7 @@
     "pree2e": "rm -f cypress/reports/results-*.xml || true",
     "e2e": "start-test 4200 'cypress open'",
     "pree2e:ci": "npm run pree2e",
-    "e2e:ci": "start-test 4200 'cypress run -b chrome --headless'",
+    "e2e:ci": "start-test 4200 'cypress run -b electron --headless'",
     "lint:eslint": "ng lint",
     "lint:prettier": "prettier --list-different \"{src,cypress}/**/*.{ts,scss,html,feature}\"",
     "lint:html": "eslint \"src/**/*.html\" && prettier --check \"src/**/*.html\"",
