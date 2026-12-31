@@ -2106,6 +2106,34 @@ TEST(ECUtil, nonprimary_shards_identity_mapping)
             ECUtil::nonprimary_shards(4, 2, mapping, 2));
 }
 
+TEST(ECUtil, shard_range_to_ro_extents)
+{
+  const uint64_t chunk_size = 4096;
+  stripe_info_t s(3, 2, chunk_size * 3);
+  // a shard range of each raw shard maps back to its ro range
+  for (unsigned raw = 0; raw < 3; raw++) {
+    const shard_id_t shard = s.get_shard(raw_shard_id_t(raw));
+    for (uint64_t off = 0; off < 3 * chunk_size; off += 1024) {
+      for (uint64_t len = 1024; len <= 3 * chunk_size; len += 1024) {
+        std::map<uint64_t, uint64_t> m;
+        s.shard_range_to_ro_extents(shard, off, len, m);
+        uint64_t total = 0;
+        for (auto [ro_off, ro_len] : m) {
+          EXPECT_EQ(s.get_raw_shard(shard),
+                    raw_shard_id_t((ro_off / chunk_size) % 3));
+          EXPECT_EQ(ro_off / chunk_size, (ro_off + ro_len - 1) / chunk_size);
+          auto [shard_off, shard_len] =
+            s.ro_range_to_shard_range(ro_off, ro_len, raw_shard_id_t(raw));
+          EXPECT_EQ(off + total, shard_off);
+          EXPECT_EQ(ro_len, shard_len);
+          total += ro_len;
+        }
+        EXPECT_EQ(len, total);
+      }
+    }
+  }
+}
+
 TEST(ECUtil, ro_range_to_shard_range)
 {
   const uint64_t chunk_size = 4096;

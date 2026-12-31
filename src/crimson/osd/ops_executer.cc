@@ -744,8 +744,9 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     });
   case CEPH_OSD_OP_SPARSE_READ:
     if (op_info.ec_direct_read()) {
-      // not yet: the client sends the whole read to the primary
-      return crimson::ct_error::eagain::make();
+      return do_read_op([this, &osd_op](auto& backend, const auto& os) {
+        return backend.direct_sparse_read(os, osd_op, delta_stats);
+      });
     }
     return do_read_op([this, &osd_op](auto& backend, const auto& os) {
       return backend.sparse_read(os, osd_op, delta_stats);

@@ -857,6 +857,20 @@ public:
     return stripes * stripe_width + (int)raw_shard * chunk_size + chunk_offset;
   }
 
+  /// add the ro extents of a shard range to m, one or more per chunk
+  void shard_range_to_ro_extents(shard_id_t shard, uint64_t off, uint64_t len,
+                                 std::map<uint64_t, uint64_t>& m) const {
+    uint64_t ro_offset = shard_offset_to_ro_offset(shard, off);
+    uint64_t to_next_chunk = ((off / chunk_size) + 1) * chunk_size - off;
+    uint64_t ro_len = std::min(to_next_chunk, len);
+    while (len > 0) {
+      m.emplace(ro_offset, ro_len);
+      len -= ro_len;
+      ro_offset += ro_len + stripe_width - chunk_size;
+      ro_len = std::min(len, chunk_size);
+    }
+  }
+
   std::pair<uint64_t, uint64_t> chunk_aligned_ro_range_to_shard_ro_range(
       uint64_t off, uint64_t len) const;
 

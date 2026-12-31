@@ -867,6 +867,26 @@ ECBackend::_read_local(
       shard_off, shard_len, flags));
 }
 
+// Reads the shard range dense, where the classic
+// ECBackend::objects_readv_sync() reads only the extents of a fiemap.
+ECBackend::ll_read_ierrorator::future<ECBackend::sparse_read_result_t>
+ECBackend::_sparse_read_local(
+  const hobject_t& hoid,
+  uint64_t off,
+  uint64_t len,
+  uint32_t flags)
+{
+  const auto [shard_off, shard_len] = extent_to_shard_extent(off, len);
+  sparse_read_result_t result;
+  auto& [extents, bl] = result;
+  bl = co_await _read_local(hoid, off, len, flags);
+  if (bl.length()) {
+    sinfo.shard_range_to_ro_extents(get_shard(), shard_off, bl.length(),
+                                    extents);
+  }
+  co_return result;
+}
+
 ECBackend::ll_read_errorator::future<ceph::bufferlist>
 ECBackend::maybe_chunked_read(
   const hobject_t& obj,

@@ -147,6 +147,11 @@ private:
     uint64_t off,
     uint64_t len,
     uint32_t flags) final;
+  ll_read_ierrorator::future<sparse_read_result_t> _sparse_read_local(
+    const hobject_t& hoid,
+    uint64_t off,
+    uint64_t len,
+    uint32_t flags) final;
   rep_op_fut_t
   submit_transaction(const std::set<pg_shard_t> &pg_shards,
        crimson::osd::ObjectContextRef&& obc,
