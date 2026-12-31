@@ -18,6 +18,7 @@ nothing else to install on your computer.
 
    Get started <dashboard/getting-started>
    Check cluster health <dashboard/overview>
+   Hosts, disks, OSDs and pools <dashboard/cluster>
    Services, upgrades and settings <dashboard/administration>
 
 .. toctree::
@@ -48,6 +49,8 @@ What do you want to do?
      - Guide
    * - See if the cluster is healthy and how full it is
      - :ref:`dashboard-overview`
+   * - Add hosts, replace a disk, create a pool
+     - :ref:`dashboard-manage-cluster`
    * - Deploy a service, upgrade, or connect several clusters
      - :ref:`dashboard-administration`
    * - Give people access

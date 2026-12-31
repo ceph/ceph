@@ -89,6 +89,9 @@ orchestrator manages, the Dashboard can guide you through this:
    services for block, file or object storage.
 #. Check the summary and finish.
 
+You can also do each step on its own later. See :ref:`dashboard-manage-cluster`
+and :ref:`dashboard-administration`.
+
 Next steps
 ----------
 
