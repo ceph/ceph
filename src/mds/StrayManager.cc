@@ -768,7 +768,21 @@ void StrayManager::_eval_stray_remote(CDentry *stray_dn, CDentry *remote_dn)
       }
 
     } else if (stray_dn->is_auth()) {
-      migrate_stray(stray_dn, remote_dn->authority().first);
+      mds_rank_t to = remote_dn->authority().first;
+      if (mds->mdsmap->is_stopping(to)) {
+	/* The target rank exports its metadata: do not send the stray to
+	 * it. The stray stays in the stray directory of this rank until the
+	 * next access of a remote link evaluates it again
+	 * (CDentry::link_remote() or the trace of a client reply). No data
+	 * is lost. A stray with no remote parent in the cache has the same
+	 * result. Do not test this in migrate_stray():
+	 * MDCache::shutdown_export_strays() also uses it.
+	 */
+	dout(20) << __func__ << ": not migrating to stopping mds." << to << dendl;
+	logger->inc(l_mdc_strays_migration_deferred);
+      } else {
+	migrate_stray(stray_dn, to);
+      }
     } else {
       dout(20) << __func__ << ": not reintegrating" << dendl;
     }
