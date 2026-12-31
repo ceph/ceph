@@ -769,7 +769,8 @@ bool MDSMonitor::prepare_beacon(MonOpRequestRef op)
            << ceph_mds_state_name(state) << ", rejecting" << dendl;
       goto evict;
     } else if (info.state != MDSMap::STATE_STANDBY && state != info.state &&
-               !MDSMap::state_transition_valid(info.state, state)) {
+               !MDSMap::state_transition_valid(info.state, state,
+                                               info.rank)) {
       // Validate state transitions for daemons that hold a rank
       derr << "daemon " << gid << " (rank " << info.rank << ") "
            << "reported invalid state transition "
@@ -2363,7 +2364,9 @@ bool MDSMonitor::check_health(FSMap& fsmap, bool* propose_osdmap)
           if (state == MDSMap::STATE_STANDBY_REPLAY) {
             auto avoid_addrs = get_rank_addrs(fs, rank);
             rep_info = fsmap.get_available_standby(fs, avoid_addrs);
-          } else if (state == MDSMap::STATE_ACTIVE) {
+          } else if (MDSMap::state_has_active_role(state, rank)) {
+            // rank 0 in up:draining has the active role: is_resizeable()
+            // is true for it
             rep_info = fsmap.find_replacement_for({fscid, rank});
           } else {
             /* N.B. !is_degraded() */
