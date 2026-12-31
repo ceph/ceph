@@ -1763,6 +1763,21 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_inject_drain_hold
+  type: uint
+  level: dev
+  desc: keep a draining rank in up:draining at the end of its drain
+  long_desc: Testing only. A rank other than 0 that drains does all the work
+    of the drain, and then does not request down:drained while the option is
+    not 0. With 1, MDSRank::shutdown_tick() does not call
+    MDSRank::stopping_done() and runs again after 0.5 seconds. With 2,
+    MDSRank::stopping_done() runs at each tick and returns before it requests
+    down:drained. Set the option to 0 to end the drain.
+  default: 0
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_inject_rename_forward
   type: bool
   level: dev

@@ -849,6 +849,10 @@ void MDSRank::shutdown_tick(bool from_tick)
           << std::dec << pq_progress << "/" << pq_total << " " << pq_in_flight
           << " files purging" << ")";
       }
+    } else if (is_draining() &&
+               g_conf().get_val<uint64_t>("mds_inject_drain_hold") == 1) {
+      dout(5) << "shutdown_pass=true, finished w/ shutdown, but holding the "
+              << "drain (mds_inject_drain_hold)" << dendl;
     } else {
       dout(5) << "shutdown_pass=true, finished w/ shutdown, moving to "
               << (is_draining() ? "down:drained" : "down:stopped") << dendl;
@@ -2532,6 +2536,11 @@ void MDSRank::stopping_start()
 void MDSRank::stopping_done()
 {
   if (is_draining()) {
+    if (g_conf().get_val<uint64_t>("mds_inject_drain_hold") == 2) {
+      dout(5) << __func__ << ": holding the drain (mds_inject_drain_hold)"
+              << dendl;
+      return;
+    }
     dout(2) << "Finished draining..." << dendl;
     // tell monitor that the rank is drained: it has no metadata and an
     // empty journal.
