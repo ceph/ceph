@@ -5081,6 +5081,10 @@ void RGWPutObj::execute(optional_yield y)
     op_ret = s->bucket->check_quota(this, quota, s->content_length, y);
     if (op_ret < 0) {
       ldpp_dout(this, 20) << "check_quota() returned ret=" << op_ret << dendl;
+      if (op_ret == -ERR_QUOTA_EXCEEDED && s->err.message.empty()) {
+        s->err.message = "Quota exceeded: object write would exceed the "
+                         "configured quota";
+      }
       return;
     }
   }
@@ -5362,6 +5366,10 @@ void RGWPutObj::execute(optional_yield y)
   op_ret = s->bucket->check_quota(this, quota, s->obj_size, y);
   if (op_ret < 0) {
     ldpp_dout(this, 20) << "second check_quota() returned op_ret=" << op_ret << dendl;
+    if (op_ret == -ERR_QUOTA_EXCEEDED && s->err.message.empty()) {
+      s->err.message = "Quota exceeded: object write would exceed the "
+                       "configured quota";
+    }
     return;
   }
 

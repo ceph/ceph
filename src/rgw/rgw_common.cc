@@ -412,7 +412,13 @@ void dump(req_state* s)
     s->formatter->open_object_section("Error");
   if (!s->err.err_code.empty())
     s->formatter->dump_string("Code", s->err.err_code);
-  s->formatter->dump_string("Message", s->err.message);
+  /* Never emit an empty <Message> element: some S3 clients (e.g. the AWS CLI's
+   * error-enhancement code) dereference its text unconditionally and crash on a
+   * null value. Fall back to the error code so the element is always non-empty. */
+  if (!s->err.message.empty())
+    s->formatter->dump_string("Message", s->err.message);
+  else if (!s->err.err_code.empty())
+    s->formatter->dump_string("Message", s->err.err_code);
   if (!s->bucket_name.empty())	// TODO: connect to expose_bucket
     s->formatter->dump_string("BucketName", s->bucket_name);
   if (!s->trans_id.empty())	// TODO: connect to expose_bucket or another toggle
