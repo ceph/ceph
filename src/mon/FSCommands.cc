@@ -1250,6 +1250,12 @@ class ResetFilesystemHandler : public FileSystemCommandHandler
       const cmdmap_t& cmdmap,
       ostream &ss) override
   {
+    // fail_mds_gid() needs a writeable OSD monitor.
+    if (!mon->osdmon()->is_writeable()) {
+      mon->osdmon()->wait_for_writeable(op, new PaxosService::C_RetryMessage(mon->mdsmon(), op));
+      return -EAGAIN;
+    }
+
     string fs_name;
     cmd_getval(cmdmap, "fs_name", fs_name);
     auto* fsp = fsmap.get_filesystem(fs_name);
@@ -1261,8 +1267,7 @@ class ResetFilesystemHandler : public FileSystemCommandHandler
 
     // Check that no MDS daemons are active
     if (fsp->get_mds_map().get_num_up_mds() > 0) {
-      ss << "all MDS daemons must be inactive before resetting filesystem: set the cluster_down flag"
-            " and use `ceph mds fail` to make this so";
+      ss << "all MDS daemons must be inactive/failed before resetting filesystem. See `ceph fs fail`.";
       return -EINVAL;
     }
 
@@ -1273,6 +1278,21 @@ class ResetFilesystemHandler : public FileSystemCommandHandler
       ss << "this is a potentially destructive operation, only for use by experts in disaster recovery.  "
         "Add --yes-i-really-mean-it if you are sure you wish to continue.";
       return -EPERM;
+    }
+
+    // Standby-replay daemons can stay in the file system when no rank is up,
+    // for example after "mds fail" while the file system is not joinable.
+    // The new file system has no daemon, so fail them as "fs rm" does.
+    vector<mds_gid_t> to_fail;
+    for (const auto& i : fsp->get_mds_map().get_mds_info()) {
+      to_fail.push_back(i.first);
+    }
+    bool blocklisted = false;
+    for (const auto& gid : to_fail) {
+      blocklisted |= mon->mdsmon()->fail_mds_gid(fsmap, gid);
+    }
+    if (blocklisted) {
+      mon->osdmon()->propose_pending();
     }
 
     fsmap.reset_filesystem(fsp->get_fscid());
