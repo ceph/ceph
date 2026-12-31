@@ -2385,6 +2385,19 @@ void Migrator::export_finish(CDir *dir)
   ceph_assert(dir->state_test(CDir::STATE_EXPORTING));
   dir->clear_exporting();
 
+  /* The journal of this rank keeps the import of the dirfrag of the root,
+   * with all its dentries, and the later events, until the segments
+   * expire. After the dirfrag goes back to the root rank, the root rank
+   * can merge it. Then "recover_dentries" would write these entries into
+   * an object that is no longer a dirfrag of the root. A rank can export
+   * many dirfrags of the root in a short time: the calls give few
+   * flushes.
+   */
+  if (dir->get_inode()->is_root()) {
+    mdcache->queue_root_journal_flush(
+      "export of a dirfrag of the root directory ended");
+  }
+
   mdcache->show_subtrees();
   audit();
 
