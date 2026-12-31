@@ -12,6 +12,8 @@
 
 #include "driver/rados/shard_io.h"
 
+#include <chrono>
+#include <future>
 #include <optional>
 #include <limits>
 
@@ -22,7 +24,11 @@
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/dispatch.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/spawn.hpp>
+#include <boost/asio/strand.hpp>
+#include <boost/asio/system_executor.hpp>
+#include <boost/asio/thread_pool.hpp>
 #include <boost/intrusive/list.hpp>
 #include <boost/system/errc.hpp>
 
@@ -1969,6 +1975,140 @@ TEST(Reader, drain_cancel_terminal)
   ASSERT_TRUE(ec);
   EXPECT_EQ(operation_canceled, *ec);
   EXPECT_EQ(0, reader.reads.size());
+}
+
+// Callers that can't suspend a coroutine block their thread until the
+// operation completes. They start the operation from that thread, while the
+// completions of the shard operations are delivered by other threads, on a
+// strand. The tests below do the same, with operations that complete right
+// away, so that the first completions arrive while the caller is still
+// sending. The algorithm must not share its state between the two.
+
+// complete a shard operation from a thread of the pool, as librados would
+template <typename Handler>
+static void complete_from_thread(boost::asio::thread_pool& pool,
+                                 Handler&& handler)
+{
+  boost::asio::post(pool, [h = std::move(handler)] () mutable {
+      auto ex = h.get_executor();
+      boost::asio::dispatch(ex, boost::asio::append(std::move(h), error_code{}));
+    });
+}
+
+struct ThreadedRevertibleWriter : RevertibleWriter {
+  boost::asio::thread_pool& pool;
+
+  ThreadedRevertibleWriter(const DoutPrefixProvider& dpp, executor_type ex,
+                           boost::asio::thread_pool& pool)
+    : RevertibleWriter(dpp, std::move(ex)), pool(pool) {}
+
+  void write(int shard, const std::string& object,
+             detail::RevertibleWriteHandler&& handler) override {
+    complete_from_thread(pool, std::move(handler));
+  }
+  void revert(int shard, const std::string& object,
+              detail::RevertHandler&& handler) override {
+    complete_from_thread(pool, std::move(handler));
+  }
+};
+
+struct ThreadedWriter : Writer {
+  boost::asio::thread_pool& pool;
+
+  ThreadedWriter(const DoutPrefixProvider& dpp, executor_type ex,
+                 boost::asio::thread_pool& pool)
+    : Writer(dpp, std::move(ex)), pool(pool) {}
+
+  void write(int shard, const std::string& object,
+             detail::WriteHandler&& handler) override {
+    complete_from_thread(pool, std::move(handler));
+  }
+};
+
+struct ThreadedReader : Reader {
+  boost::asio::thread_pool& pool;
+
+  ThreadedReader(const DoutPrefixProvider& dpp, executor_type ex,
+                 boost::asio::thread_pool& pool)
+    : Reader(dpp, std::move(ex)), pool(pool) {}
+
+  void read(int shard, const std::string& object,
+            detail::ReadHandler&& handler) override {
+    complete_from_thread(pool, std::move(handler));
+  }
+};
+
+static auto make_objects(int count)
+{
+  std::map<int, std::string> objects;
+  for (int i = 0; i < count; i++) {
+    objects.emplace(i, "obj" + std::to_string(i));
+  }
+  return objects;
+}
+
+// start an operation from this thread and wait for it, many times. a race
+// between this thread and the completions either corrupts the state of the
+// operation, or loses its final wakeup so that it never completes
+template <typename Initiate>
+static void run_blocking_callers(Initiate&& initiate)
+{
+  constexpr int iterations = 2000;
+  for (int i = 0; i < iterations; i++) {
+    std::promise<error_code> promise;
+    auto future = promise.get_future();
+    initiate([&promise] (error_code ec) { promise.set_value(ec); });
+
+    ASSERT_EQ(std::future_status::ready,
+              future.wait_for(std::chrono::seconds(30)))
+        << "operation " << i << " never completed";
+    ASSERT_FALSE(future.get());
+  }
+}
+
+TEST(RevertibleWriter, blocking_caller)
+{
+  const auto dpp = NoDoutPrefix{dout_context, dout_subsys};
+  boost::asio::thread_pool pool{4};
+  auto ex = boost::asio::make_strand(boost::asio::system_executor{});
+
+  auto writer = ThreadedRevertibleWriter{dpp, ex, pool};
+  const auto objects = make_objects(64);
+
+  run_blocking_callers([&] (auto&& handler) {
+      async_writes(writer, objects, infinite_aio, std::move(handler));
+    });
+  pool.join();
+}
+
+TEST(Writer, blocking_caller)
+{
+  const auto dpp = NoDoutPrefix{dout_context, dout_subsys};
+  boost::asio::thread_pool pool{4};
+  auto ex = boost::asio::make_strand(boost::asio::system_executor{});
+
+  auto writer = ThreadedWriter{dpp, ex, pool};
+  const auto objects = make_objects(64);
+
+  run_blocking_callers([&] (auto&& handler) {
+      async_writes(writer, objects, infinite_aio, std::move(handler));
+    });
+  pool.join();
+}
+
+TEST(Reader, blocking_caller)
+{
+  const auto dpp = NoDoutPrefix{dout_context, dout_subsys};
+  boost::asio::thread_pool pool{4};
+  auto ex = boost::asio::make_strand(boost::asio::system_executor{});
+
+  auto reader = ThreadedReader{dpp, ex, pool};
+  const auto objects = make_objects(64);
+
+  run_blocking_callers([&] (auto&& handler) {
+      async_reads(reader, objects, infinite_aio, std::move(handler));
+    });
+  pool.join();
 }
 
 } // namespace rgwrados::shard_io
