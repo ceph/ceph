@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          After a burst of file creates, the journal writes of an
+          MDS could stall for seconds behind the backtrace writes
+          that expire journal segments. The MDS now has at most
+          `mds_log_expire_backtrace_max_inflight` (default: `256`)
+          of these writes in flight. Set the option to `0` to remove
+          the limit.
