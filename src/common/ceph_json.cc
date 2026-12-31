@@ -3,6 +3,7 @@
 
 // for testing DELETE ME
 #include <fstream>
+#include <iterator>
 #include <include/types.h>
 
 #include <boost/algorithm/string.hpp>
@@ -232,10 +233,63 @@ void JSONParser::handle_data(const char *s, int len)
   buf_len += len;
 }
 
+/*
+ * One pass over the raw input, before json_spirit's recursive reader sees it:
+ * returns false once objects and arrays nest deeper than limit.  Brackets
+ * inside strings do not count, and a backslash escapes the character after
+ * it, as in the reader's string grammar.  Closing brackets are not needed to
+ * reach the limit, since the reader recurses on each opening bracket before
+ * it looks for the closing one.
+ */
+static bool json_nesting_within_limit(const char *buf, size_t len, int limit)
+{
+  int depth = 0;
+  bool in_string = false;
+  bool escaped = false;
+  for (size_t i = 0; i < len; ++i) {
+    const char c = buf[i];
+    if (in_string) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        in_string = false;
+      }
+      continue;
+    }
+    switch (c) {
+      case '"':
+        in_string = true;
+        break;
+      case '{':
+      case '[':
+        if (++depth > limit) {
+          return false;
+        }
+        break;
+      case '}':
+      case ']':
+        if (depth > 0) {
+          --depth;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return true;
+}
+
 // parse a supplied JSON fragment
 bool JSONParser::parse(const char *buf_, int len)
 {
   if (!buf_) {
+    set_failure();
+    return false;
+  }
+
+  if (len > 0 && !json_nesting_within_limit(buf_, len, max_depth)) {
     set_failure();
     return false;
   }
@@ -268,6 +322,11 @@ bool JSONParser::parse(const char *buf_, int len)
 bool JSONParser::parse(int len)
 {
   string json_string = json_buffer.substr(0, len);
+  if (!json_nesting_within_limit(json_string.data(), json_string.size(),
+                                 max_depth)) {
+    set_failure();
+    return false;
+  }
   success = read(json_string, data);
   if (success)
     handle_value(data);
@@ -280,6 +339,11 @@ bool JSONParser::parse(int len)
 // parse the complete internal json_buffer
 bool JSONParser::parse()
 {
+  if (!json_nesting_within_limit(json_buffer.data(), json_buffer.size(),
+                                 max_depth)) {
+    set_failure();
+    return false;
+  }
   success = read(json_buffer, data);
   if (success)
     handle_value(data);
@@ -293,7 +357,14 @@ bool JSONParser::parse()
 bool JSONParser::parse(const char *file_name)
 {
   ifstream is(file_name);
-  success = read(is, data);
+  const string json_string{std::istreambuf_iterator<char>(is),
+                           std::istreambuf_iterator<char>()};
+  if (!json_nesting_within_limit(json_string.data(), json_string.size(),
+                                 max_depth)) {
+    set_failure();
+    return false;
+  }
+  success = read(json_string, data);
   if (success)
     handle_value(data);
   else
