@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `UploadPartCopy` now returns `400 InvalidArgument` when the
+          `x-amz-copy-source` header is empty or has a non-hexadecimal percent
+          escape such as `%ZZ`. Previously it stored the request body, or an empty
+          part if there was no body, and returned `200`. See
+          [issue 83150](https://tracker.ceph.com/issues/83150).
