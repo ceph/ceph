@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          New CephX profile `profile rgw` grants a Ceph Object Gateway the
+          permissions it needs. Create keys with
+          `mon 'profile rgw' osd 'profile rgw'`.
