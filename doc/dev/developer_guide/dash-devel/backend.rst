@@ -8,15 +8,47 @@ Backend Development
    :description: Write Ceph Dashboard backend controllers in Python: endpoints, permissions, settings, manager notifications and errors.
    :ceph-page-type: reference
 
-The Python backend code of this module requires a number of Python modules to be
-installed. They are listed in file ``requirements.txt``. Using `pip
-<https://pypi.python.org/pypi/pip>`_ you may install all required dependencies
-by issuing ``pip install -r requirements.txt`` in directory
-``src/pybind/mgr/dashboard``.
+The backend is a Ceph Manager module written in Python. It is in
+``src/pybind/mgr/dashboard`` and uses `CherryPy <https://cherrypy.dev/>`_ to
+serve the REST API and the frontend.
 
-If you're using the `ceph-dev-docker development environment
-<https://github.com/ricardoasmarques/ceph-dev-docker/>`_, simply run
-``./install_deps.sh`` from the toplevel directory to install them.
+Find your way in the code
+-------------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Path
+     - Content
+   * - ``controllers``
+     - The endpoints of the REST API, one file for each area
+   * - ``services``
+     - The logic behind them, and the clients for other services
+   * - ``services/access_control.py``
+     - Users, roles and permissions
+   * - ``settings.py``
+     - The settings that ``ceph dashboard get-*`` and ``set-*`` work with
+   * - ``plugins``
+     - :ref:`Plug-ins <dashdevel-plugins>`
+   * - ``openapi.yaml``
+     - The description of the REST API, see :ref:`dashdevel-rest-api`
+   * - ``tests``
+     - Unit tests, see :ref:`dashdevel-backend-testing`
+
+Endpoints under ``/api`` are public, so other tools depend on them. Endpoints
+under ``/ui-api`` are for the frontend only and can change at any time.
+
+Install the dependencies
+------------------------
+
+The development environments in :ref:`dashdevel-environment` have everything that
+you need. To install the packages yourself, use a virtual environment in
+``src/pybind/mgr/dashboard``:
+
+.. prompt:: bash $
+
+   pip install -r requirements.txt
 
 How to add a new controller?
 ----------------------------

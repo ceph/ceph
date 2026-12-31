@@ -124,7 +124,7 @@ How to write a unit test for a controller?
 We provide a test helper class called ``ControllerTestCase`` to easily create
 unit tests for your controller.
 
-If we want to write a unit test for the above ``Ping`` controller, create a
+If we want to write a unit test for the ``Ping`` controller in :ref:`dashdevel-backend`, create a
 ``test_ping.py`` file under the ``tests`` directory with the following code:
 
 .. code-block:: python

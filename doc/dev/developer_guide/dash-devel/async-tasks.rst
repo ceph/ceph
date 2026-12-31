@@ -8,6 +8,10 @@ Run Long Operations as Tasks
    :description: Run slow Ceph Dashboard operations as asynchronous tasks, report progress, and show them in the frontend.
    :ceph-page-type: reference
 
+Some operations, such as deleting a large image, take longer than a web request
+should. Run these as a *task*: the request returns at once, and the Dashboard
+tells the user when the task has finished.
+
 How to run a controller read-write operation asynchronously?
 ------------------------------------------------------------
 
