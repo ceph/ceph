@@ -129,6 +129,10 @@ struct ECCommon {
 
   virtual ~ECCommon() = default;
 
+  // Does a shard read see a write once it is issued, not only once it
+  // commits? The classic ObjectStore does; crimson's does not.
+  virtual bool reads_see_issued_writes() const { return true; }
+
   static bool is_cross_zone(ECListener *parent,
                             const ECUtil::stripe_info_t &sinfo,
                             pg_shard_t peer);
@@ -784,6 +788,10 @@ struct ECCommon {
         make_gen_lambda_context<
           ECCommon::ec_extents_t&&, Func>(
           std::forward<Func>(on_complete)));
+    }
+
+    bool reads_see_issued_writes() const override {
+      return ec_backend.reads_see_issued_writes();
     }
 
     void handle_sub_write(

@@ -157,7 +157,22 @@ void ECExtentCache::Object::write_done(shard_extent_map_t const &buffers,
                                        bool did_invalidate) {
   insert(buffers);
   current_size = new_size;
+  uncommitted_writes++;
   if (did_invalidate) {
+    if (pg.backend_read.reads_see_issued_writes()) {
+      invalidate_write_pending = false;
+      send_reads();
+    } else {
+      invalidate_commit_pending = true;
+    }
+  }
+}
+
+void ECExtentCache::Object::commit_done(Op const &op) {
+  ceph_assert(uncommitted_writes > 0);
+  uncommitted_writes--;
+  if (op.did_invalidate_cache && invalidate_commit_pending) {
+    invalidate_commit_pending = false;
     invalidate_write_pending = false;
     send_reads();
   }
@@ -240,6 +255,13 @@ void ECExtentCache::cache_maybe_ready() {
       if (op->object.reading) {
         return;
       }
+      /* The reads of the invalidate must see the earlier writes. If the store
+       * shows a write only once it commits, wait for those commits.
+       */
+      if (!backend_read.reads_see_issued_writes() &&
+          op->object.uncommitted_writes > 0) {
+        return;
+      }
       op->object.invalidate(op);
       ceph_assert(!op->invalidates_cache);
     }
@@ -287,6 +309,13 @@ void ECExtentCache::read_done(hobject_t const &oid,
 void ECExtentCache::write_done(OpRef const &op,
                                shard_extent_map_t const &update) {
   op->write_done(std::move(update));
+}
+
+void ECExtentCache::commit_done(OpRef const &op) {
+  op->object.commit_done(*op);
+  if (!backend_read.reads_see_issued_writes()) {
+    cache_maybe_ready();
+  }
 }
 
 uint64_t ECExtentCache::get_projected_size(hobject_t const &oid) const {

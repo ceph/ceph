@@ -97,6 +97,7 @@ class ECExtentCache {
     virtual void backend_read(hobject_t oid,
                               ECUtil::shard_extent_set_t const &request,
                               uint64_t object_size) = 0;
+    virtual bool reads_see_issued_writes() const { return true; }
     virtual ~BackendReadListener() = default;
   };
 
@@ -231,6 +232,10 @@ private:
     bool reading = false;
     bool cache_invalidate_expected = false;
     bool invalidate_write_pending = false;
+    // An invalidate waits for its write to commit, not only to be issued.
+    bool invalidate_commit_pending = false;
+    // Writes issued but not committed.
+    int uncommitted_writes = 0;
 
     void request(OpRef &op);
     void send_reads();
@@ -255,6 +260,7 @@ private:
     void insert(ECUtil::shard_extent_map_t const &buffers) const;
     void write_done(ECUtil::shard_extent_map_t const &buffers, uint64_t new_size,
                     bool did_invalidate);
+    void commit_done(Op const &op);
     void read_done(ECUtil::shard_extent_map_t const &result);
     [[nodiscard]] uint64_t get_projected_size() const { return projected_size; }
     ECUtil::shard_extent_map_t get_cache(
@@ -341,6 +347,8 @@ private:
   // Insert some data into the cache.
   void read_done(hobject_t const &oid, ECUtil::shard_extent_map_t const &update);
   void write_done(OpRef const &op, ECUtil::shard_extent_map_t const &update);
+  // The write of op has committed on all shards.
+  void commit_done(OpRef const &op);
   void on_change();
   void on_change2() const;
   [[nodiscard]] bool contains_object(hobject_t const &oid) const;

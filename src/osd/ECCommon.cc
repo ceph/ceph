@@ -1307,6 +1307,9 @@ void ECCommon::RMWPipeline::finish_rmw(OpRef const &op) {
   if (op->version > committed_to)
     committed_to = op->version;
 
+  for (auto &cop : op->cache_ops) {
+    extent_cache.commit_done(cop);
+  }
   op->cache_ops.clear();
 
   if (extent_cache.idle()) {
