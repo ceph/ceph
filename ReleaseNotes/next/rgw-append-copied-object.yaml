@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          A copy of an appendable object is now a normal object. An appendable
+          object also becomes a normal object when it is rewritten, transitioned to
+          another storage class in RADOS, or restored from a cloud tier. An append to
+          such an object now returns `409 ObjectNotAppendable`. See
+          [issue 83163](https://tracker.ceph.com/issues/83163).
