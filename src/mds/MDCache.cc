@@ -9821,11 +9821,18 @@ void MDCache::do_open_ino_peer(inodeno_t ino, open_ino_info_t& info)
   mds_rank_t whoami = mds->get_nodeid();
   mds_rank_t peer = MDS_RANK_NONE;
   if (info.auth_hint >= 0 && info.auth_hint != whoami) {
-    if (active.count(info.auth_hint)) {
+    /* Do not wait for a hint rank that is not active: a rank that stopped
+     * does not come back. Ask the active ranks. A failed rank stays in
+     * "all", and the open waits for it below.
+     */
+    if (active.count(info.auth_hint))
       peer = info.auth_hint;
-      info.auth_hint = MDS_RANK_NONE;
-    }
-  } else {
+    else
+      dout(10) << " auth hint mds." << info.auth_hint
+	       << " is not active" << dendl;
+    info.auth_hint = MDS_RANK_NONE;
+  }
+  if (peer < 0) {
     for (auto p = active.begin(); p != active.end(); ++p)
       if (*p != whoami && info.checked.count(*p) == 0) {
 	peer = *p;
@@ -10077,9 +10084,18 @@ void MDCache::_do_find_ino_peer(find_ino_peer_info_t& fip)
     
   mds_rank_t m = MDS_RANK_NONE;
   if (fip.hint >= 0) {
-    m = fip.hint;
+    /* Use the hint only if the rank is active. send_message_mds() drops a
+     * message to a rank that is not up, and a rank that stopped gets no
+     * kick: the search then waits with no end.
+     */
+    if (active.count(fip.hint))
+      m = fip.hint;
+    else
+      dout(10) << "_do_find_ino_peer hint mds." << fip.hint
+	       << " is not active" << dendl;
     fip.hint = MDS_RANK_NONE;
-  } else {
+  }
+  if (m == MDS_RANK_NONE) {
     for (auto p = active.begin(); p != active.end(); ++p)
       if (*p != mds->get_nodeid() &&
 	  fip.checked.count(*p) == 0) {
