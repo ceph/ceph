@@ -313,15 +313,41 @@ Clients during a drain
 - A ``ceph-fuse`` or libcephfs client of this release does not select such a
   rank: it sends the request to an active rank.
 - A kernel client can select such a rank. For example, a new mount selects
-  a rank at random. The rank drops the session request, and the client
-  waits. The wait does not end when the rank is drained: a drained rank
-  stays in the MDS map below ``max_mds``, so the kernel client keeps the
-  session request. A request of a mounted kernel client waits until the
-  rank is active again, for example after you run ``ceph fs clear-drain``
-  and a standby daemon starts the rank. A new mount waits at most for the
-  ``mount_timeout`` option of the mount (60 seconds by default). If the
-  rank is not active again in this time, the mount fails with a timeout.
-  For a rank in ``up:stopping``, the wait ends when the rank is stopped.
+  a rank at random. A rank in ``up:draining`` answers the session request,
+  but it opens no session: it keeps no state of the client and writes
+  nothing to its journal. The rank sends each request of the client to rank
+  0, and rank 0 sends the request to the rank that owns the metadata. Thus
+  each such request takes one more round trip. If rank 0 sends a request
+  back to the rank, the rank forwards the request again. The rank drops a
+  request that it forwarded 2 times. The request then waits until the rank
+  tells the client that the session is closed. The rank tells these clients
+  at each tick at the end of the drain. A session that opens after the last
+  of these ticks can get no such message. This interval is at most one tick
+  (:confval:`mds_tick_interval`, 5 seconds by default).
+  ``ceph tell mds.<fs_name>:<rank> session ls`` does not show these clients.
+  These perf counters of the section ``mds_server`` count them:
+
+  - ``redirect_session_open``: the sessions that the rank answered.
+  - ``redirect_request_forward``: the requests that the rank forwarded.
+  - ``redirect_request_drop``: the replayed requests that the rank dropped.
+  - ``redirect_request_loop_drop``: the requests that the rank dropped
+    after 2 forwards.
+  - ``redirect_session_close``: the sessions that the rank closed.
+  - ``redirect_sessions``: the number of these sessions now.
+
+  The option :confval:`mds_drain_redirect_session_open` (default ``true``)
+  controls this answer.
+- If :confval:`mds_drain_redirect_session_open` is ``false``, a rank in
+  ``up:draining`` drops the session request of such a client, and the
+  client waits. A rank in ``up:stopping`` always drops the request. The wait
+  does not end when the rank is drained: a drained rank stays in the MDS map
+  below ``max_mds``, so the kernel client keeps the session request. A
+  request of a mounted kernel client waits until the rank is active again,
+  for example after you run ``ceph fs clear-drain`` and a standby daemon
+  starts the rank. A new mount waits at most for the ``mount_timeout``
+  option of the mount (60 seconds by default). If the rank is not active
+  again in this time, the mount fails with a timeout. For a rank in
+  ``up:stopping``, the wait ends when the rank is stopped.
 - Rank 0 serves clients in ``up:draining`` as in ``up:active``, also after
   its drain is complete. It accepts new client sessions, and a client of this
   release can select it as an active rank. A kernel client, and a ceph-fuse
@@ -370,9 +396,15 @@ Clients during a drain
 - An application that starts with a session reclaim (``ceph_start_reclaim()``,
   for example NFS-Ganesha) opens a session with each rank. A rank other than 0
   that drains or stops accepts the session while it owns a subtree that is
-  not a removed directory. After that, the reclaim waits until the rank is
-  drained or stopped. This usually takes some seconds. Rank 0 in
-  ``up:draining`` accepts the session, also when rank 0 is drained. Rank 0 in
+  not a removed directory. After that, a rank in ``up:draining`` answers the
+  session request and the reclaim as above, with no session. Usually the
+  reclaim then does not wait. But if the rank closes the session at the end
+  of the drain before the reclaim arrives, the reclaim waits with no end (see
+  the next item). A rank in ``up:stopping``, or a rank in ``up:draining`` with
+  :confval:`mds_drain_redirect_session_open` set to ``false``, drops the
+  session request. Then the reclaim waits until the rank is drained or
+  stopped. This usually takes some seconds. Rank 0 in ``up:draining``
+  accepts the session, also when rank 0 is drained. Rank 0 in
   ``up:stopping`` accepts no session.
 - If the rank closes the session of a reclaim after it accepted the session
   and before it sends the reclaim reply, the reclaim waits with no end. If
@@ -387,12 +419,15 @@ gets, a rank other than 0 that drains is in ``up:stopping``, and a drained
 rank is a rank with no MDS daemon. Rank 0 in ``up:draining`` is in
 ``up:active`` in that map, also when rank 0 is drained, so the kernel client
 uses rank 0 as an active rank. The expected behavior is this: a kernel client
-selects a rank at random for a new mount, also a rank in ``up:stopping``. The
-mount waits only if the rank has no subtree left, or if the rank is rank 0 in
-``up:stopping``. A request that selects a drained rank waits as for an older
-``ceph-fuse`` client (see above). The requirement for the kernel client is
-this: do not select a rank in ``up:stopping`` or a rank with no MDS daemon at
-random.
+selects a rank at random for a new mount, also a rank in ``up:stopping``. A
+rank in ``up:draining`` answers the session request also when it has no
+subtree left, so the mount does not wait (see above). The mount waits if the
+rank has no subtree left and is in ``up:stopping``, or is in ``up:draining``
+with :confval:`mds_drain_redirect_session_open` set to ``false``. The mount
+also waits if the rank is rank 0 in ``up:stopping``. A request that selects a
+drained rank waits as for an older ``ceph-fuse`` client (see above). The
+requirement for the kernel client is this: do not select a rank in
+``up:stopping`` or a rank with no MDS daemon at random.
 
 Limits of a drain
 ~~~~~~~~~~~~~~~~~

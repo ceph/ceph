@@ -70,6 +70,7 @@ everything else about setting options, see :ref:`configuring-ceph`.
 .. confval:: mds_symlink_recovery
 .. confval:: mds_extraordinary_events_dump_interval
 .. confval:: mds_session_blocklist_on_evict
+.. confval:: mds_drain_redirect_session_open
 .. confval:: mds_enable_op_tracker
 .. confval:: mds_op_complaint_time
 .. confval:: mds_op_history_size
