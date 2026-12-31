@@ -67,7 +67,7 @@ export class NvmeofSubsystemsFormComponent implements OnInit {
   group: string;
   steps: Step[] = [];
   title: string = $localize`Create Subsystem`;
-  description: string = $localize`Subsytems define how hosts connect to NVMe namespaces and ensure secure access to storage.`;
+  description: string = $localize`Subsystems define how hosts connect to NVMe namespaces and ensure secure access to storage.`;
   isSubmitLoading: boolean = false;
   private lastCreatedNqn: string;
   stepTwoValue: HostStepType = null;
