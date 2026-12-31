@@ -48,7 +48,7 @@ protected:
       return -EINVAL;
     }
 
-    // Resolve storage mode before entering LanceDB's alternate stack.
+    // Resolve the storage mode before calling into LanceDB.
     if (!vector_bucket_name.empty()) {
       std::unique_ptr<rgw::sal::VectorBucket> bucket;
       int ret = driver->load_vector_bucket(this,

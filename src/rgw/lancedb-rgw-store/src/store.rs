@@ -460,6 +460,7 @@ impl ObjectStore for RGWObjectStore {
                 Ok(PutResult {
                     e_tag,
                     version: None,
+                    extensions: Default::default(),
                 })
             }
             PutMode::Create => {
@@ -504,6 +505,7 @@ impl ObjectStore for RGWObjectStore {
                 Ok(PutResult {
                     e_tag,
                     version: None,
+                    extensions: Default::default(),
                 })
             }
             PutMode::Update(UpdateVersion { e_tag, .. }) => {
@@ -557,6 +559,7 @@ impl ObjectStore for RGWObjectStore {
                 Ok(PutResult {
                     e_tag,
                     version: None,
+                    extensions: Default::default(),
                 })
             }
         }
@@ -580,6 +583,7 @@ impl ObjectStore for RGWObjectStore {
                 range: 0..0,
                 meta,
                 attributes,
+                extensions: Default::default(),
             });
         }
 
@@ -638,6 +642,7 @@ impl ObjectStore for RGWObjectStore {
                 meta,
                 range: range_start..range_end,
                 attributes,
+                extensions: Default::default(),
             });
         }
 
@@ -714,6 +719,7 @@ impl ObjectStore for RGWObjectStore {
                 meta,
                 range: range_start..range_end,
                 attributes,
+                extensions: Default::default(),
             });
         }
 
@@ -832,6 +838,7 @@ impl ObjectStore for RGWObjectStore {
             meta,
             range: range_start..range_end,
             attributes,
+            extensions: Default::default(),
         })
     }
 
@@ -1111,6 +1118,7 @@ impl ObjectStore for RGWObjectStore {
         Ok(ListResult {
             common_prefixes,
             objects,
+            extensions: Default::default(),
         })
     }
 
@@ -1513,6 +1521,7 @@ impl MultipartUpload for RGWMultipartUpload {
         Ok(PutResult {
             e_tag: None,
             version: None,
+            extensions: Default::default(),
         })
     }
 
