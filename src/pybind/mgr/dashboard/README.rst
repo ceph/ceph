@@ -1,35 +1,68 @@
 Ceph Dashboard
 ==============
 
-Overview
---------
+The Ceph Dashboard lets you monitor and manage a Ceph cluster in a web browser.
+It is part of Ceph and runs as a Ceph Manager module.
 
-The Ceph Dashboard is a built-in web-based Ceph management and monitoring
-application to administer various aspects and objects of the cluster. It is
-implemented as a Ceph Manager module.
+.. image:: ../../../../doc/images/dashboard/ceph-dashboard-overview.png
+   :alt: The Ceph Dashboard Overview page on a healthy cluster
 
-Enabling and Starting the Dashboard
------------------------------------
+With the Dashboard you can:
 
-If you want to start the dashboard from within a development environment, you
-need to have built Ceph (see the toplevel ``README.md`` file and the `developer
-documentation <https://ceph.readthedocs.io/en/latest/dev/quick_guide/>`_ for
-details on how to accomplish this.
+- check the health, capacity and performance of the cluster
+- manage hosts, OSDs, pools and services, and upgrade the cluster
+- manage block, file and object storage, and share it over NVMe/TCP, NFS and SMB
+- look into alerts and logs
+- control access with roles and single sign-on
 
-If you use the ``vstart.sh`` script to start up your development cluster, it
-will configure and enable the dashboard automatically. The URL and login
-credentials are displayed when the script finishes.
+Use it
+------
 
-Please see the `Ceph Dashboard documentation
-<https://ceph.readthedocs.io/en/latest/mgr/dashboard/>`_ for details on how to
-enable and configure the dashboard manually and how to configure other settings,
-e.g. access to the Ceph object gateway.
+Clusters that are installed with cephadm have the Dashboard already. To
+turn it on in other clusters, and to learn how to use it, see the `user
+documentation <https://docs.ceph.com/en/latest/mgr/dashboard/>`_.
 
-Working on the Dashboard Code
------------------------------
+Work on it
+----------
 
-If you're interested in helping with the development of the dashboard, please
-see ``/doc/dev/dev_guide/dash_devel.rst`` or the `online version
-<https://ceph.readthedocs.io/en/latest/dev/developer_guide/dash-devel/>`_ for
-details on how to set up a development environment and other development-related
-topics.
+`ceph-dev <https://github.com/rhcs-dashboard/ceph-dev>`_ starts a cluster in
+containers, so you don't need to compile Ceph. Once it runs, copy
+``frontend/proxy.conf.json.sample`` to ``frontend/proxy.conf.json``, set the
+address of your cluster in it, and start the frontend with live reload::
+
+  cd src/pybind/mgr/dashboard/frontend
+  npm ci
+  npm start
+
+Then open https://localhost:4200.
+
+============================  ===============================================
+Path                          Content
+============================  ===============================================
+``controllers/``              REST API endpoints (Python)
+``services/``                 Backend logic and clients for other services
+``tests/``                    Backend unit tests
+``frontend/src/app/``         Angular application (TypeScript)
+``frontend/cypress/``         End-to-end tests
+``openapi.yaml``              REST API specification
+============================  ===============================================
+
+Run these checks before you send a change::
+
+  tox -e py3,lint,check             # backend, in src/pybind/mgr/dashboard
+  npm run lint && npm run test:ci   # frontend, in the frontend directory
+
+The `developer documentation
+<https://docs.ceph.com/en/latest/dev/developer_guide/dash-devel/>`_ covers the
+rest: environments, interface guidelines, tests, translation and the REST API.
+Its source is ``doc/dev/developer_guide/dash-devel.rst``.
+
+Get in touch
+------------
+
+- Ask questions in ``#ceph-dashboard`` on `Slack
+  <https://ceph.io/en/community/connect/>`_.
+- Report bugs and suggest features in the `tracker
+  <https://tracker.ceph.com/projects/dashboard/issues>`_.
+- To send a change, read `Send Your Change
+  <https://docs.ceph.com/en/latest/dev/developer_guide/dash-devel/contributing/>`_.
