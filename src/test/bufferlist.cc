@@ -1837,6 +1837,18 @@ TEST(BufferList, page_aligned_appender) {
   }
 }
 
+TEST(BufferList, page_aligned_appender_large_append) {
+  bufferlist bl;
+  auto a = bl.get_page_aligned_appender(1);
+  const size_t big_len = 8 * CEPH_PAGE_SIZE + 123;
+  std::string data(big_len, 'x');
+  a.append(data.data(), data.size());
+  ASSERT_EQ(big_len, bl.length());
+  ASSERT_EQ(1u, bl.get_num_buffers());
+  ASSERT_TRUE(bl.is_page_aligned());
+  ASSERT_TRUE(bl.contents_equal(data.data(), data.size()));
+}
+
 TEST(BufferList, rebuild_aligned_size_and_memory) {
   const unsigned SIMD_ALIGN = 64;
   const unsigned BUFFER_SIZE = 67;
