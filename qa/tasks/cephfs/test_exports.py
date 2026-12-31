@@ -367,6 +367,34 @@ done
 
         self.assertTrue(success, "open operation failed")
 
+    def test_stop_with_one_event_per_segment(self):
+        """
+        That a rank stops with mds_log_events_per_segment=1.
+
+        Before, a segment with only its boundary event was full, so each
+        boundary event (subtree map, ELid) was followed at once by an
+        ESegment. The last segment of a stopping rank was then always a
+        minor segment. The rank stayed in up:stopping with "still >1
+        segments, waiting for log to trim".
+        """
+        self.config_set('mds', 'mds_log_events_per_segment', '1')
+        self.addCleanup(self.config_rm, 'mds', 'mds_log_events_per_segment')
+        for rank in (1, 2):
+            path = f"one{rank}"
+            # an export pin moves only a directory with entries
+            self.mount_a.run_shell_payload(f"mkdir {path} && touch {path}/keep")
+            self.mount_a.setfattr(path, "ceph.dir.pin", str(rank))
+            self._wait_subtrees([(f"/{path}", rank)], rank=rank,
+                                path=f"/{path}")
+            self.mount_a.run_shell_payload(
+                f"for i in $(seq 1 20); do echo $i > {path}/f$i; done")
+        self.fs.set_max_mds(2)
+        self.wait_until_true(lambda: 2 not in self.fs.get_mds_map()['in'],
+                             timeout=180)
+        self.fs.wait_for_daemons()
+        self.mount_a.run_shell_payload(
+            "test $(cat one1/f20) = 20 && test $(cat one2/f20) = 20")
+
 class TestEphemeralPins(CephFSTestCase):
     MDSS_REQUIRED = 3
     CLIENTS_REQUIRED = 1
