@@ -18,6 +18,7 @@ nothing else to install on your computer.
 
    Get started <dashboard/getting-started>
    Check cluster health <dashboard/overview>
+   Services, upgrades and settings <dashboard/administration>
 
 .. toctree::
    :hidden:
@@ -47,6 +48,8 @@ What do you want to do?
      - Guide
    * - See if the cluster is healthy and how full it is
      - :ref:`dashboard-overview`
+   * - Deploy a service, upgrade, or connect several clusters
+     - :ref:`dashboard-administration`
    * - Give people access
      - :ref:`dashboard-user-role-management`
    * - Fix a problem with the Dashboard itself
