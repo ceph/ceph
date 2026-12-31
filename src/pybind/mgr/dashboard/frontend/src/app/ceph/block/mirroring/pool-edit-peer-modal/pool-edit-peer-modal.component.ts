@@ -1,4 +1,4 @@
-import { Component, Inject, OnInit, Optional } from '@angular/core';
+import { Component, Inject, OnInit, Optional, ChangeDetectionStrategy } from '@angular/core';
 import { AbstractControl, UntypedFormControl, Validators } from '@angular/forms';
 
 import { RbdMirroringService } from '~/app/shared/api/rbd-mirroring.service';
@@ -13,6 +13,7 @@ import { BaseModal } from 'carbon-components-angular';
   selector: 'cd-pool-edit-peer-modal',
   templateUrl: './pool-edit-peer-modal.component.html',
   styleUrls: ['./pool-edit-peer-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class PoolEditPeerModalComponent extends BaseModal implements OnInit {

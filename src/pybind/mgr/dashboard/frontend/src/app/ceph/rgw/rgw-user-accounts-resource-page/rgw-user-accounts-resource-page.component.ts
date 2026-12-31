@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 import { Subscription } from 'rxjs';
 import { Account } from '../models/rgw-user-accounts';
@@ -9,6 +9,7 @@ import { DimlessBinaryPipe } from '~/app/shared/pipes/dimless-binary.pipe';
   selector: 'cd-rgw-user-accounts-resource-page',
   templateUrl: './rgw-user-accounts-resource-page.component.html',
   styleUrls: ['./rgw-user-accounts-resource-page.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwUserAccountsResourcePageComponent implements OnInit, OnDestroy {

@@ -5,7 +5,8 @@ import {
   OnChanges,
   OnInit,
   TemplateRef,
-  ViewChild
+  ViewChild,
+  ChangeDetectionStrategy
 } from '@angular/core';
 
 import { Node } from '~/app/shared/models/carbon-tree-node';
@@ -23,6 +24,7 @@ import { TreeViewService } from '~/app/shared/services/tree-view.service';
   selector: 'cd-iscsi-target-details',
   templateUrl: './iscsi-target-details.component.html',
   styleUrls: ['./iscsi-target-details.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class IscsiTargetDetailsComponent implements OnChanges, OnInit {

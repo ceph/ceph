@@ -1,4 +1,4 @@
-import { Component, EventEmitter, Output } from '@angular/core';
+import { Component, EventEmitter, Output, ChangeDetectionStrategy } from '@angular/core';
 
 import moment from 'moment';
 
@@ -6,6 +6,7 @@ import moment from 'moment';
   selector: 'cd-dashboard-time-selector',
   templateUrl: './dashboard-time-selector.component.html',
   styleUrls: ['./dashboard-time-selector.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class DashboardTimeSelectorComponent {

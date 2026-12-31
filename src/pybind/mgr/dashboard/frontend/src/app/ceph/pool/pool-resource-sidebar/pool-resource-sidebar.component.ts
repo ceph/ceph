@@ -1,4 +1,10 @@
-import { Component, OnDestroy, OnInit, ViewEncapsulation } from '@angular/core';
+import {
+  Component,
+  OnDestroy,
+  OnInit,
+  ViewEncapsulation,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { ActivatedRoute, ParamMap, Router } from '@angular/router';
 
 import { Subscription } from 'rxjs';
@@ -26,6 +32,7 @@ import { CdTableSelection } from '~/app/shared/models/cd-table-selection';
   templateUrl: './pool-resource-sidebar.component.html',
   styleUrls: ['./pool-resource-sidebar.component.scss'],
   encapsulation: ViewEncapsulation.None,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class PoolResourceSidebarComponent implements OnInit, OnDestroy {

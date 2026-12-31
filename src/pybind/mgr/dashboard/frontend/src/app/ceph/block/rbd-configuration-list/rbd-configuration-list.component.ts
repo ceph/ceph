@@ -1,4 +1,12 @@
-import { Component, Input, OnChanges, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  Input,
+  OnChanges,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import { TableComponent } from '~/app/shared/datatable/table/table.component';
 import { CdTableColumn } from '~/app/shared/models/cd-table-column';
@@ -15,6 +23,7 @@ import { RbdConfigurationService } from '~/app/shared/services/rbd-configuration
   selector: 'cd-rbd-configuration-table',
   templateUrl: './rbd-configuration-list.component.html',
   styleUrls: ['./rbd-configuration-list.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RbdConfigurationListComponent implements OnInit, OnChanges {

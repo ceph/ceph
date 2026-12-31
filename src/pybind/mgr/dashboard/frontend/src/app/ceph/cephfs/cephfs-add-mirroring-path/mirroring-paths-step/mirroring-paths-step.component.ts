@@ -1,4 +1,11 @@
-import { Component, DestroyRef, inject, Input, OnInit } from '@angular/core';
+import {
+  Component,
+  DestroyRef,
+  inject,
+  Input,
+  OnInit,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormControl } from '@angular/forms';
 import { forkJoin, Observable, of } from 'rxjs';
@@ -16,6 +23,7 @@ const LS_DEPTH = 1;
   selector: 'cd-mirroring-paths-step',
   templateUrl: './mirroring-paths-step.component.html',
   styleUrls: ['./mirroring-paths-step.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class MirroringPathsStepComponent implements OnInit, TearsheetStep {

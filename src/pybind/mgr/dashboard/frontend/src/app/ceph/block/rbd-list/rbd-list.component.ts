@@ -1,4 +1,4 @@
-import { Component, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import { Component, OnInit, TemplateRef, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 
 import _ from 'lodash';
 import { Observable, Subscriber } from 'rxjs';
@@ -43,6 +43,7 @@ const BASE_URL = 'block/rbd';
     TaskListService,
     { provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }
   ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RbdListComponent extends ListWithDetails implements OnInit {

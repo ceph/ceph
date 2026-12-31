@@ -1,4 +1,4 @@
-import { Component, inject, OnDestroy, OnInit } from '@angular/core';
+import { Component, inject, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 import { Subscription } from 'rxjs';
 
@@ -12,6 +12,7 @@ import { SMBCluster } from '../smb.model';
   templateUrl: './smb-cluster-resource-sidebar.component.html',
   styleUrls: ['./smb-cluster-resource-sidebar.component.scss'],
   providers: [SmbClusterResourceStateService],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class SmbClusterResourceSidebarComponent implements OnInit, OnDestroy {

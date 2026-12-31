@@ -1,4 +1,12 @@
-import { Component, Input, NgZone, OnChanges, OnDestroy, OnInit } from '@angular/core';
+import {
+  Component,
+  Input,
+  NgZone,
+  OnChanges,
+  OnDestroy,
+  OnInit,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import { Subscription, timer as observableTimer } from 'rxjs';
 
@@ -12,6 +20,7 @@ import { InventoryDevice } from './inventory-devices/inventory-device.model';
   selector: 'cd-inventory',
   templateUrl: './inventory.component.html',
   styleUrls: ['./inventory.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class InventoryComponent implements OnChanges, OnInit, OnDestroy {

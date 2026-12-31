@@ -4,7 +4,8 @@ import {
   ViewChild,
   OnChanges,
   SimpleChanges,
-  AfterViewInit
+  AfterViewInit,
+  ChangeDetectionStrategy
 } from '@angular/core';
 
 import { CssHelper } from '~/app/shared/classes/css-helper';
@@ -20,6 +21,7 @@ import 'chartjs-adapter-moment';
   selector: 'cd-dashboard-area-chart',
   templateUrl: './dashboard-area-chart.component.html',
   styleUrls: ['./dashboard-area-chart.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class DashboardAreaChartComponent implements OnChanges, AfterViewInit {

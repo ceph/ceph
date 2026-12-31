@@ -1,4 +1,4 @@
-import { Component, Input, OnChanges } from '@angular/core';
+import { Component, Input, OnChanges, ChangeDetectionStrategy } from '@angular/core';
 
 import _ from 'lodash';
 
@@ -10,6 +10,7 @@ import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
   selector: 'cd-osd-details',
   templateUrl: './osd-details.component.html',
   styleUrls: ['./osd-details.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class OsdDetailsComponent implements OnChanges {

@@ -5,7 +5,8 @@ import {
   Inject,
   OnDestroy,
   OnInit,
-  Optional
+  Optional,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { UntypedFormControl, UntypedFormGroup, ValidatorFn, Validators } from '@angular/forms';
 
@@ -24,6 +25,7 @@ import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
   selector: 'cd-bootstrap-create-modal',
   templateUrl: './bootstrap-create-modal.component.html',
   styleUrls: ['./bootstrap-create-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class BootstrapCreateModalComponent

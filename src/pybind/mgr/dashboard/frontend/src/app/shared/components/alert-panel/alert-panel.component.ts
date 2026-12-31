@@ -5,7 +5,8 @@ import {
   OnInit,
   Output,
   TemplateRef,
-  ViewChild
+  ViewChild,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { NotificationContent, NotificationType } from 'carbon-components-angular';
 
@@ -15,6 +16,7 @@ import { Icons } from '~/app/shared/enum/icons.enum';
   selector: 'cd-alert-panel',
   templateUrl: './alert-panel.component.html',
   styleUrls: ['./alert-panel.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class AlertPanelComponent implements OnInit {

@@ -1,4 +1,11 @@
-import { Component, OnInit, TemplateRef, ViewChild, ViewEncapsulation } from '@angular/core';
+import {
+  Component,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ViewEncapsulation,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import _ from 'lodash';
 import { BehaviorSubject } from 'rxjs';
@@ -51,6 +58,7 @@ interface PoolTaskMetadata {
   ],
   styleUrls: ['./pool-list.component.scss'],
   encapsulation: ViewEncapsulation.None,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class PoolListComponent extends ListWithDetails implements OnInit {

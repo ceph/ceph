@@ -1,4 +1,4 @@
-import { Component, Input, OnDestroy, OnInit } from '@angular/core';
+import { Component, Input, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { NavigationEnd, Router } from '@angular/router';
 import { Subscription } from 'rxjs';
 import { filter } from 'rxjs/operators';
@@ -21,6 +21,7 @@ export interface ResourceHeaderAction {
   selector: 'cd-page-header-resource',
   templateUrl: './page-header-resource.component.html',
   styleUrls: ['./page-header-resource.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class PageHeaderResourceComponent implements OnInit, OnDestroy {

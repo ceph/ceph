@@ -1,4 +1,4 @@
-import { Component, Input, OnInit } from '@angular/core';
+import { Component, Input, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { NgForm, ValidatorFn, Validators } from '@angular/forms';
 
 import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
@@ -7,6 +7,7 @@ import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
   selector: 'cd-iscsi-setting',
   templateUrl: './iscsi-setting.component.html',
   styleUrls: ['./iscsi-setting.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class IscsiSettingComponent implements OnInit {

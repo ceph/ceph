@@ -1,4 +1,12 @@
-import { Component, Input, OnChanges, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  Input,
+  OnChanges,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { AbstractControl, Validators } from '@angular/forms';
 
 import { TreeViewComponent } from 'carbon-components-angular';
@@ -54,6 +62,7 @@ type TQuotaSettings = 'max_bytes' | 'max_files';
   selector: 'cd-cephfs-directories',
   templateUrl: './cephfs-directories.component.html',
   styleUrls: ['./cephfs-directories.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsDirectoriesComponent implements OnInit, OnChanges {

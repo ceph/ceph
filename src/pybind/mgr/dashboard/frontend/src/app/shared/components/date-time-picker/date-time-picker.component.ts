@@ -1,4 +1,4 @@
-import { Component, Input, OnInit } from '@angular/core';
+import { Component, Input, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { UntypedFormControl } from '@angular/forms';
 
 import { NgbCalendar, NgbDateStruct } from '@ng-bootstrap/ng-bootstrap';
@@ -9,6 +9,7 @@ import { Subscription } from 'rxjs';
   selector: 'cd-date-time-picker',
   templateUrl: './date-time-picker.component.html',
   styleUrls: ['./date-time-picker.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class DateTimePickerComponent implements OnInit {

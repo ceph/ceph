@@ -1,4 +1,13 @@
-import { Component, OnInit, OnDestroy, Input, Output, EventEmitter, inject } from '@angular/core';
+import {
+  Component,
+  OnInit,
+  OnDestroy,
+  Input,
+  Output,
+  EventEmitter,
+  inject,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import {
   AbstractControl,
   FormBuilder,
@@ -28,6 +37,7 @@ import { hasMirroringMdsCaps } from '../cephfs-utils';
   selector: 'cd-cephfs-generate-token',
   templateUrl: './cephfs-generate-token.component.html',
   standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,
   styleUrls: ['./cephfs-generate-token.component.scss']
 })
 export class CephfsGenerateTokenComponent implements OnInit, OnDestroy {

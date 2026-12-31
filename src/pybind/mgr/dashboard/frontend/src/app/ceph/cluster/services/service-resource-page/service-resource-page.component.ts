@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { Subscription } from 'rxjs';
 
@@ -16,6 +16,7 @@ import { ServiceCertificateStatusPipe } from '~/app/shared/pipes/service-certifi
   templateUrl: './service-resource-page.component.html',
   styleUrls: ['./service-resource-page.component.scss'],
   providers: [CdDatePipe, RelativeDatePipe, ServiceCertificateStatusPipe, PlacementPipe],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class ServiceResourcePageComponent implements OnInit, OnDestroy {

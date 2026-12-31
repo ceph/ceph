@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { AbstractControl, ValidationErrors, Validators } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 import { RgwUserAccountsService } from '~/app/shared/api/rgw-user-accounts.service';
@@ -18,6 +18,7 @@ import _ from 'lodash';
   selector: 'cd-rgw-user-accounts-form',
   templateUrl: './rgw-user-accounts-form.component.html',
   styleUrls: ['./rgw-user-accounts-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwUserAccountsFormComponent extends CdForm implements OnInit {

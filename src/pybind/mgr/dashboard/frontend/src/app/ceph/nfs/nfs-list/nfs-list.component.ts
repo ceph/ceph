@@ -1,4 +1,12 @@
-import { Component, Input, OnDestroy, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  Input,
+  OnDestroy,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { Router } from '@angular/router';
 
 import { NgbModalRef } from '@ng-bootstrap/ng-bootstrap';
@@ -37,6 +45,7 @@ export enum RgwExportType {
   templateUrl: './nfs-list.component.html',
   styleUrls: ['./nfs-list.component.scss'],
   providers: [TaskListService],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NfsListComponent extends ListWithDetails implements OnInit, OnDestroy {

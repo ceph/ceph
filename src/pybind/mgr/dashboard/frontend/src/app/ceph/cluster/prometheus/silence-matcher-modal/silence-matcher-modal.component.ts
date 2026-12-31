@@ -1,4 +1,4 @@
-import { Component, EventEmitter, Output, ViewChild } from '@angular/core';
+import { Component, EventEmitter, Output, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 import { UntypedFormControl, Validators } from '@angular/forms';
 
 import { NgbActiveModal, NgbTypeahead } from '@ng-bootstrap/ng-bootstrap';
@@ -20,6 +20,7 @@ import { PrometheusSilenceMatcherService } from '~/app/shared/services/prometheu
   selector: 'cd-silence-matcher-modal',
   templateUrl: './silence-matcher-modal.component.html',
   styleUrls: ['./silence-matcher-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class SilenceMatcherModalComponent {

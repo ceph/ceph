@@ -1,4 +1,4 @@
-import { Component, OnInit, ViewEncapsulation } from '@angular/core';
+import { Component, OnInit, ViewEncapsulation, ChangeDetectionStrategy } from '@angular/core';
 
 import _ from 'lodash';
 
@@ -15,6 +15,7 @@ import { WizardStepsService } from '~/app/shared/services/wizard-steps.service';
   templateUrl: './create-cluster-review.component.html',
   styleUrls: ['./create-cluster-review.component.scss'],
   standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,
   encapsulation: ViewEncapsulation.None
 })
 export class CreateClusterReviewComponent implements OnInit {

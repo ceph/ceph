@@ -1,4 +1,4 @@
-import { Component, Input, OnChanges } from '@angular/core';
+import { Component, Input, OnChanges, ChangeDetectionStrategy } from '@angular/core';
 
 export type OverviewValue = string | number | boolean | null | undefined;
 
@@ -33,6 +33,7 @@ export interface OverviewField {
   selector: 'cd-resource-overview-card',
   templateUrl: './resource-overview-card.component.html',
   styleUrls: ['./resource-overview-card.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class OverviewComponent implements OnChanges {

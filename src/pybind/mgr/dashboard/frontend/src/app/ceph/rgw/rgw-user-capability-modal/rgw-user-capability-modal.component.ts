@@ -1,4 +1,4 @@
-import { Component, EventEmitter, Output } from '@angular/core';
+import { Component, EventEmitter, Output, ChangeDetectionStrategy } from '@angular/core';
 import { Validators } from '@angular/forms';
 
 import _ from 'lodash';
@@ -14,6 +14,7 @@ import { BaseModal } from 'carbon-components-angular';
   selector: 'cd-rgw-user-capability-modal',
   templateUrl: './rgw-user-capability-modal.component.html',
   styleUrls: ['./rgw-user-capability-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwUserCapabilityModalComponent extends BaseModal {

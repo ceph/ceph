@@ -1,4 +1,4 @@
-import { Component, Input } from '@angular/core';
+import { Component, Input, ChangeDetectionStrategy } from '@angular/core';
 import { Icons } from '~/app/shared/enum/icons.enum';
 import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
 import { Permissions } from '~/app/shared/models/permissions';
@@ -7,6 +7,7 @@ import { Permissions } from '~/app/shared/models/permissions';
   selector: 'cd-health-checks',
   templateUrl: './health-checks.component.html',
   styleUrls: ['./health-checks.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class HealthChecksComponent {

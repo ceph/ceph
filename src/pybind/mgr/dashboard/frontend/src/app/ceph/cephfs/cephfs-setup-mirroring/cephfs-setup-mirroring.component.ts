@@ -1,4 +1,11 @@
-import { Component, OnInit, Output, EventEmitter, inject } from '@angular/core';
+import {
+  Component,
+  OnInit,
+  Output,
+  EventEmitter,
+  inject,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { Validators } from '@angular/forms';
 import { concat, forkJoin, of, throwError } from 'rxjs';
 import { catchError, finalize, last, switchMap } from 'rxjs/operators';
@@ -17,6 +24,7 @@ import { CdValidators } from '~/app/shared/forms/cd-validators';
   selector: 'cd-cephfs-setup-mirroring',
   templateUrl: './cephfs-setup-mirroring.component.html',
   styleUrls: ['./cephfs-setup-mirroring.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsSetupMirroringComponent extends CdForm implements OnInit {

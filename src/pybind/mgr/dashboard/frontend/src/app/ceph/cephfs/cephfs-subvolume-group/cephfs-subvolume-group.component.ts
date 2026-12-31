@@ -1,4 +1,12 @@
-import { Component, Input, OnChanges, OnInit, SimpleChanges, ViewChild } from '@angular/core';
+import {
+  Component,
+  Input,
+  OnChanges,
+  OnInit,
+  SimpleChanges,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { BehaviorSubject, Observable, of } from 'rxjs';
 import { catchError, shareReplay, switchMap } from 'rxjs/operators';
 
@@ -32,6 +40,7 @@ import {
   selector: 'cd-cephfs-subvolume-group',
   templateUrl: './cephfs-subvolume-group.component.html',
   styleUrls: ['./cephfs-subvolume-group.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsSubvolumeGroupComponent implements OnInit, OnChanges {

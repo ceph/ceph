@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { FormControl, Validators } from '@angular/forms';
 import { Observable } from 'rxjs';
 import { BaseModal } from 'carbon-components-angular';
@@ -17,6 +17,7 @@ import { NotificationService } from '~/app/shared/services/notification.service'
   selector: 'cd-upgrade-start-modal.component',
   templateUrl: './upgrade-start-modal.component.html',
   styleUrls: ['./upgrade-start-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class UpgradeStartModalComponent extends BaseModal implements OnInit {

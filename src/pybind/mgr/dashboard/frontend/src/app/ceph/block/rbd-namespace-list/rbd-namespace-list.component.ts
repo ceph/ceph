@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 
 import { NgbModalRef } from '@ng-bootstrap/ng-bootstrap';
 import { forkJoin, Observable } from 'rxjs';
@@ -24,6 +24,7 @@ import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
   templateUrl: './rbd-namespace-list.component.html',
   styleUrls: ['./rbd-namespace-list.component.scss'],
   providers: [TaskListService],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RbdNamespaceListComponent implements OnInit {

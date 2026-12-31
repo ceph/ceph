@@ -1,4 +1,4 @@
-import { Component, inject, OnInit } from '@angular/core';
+import { Component, inject, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import {
   AbstractControl,
   AsyncValidatorFn,
@@ -56,6 +56,7 @@ function getBwMaxForUnit(unit: string): number {
   selector: 'cd-smb-share-form',
   templateUrl: './smb-share-form.component.html',
   styleUrls: ['./smb-share-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class SmbShareFormComponent extends CdForm implements OnInit {

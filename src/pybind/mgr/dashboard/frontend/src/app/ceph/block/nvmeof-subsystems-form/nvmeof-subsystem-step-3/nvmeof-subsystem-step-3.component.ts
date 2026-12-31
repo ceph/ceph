@@ -1,4 +1,4 @@
-import { Component, Input, OnInit } from '@angular/core';
+import { Component, Input, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { FormArray, UntypedFormControl } from '@angular/forms';
 
 import { ActionLabelsI18n } from '~/app/shared/constants/app.constants';
@@ -11,6 +11,7 @@ import { TearsheetStep } from '~/app/shared/models/tearsheet-step';
   selector: 'cd-nvmeof-subsystem-step-three',
   templateUrl: './nvmeof-subsystem-step-3.component.html',
   styleUrls: ['./nvmeof-subsystem-step-3.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NvmeofSubsystemsStepThreeComponent implements OnInit, TearsheetStep {

@@ -1,9 +1,17 @@
-import { Component, EventEmitter, Input, OnInit, Output } from '@angular/core';
+import {
+  Component,
+  EventEmitter,
+  Input,
+  OnInit,
+  Output,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 @Component({
   selector: 'cd-vertical-navigation',
   templateUrl: './vertical-navigation.component.html',
   styleUrls: ['./vertical-navigation.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class VerticalNavigationComponent implements OnInit {

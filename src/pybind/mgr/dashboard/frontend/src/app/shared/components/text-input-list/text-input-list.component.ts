@@ -1,4 +1,4 @@
-import { Component, Input } from '@angular/core';
+import { Component, Input, ChangeDetectionStrategy } from '@angular/core';
 
 import { ControlValueAccessor, NG_VALUE_ACCESSOR } from '@angular/forms';
 import { ButtonModule, IconModule, InputModule } from 'carbon-components-angular';
@@ -23,7 +23,8 @@ import { ComponentsModule } from '../components.module';
       useExisting: TextInputListComponent,
       multi: true
     }
-  ]
+  ],
+  changeDetection: ChangeDetectionStrategy.Eager
 })
 export class TextInputListComponent implements ControlValueAccessor {
   private static nextInstanceId = 0;

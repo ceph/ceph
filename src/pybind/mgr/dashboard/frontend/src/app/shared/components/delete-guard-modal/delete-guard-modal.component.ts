@@ -1,4 +1,4 @@
-import { Component, Inject, Optional, TemplateRef } from '@angular/core';
+import { Component, Inject, Optional, TemplateRef, ChangeDetectionStrategy } from '@angular/core';
 import { Router } from '@angular/router';
 import { BaseModal } from 'carbon-components-angular';
 import { ConnectedItem } from '../../models/delete-guard.model';
@@ -6,6 +6,7 @@ import { ConnectedItem } from '../../models/delete-guard.model';
 @Component({
   selector: 'cd-delete-guard-modal',
   templateUrl: './delete-guard-modal.component.html',
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class DeleteGuardModalComponent extends BaseModal {

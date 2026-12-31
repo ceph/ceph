@@ -6,7 +6,8 @@ import {
   OnChanges,
   OnInit,
   Optional,
-  SimpleChanges
+  SimpleChanges,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { AbstractControl, FormArray, FormControl, FormGroup, Validators } from '@angular/forms';
 import { NgbDateStruct, NgbTimeStruct } from '@ng-bootstrap/ng-bootstrap';
@@ -51,6 +52,7 @@ const DEBOUNCE_TIMER = 300;
   selector: 'cd-cephfs-snapshotschedule-form',
   templateUrl: './cephfs-snapshotschedule-form.component.html',
   styleUrls: ['./cephfs-snapshotschedule-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsSnapshotscheduleFormComponent

@@ -8,7 +8,8 @@ import {
   Output,
   SimpleChanges,
   TemplateRef,
-  ViewChild
+  ViewChild,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 import { Observable, Subject, Subscription, of } from 'rxjs';
@@ -46,6 +47,7 @@ import { DetailItem } from '~/app/shared/components/details-card/details-card.co
   selector: 'cd-nvmeof-gateway-node',
   templateUrl: './nvmeof-gateway-node.component.html',
   styleUrls: ['./nvmeof-gateway-node.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges {

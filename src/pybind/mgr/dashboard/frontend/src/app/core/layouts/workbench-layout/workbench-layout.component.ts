@@ -1,4 +1,11 @@
-import { Component, HostBinding, inject, OnDestroy, OnInit } from '@angular/core';
+import {
+  Component,
+  HostBinding,
+  inject,
+  OnDestroy,
+  OnInit,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { ActivatedRouteSnapshot, NavigationEnd, Router } from '@angular/router';
 
 import { Observable, Subscription } from 'rxjs';
@@ -24,6 +31,7 @@ import _ from 'lodash';
   templateUrl: './workbench-layout.component.html',
   styleUrls: ['./workbench-layout.component.scss'],
   providers: [FaviconService],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class WorkbenchLayoutComponent implements OnInit, OnDestroy {

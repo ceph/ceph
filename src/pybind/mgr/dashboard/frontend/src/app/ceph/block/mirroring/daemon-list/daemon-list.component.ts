@@ -1,4 +1,11 @@
-import { Component, OnDestroy, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  OnDestroy,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import { Subscription } from 'rxjs';
 
@@ -10,6 +17,7 @@ import { CephShortVersionPipe } from '~/app/shared/pipes/ceph-short-version.pipe
   selector: 'cd-mirroring-daemons',
   templateUrl: './daemon-list.component.html',
   styleUrls: ['./daemon-list.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class DaemonListComponent implements OnInit, OnDestroy {

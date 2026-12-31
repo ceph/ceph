@@ -4,7 +4,8 @@ import {
   Component,
   EventEmitter,
   Output,
-  ViewChild
+  ViewChild,
+  ChangeDetectionStrategy
 } from '@angular/core';
 
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
@@ -23,6 +24,7 @@ import { WizardStepsService } from '~/app/shared/services/wizard-steps.service';
   selector: 'cd-osd-devices-selection-modal',
   templateUrl: './osd-devices-selection-modal.component.html',
   styleUrls: ['./osd-devices-selection-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class OsdDevicesSelectionModalComponent implements AfterViewInit {

@@ -1,4 +1,4 @@
-import { Component, Inject, OnInit, OnDestroy } from '@angular/core';
+import { Component, Inject, OnInit, OnDestroy, ChangeDetectionStrategy } from '@angular/core';
 
 import _ from 'lodash';
 import { Subscription } from 'rxjs';
@@ -16,6 +16,7 @@ import { PrometheusAlertService } from '~/app/shared/services/prometheus-alert.s
   selector: 'cd-rules-list',
   templateUrl: './rules-list.component.html',
   styleUrls: ['./rules-list.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RulesListComponent extends PrometheusListHelper implements OnInit, OnDestroy {

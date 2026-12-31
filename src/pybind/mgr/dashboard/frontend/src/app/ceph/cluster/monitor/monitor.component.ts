@@ -1,4 +1,4 @@
-import { Component, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import { Component, OnInit, TemplateRef, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 
 import _ from 'lodash';
 
@@ -25,6 +25,7 @@ interface QuorumData {
   selector: 'cd-monitor',
   templateUrl: './monitor.component.html',
   styleUrls: ['./monitor.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class MonitorComponent implements OnInit {

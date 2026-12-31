@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 import { Subscription } from 'rxjs';
 
@@ -11,6 +11,7 @@ import { MgrModuleResourceStateService } from '~/app/shared/services/mgr-module-
   templateUrl: './mgr-module-resource-sidebar.component.html',
   styleUrls: ['./mgr-module-resource-sidebar.component.scss'],
   providers: [MgrModuleResourceStateService],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class MgrModuleResourceSidebarComponent implements OnInit, OnDestroy {

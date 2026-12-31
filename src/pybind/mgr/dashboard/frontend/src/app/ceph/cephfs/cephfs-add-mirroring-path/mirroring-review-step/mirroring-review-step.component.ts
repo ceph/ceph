@@ -1,4 +1,4 @@
-import { Component, Input, OnInit } from '@angular/core';
+import { Component, Input, OnInit, ChangeDetectionStrategy } from '@angular/core';
 
 import { TearsheetStep } from '~/app/shared/models/tearsheet-step';
 import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
@@ -7,6 +7,7 @@ import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
   selector: 'cd-mirroring-review-step',
   templateUrl: './mirroring-review-step.component.html',
   styleUrls: ['./mirroring-review-step.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class MirroringReviewStepComponent implements OnInit, TearsheetStep {

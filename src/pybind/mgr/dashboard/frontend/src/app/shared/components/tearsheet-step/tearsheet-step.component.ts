@@ -5,7 +5,8 @@ import {
   OnChanges,
   SimpleChanges,
   TemplateRef,
-  ViewChild
+  ViewChild,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { Subject } from 'rxjs';
 import { TearsheetStep } from '../../models/tearsheet-step';
@@ -14,6 +15,7 @@ import { TearsheetStep } from '../../models/tearsheet-step';
   selector: 'cd-tearsheet-step',
   standalone: false,
   templateUrl: './tearsheet-step.component.html',
+  changeDetection: ChangeDetectionStrategy.Eager,
   styleUrls: ['./tearsheet-step.component.scss']
 })
 export class TearsheetStepComponent implements OnChanges {

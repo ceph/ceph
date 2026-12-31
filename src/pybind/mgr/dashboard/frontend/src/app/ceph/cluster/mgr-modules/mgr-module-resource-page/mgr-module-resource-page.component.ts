@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 import { Subscription } from 'rxjs';
 
@@ -13,6 +13,7 @@ import {
   selector: 'cd-mgr-module-resource-page',
   templateUrl: './mgr-module-resource-page.component.html',
   styleUrls: ['./mgr-module-resource-page.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class MgrModuleResourcePageComponent implements OnInit, OnDestroy {

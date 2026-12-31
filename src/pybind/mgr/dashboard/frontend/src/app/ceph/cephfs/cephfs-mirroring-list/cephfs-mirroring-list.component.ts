@@ -5,7 +5,8 @@ import {
   OnInit,
   TemplateRef,
   ViewChild,
-  ViewEncapsulation
+  ViewEncapsulation,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { NavigationEnd, Router } from '@angular/router';
 import { forkJoin, Observable, of, Subject, Subscriber } from 'rxjs';
@@ -45,6 +46,7 @@ import { MirroringJumpInTile } from './cephfs-mirroring-list.model';
   templateUrl: './cephfs-mirroring-list.component.html',
   styleUrls: ['./cephfs-mirroring-list.component.scss'],
   standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,
   encapsulation: ViewEncapsulation.None
 })
 export class CephfsMirroringListComponent implements OnInit, OnDestroy {

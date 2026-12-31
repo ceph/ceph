@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { BaseModal } from 'carbon-components-angular';
 import { FormControl, Validators } from '@angular/forms';
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
@@ -17,6 +17,7 @@ import _ from 'lodash';
   selector: 'cd-rgw-multisite-import',
   templateUrl: './rgw-multisite-import.component.html',
   styleUrls: ['./rgw-multisite-import.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwMultisiteImportComponent extends BaseModal implements OnInit {
