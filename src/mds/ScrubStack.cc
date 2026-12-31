@@ -1010,21 +1010,31 @@ void ScrubStack::handle_scrub(const cref_t<MMDSScrub> &m)
   switch (m->get_op()) {
   case MMDSScrub::OP_QUEUEDIR:
     {
+      /* The sender can have an old view of the authority of a dirfrag, for
+       * example after an export. Then this rank can have a replica of the
+       * inode and no dirfrag, or no inode if it trimmed its replica. Skip
+       * such a dirfrag: the ACK does not name it, and the sender asks the
+       * new auth rank.
+       */
       CInode *diri = mdcache->get_inode(m->get_ino());
-      ceph_assert(diri);
 
       std::vector<CDir*> dfs;
       bool has_dirty_dirfrag = false;
       MDSGatherBuilder gather(g_ceph_context);
       frag_vec_t frags;
-      diri->dirfragtree.get_leaves(frags);
+      if (diri)
+	diri->dirfragtree.get_leaves(frags);
+      else
+	dout(10) << __func__ << " no inode " << m->get_ino() << dendl;
       for (const auto& fg : m->get_frags()) {
 	for (auto f : frags) {
 	  if (!fg.contains(f)) {
 	    dout(20) << __func__ << " skipping " << f << dendl;
 	    continue;
 	  }
-	  CDir *dir = diri->get_or_open_dirfrag(mdcache, f);
+	  // Only the auth rank of the inode can open a dirfrag.
+	  CDir *dir = diri->is_auth() ? diri->get_or_open_dirfrag(mdcache, f)
+				      : diri->get_dirfrag(f);
 	  if (!dir) {
 	    dout(10) << __func__ << " no frag " << f << dendl;
 	    continue;
