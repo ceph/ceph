@@ -1729,6 +1729,34 @@ TEST_P(seastore_test_t, simple_extent_test)
   });
 }
 
+TEST_P(seastore_test_t, max_object_size)
+{
+  run_async([this] {
+    const uint64_t expected_max =
+      crimson::common::local_conf()->osd_max_object_size;
+    ASSERT_EQ(seastore->get_max_object_size(), expected_max);
+    ASSERT_GT(expected_max, 16u << 20);
+
+    const auto oid = make_oid(0);
+    const uint64_t len = 4096;
+    const uint64_t off = expected_max - len;
+    bufferlist write_bl;
+    write_bl.append(std::string(len, 'z'));
+
+    {
+      CTransaction t;
+      t.write(coll->get_cid(), oid, off, len, write_bl);
+      sharded_seastore->do_transaction(coll, std::move(t)).get();
+    }
+
+    auto st = sharded_seastore->stat(coll, oid).unsafe_get();
+    EXPECT_EQ(static_cast<uint64_t>(st.st_size), expected_max);
+
+    auto read_bl = sharded_seastore->read(coll, oid, off, len).unsafe_get();
+    EXPECT_EQ(read_bl, write_bl);
+  });
+}
+
 TEST_P(seastore_test_t, cross_collection_batch)
 {
   run_async([this] {

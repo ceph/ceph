@@ -4,6 +4,7 @@
 #include "seastore.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <functional>
 #include <string_view>
 
@@ -137,6 +138,19 @@ public:
 
 using crimson::common::get_conf;
 
+uint32_t SeaStore::init_max_object_size()
+{
+  constexpr uint64_t max_len = p2align<uint64_t>(
+    EXTENT_LEN_MAX, laddr_t::UNIT_SIZE);
+  const uint64_t conf_max = local_conf()->osd_max_object_size;
+  ceph_assertf(
+    conf_max > 0 && conf_max <= max_len,
+    "osd_max_object_size %" PRIu64 " must be in (0, %" PRIu64 "]",
+    conf_max, max_len);
+  return static_cast<uint32_t>(
+    p2roundup<uint64_t>(conf_max, laddr_t::UNIT_SIZE));
+}
+
 SeaStore::Shard::Shard(
   std::string root,
   Device* device,
@@ -144,10 +158,10 @@ SeaStore::Shard::Shard(
   std::vector<Device*> &data_devs,
   bool is_test,
   uint32_t store_shard_nums,
+  uint32_t max_object_size,
   store_index_t store_index)
   :root(root),
-   max_object_size(
-     get_conf<uint64_t>("seastore_default_max_object_size")),
+   max_object_size(max_object_size),
    is_test(is_test),
    throttler(
       get_conf<uint64_t>("seastore_max_concurrent_transactions")),
@@ -176,7 +190,8 @@ SeaStore::SeaStore(
   const std::string& root,
   MDStoreRef mdstore)
   : root(root),
-    mdstore(std::move(mdstore))
+    mdstore(std::move(mdstore)),
+    max_object_size(init_max_object_size())
 {
   store_shard_nums = seastar::this_smp_shard_count();
 }
@@ -555,6 +570,7 @@ seastar::future<> SeaStore::shard_stores_start(bool is_test)
   for (auto &dev : data_devices) {
     data_devs.emplace_back(dev.get());
   }
+  max_object_size = init_max_object_size();
   return shard_stores.start(
     num_shard_services,
     root,
@@ -562,7 +578,8 @@ seastar::future<> SeaStore::shard_stores_start(bool is_test)
     cache_devs,
     data_devs,
     is_test,
-    store_shard_nums);
+    store_shard_nums,
+    max_object_size);
 }
 
 seastar::future<> SeaStore::shard_stores_stop()
@@ -759,6 +776,7 @@ seastar::future<> SeaStore::test_start(
   for (auto &dev : data_devices) {
     data_devs.emplace_back(dev.get());
   }
+  max_object_size = init_max_object_size();
   co_await shard_stores.start_single(
     1,
     root,
@@ -766,7 +784,8 @@ seastar::future<> SeaStore::test_start(
     cache_devs,
     data_devs,
     true,
-    seastar::this_smp_shard_count());
+    seastar::this_smp_shard_count(),
+    max_object_size);
   INFO("done");
 }
 
@@ -3206,7 +3225,7 @@ SeaStore::Shard::_zero(
   objaddr_t offset,
   extent_len_t len)
 {
-  if (offset + len > max_object_size) {
+  if (static_cast<uint64_t>(offset) + len > max_object_size) {
     LOG_PREFIX(SeaStoreS::_zero);
     ERRORT("0x{:x}~0x{:x} > 0x{:x}",
            *ctx.transaction, offset, len, max_object_size);

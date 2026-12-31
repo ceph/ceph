@@ -398,13 +398,9 @@ struct FLTreeOnode final : Onode, Value {
 
 using OnodeTree = Btree<FLTreeOnode>;
 
-using crimson::common::get_conf;
-
 class FLTreeOnodeManager : public crimson::os::seastore::OnodeManager {
   TransactionManager &tm;
   CollectionManager &collection_manager;
-
-  uint32_t default_data_reservation = 0;
 
   // One onode tree per collection, all on the one shared LBA.
   //
@@ -432,9 +428,7 @@ public:
   FLTreeOnodeManager(
     TransactionManager &tm,
     CollectionManager &collection_manager) :
-    tm(tm), collection_manager(collection_manager),
-    default_data_reservation(
-      get_conf<uint64_t>("seastore_default_max_object_size"))
+    tm(tm), collection_manager(collection_manager)
   {}
 
   mkfs_ret mkfs(Transaction &t) {
