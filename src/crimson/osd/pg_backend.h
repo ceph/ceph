@@ -97,6 +97,19 @@ public:
     const ObjectState& os,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats);
+  using direct_read_errorator = read_errorator::extend<
+    crimson::ct_error::eagain>;
+  using direct_read_ierrorator =
+    ::crimson::interruptible::interruptible_errorator<
+      ::crimson::osd::IOInterruptCondition,
+      direct_read_errorator>;
+  /// an EC direct read: only the data of this shard within the extent
+  direct_read_ierrorator::future<> direct_read(
+    const ObjectState& os,
+    OSDOp& osd_op,
+    object_stat_sum_t& delta_stats);
+  /// -EINVAL if a read of a direct read op holds none of this shard's data
+  int check_direct_read(const std::vector<OSDOp>& ops) const;
   read_ierrorator::future<> sparse_read(
     const ObjectState& os,
     OSDOp& osd_op,
@@ -569,6 +582,14 @@ private:
     size_t offset,
     size_t length,
     uint32_t flags) = 0;
+  virtual bool is_direct_read_local(uint64_t off, uint64_t len) const {
+    return true;
+  }
+  virtual ll_read_ierrorator::future<ceph::bufferlist> _read_local(
+    const hobject_t& hoid,
+    uint64_t off,
+    uint64_t len,
+    uint32_t flags);
   write_iertr::future<> _writefull(
     ObjectState& os,
     const bufferlist& bl,

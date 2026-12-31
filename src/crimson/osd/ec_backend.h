@@ -133,6 +133,20 @@ private:
         uint64_t off,
         uint64_t len,
         uint32_t flags) final;
+  /// this shard's data within the extent
+  std::pair<uint64_t, uint64_t> extent_to_shard_extent(
+    uint64_t off, uint64_t len) const {
+    return sinfo.ro_range_to_shard_range(
+      off, len, sinfo.get_raw_shard(get_shard()));
+  }
+  bool is_direct_read_local(uint64_t off, uint64_t len) const final {
+    return extent_to_shard_extent(off, len).second != 0;
+  }
+  ll_read_ierrorator::future<ceph::bufferlist> _read_local(
+    const hobject_t& hoid,
+    uint64_t off,
+    uint64_t len,
+    uint32_t flags) final;
   rep_op_fut_t
   submit_transaction(const std::set<pg_shard_t> &pg_shards,
        crimson::osd::ObjectContextRef&& obc,

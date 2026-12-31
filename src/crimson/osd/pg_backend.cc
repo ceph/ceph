@@ -249,20 +249,13 @@ static inline bool _read_verify_data(
   return true;
 }
 
-PGBackend::read_ierrorator::future<>
-PGBackend::read(const ObjectState& os, OSDOp& osd_op,
-                object_stat_sum_t& delta_stats)
+/// the extent that a READ reads of the object, or nullopt for none
+static std::optional<std::pair<uint64_t, uint64_t>> get_read_extent(
+  const object_info_t& oi,
+  const ceph_osd_op& op)
 {
-  const auto& oi = os.oi;
-  const ceph_osd_op& op = osd_op.op;
   const uint64_t offset = op.extent.offset;
   uint64_t length = op.extent.length;
-  logger().trace("read: {} {}~{}", oi.soid, offset, length);
-
-  if (!os.exists || os.oi.is_whiteout()) {
-    logger().debug("{}: {} DNE", __func__, os.oi.soid);
-    return crimson::ct_error::enoent::make();
-  }
   // are we beyond truncate_size?
   size_t size = oi.size;
   if ((op.extent.truncate_seq > oi.truncate_seq) &&
@@ -276,14 +269,35 @@ PGBackend::read(const ObjectState& os, OSDOp& osd_op,
   }
   if (offset >= size) {
     // read size was trimmed to zero and it is expected to do nothing,
-    return read_errorator::now();
+    return std::nullopt;
   } else if (offset + length > size) {
-    length = size - op.extent.offset;
+    length = size - offset;
     if (!length) {
       // this is the second trimmed_read case
-      return read_errorator::now();
+      return std::nullopt;
     }
   }
+  return std::make_pair(offset, length);
+}
+
+PGBackend::read_ierrorator::future<>
+PGBackend::read(const ObjectState& os, OSDOp& osd_op,
+                object_stat_sum_t& delta_stats)
+{
+  const auto& oi = os.oi;
+  const ceph_osd_op& op = osd_op.op;
+  logger().trace("read: {} {}~{}", oi.soid,
+                 (uint64_t)op.extent.offset, (uint64_t)op.extent.length);
+
+  if (!os.exists || os.oi.is_whiteout()) {
+    logger().debug("{}: {} DNE", __func__, os.oi.soid);
+    return crimson::ct_error::enoent::make();
+  }
+  const auto extent = get_read_extent(oi, op);
+  if (!extent) {
+    return read_errorator::now();
+  }
+  const auto [offset, length] = *extent;
   return _read(oi.soid, oi.size, offset, length, op.flags).safe_then_interruptible_tuple(
     [&delta_stats, &oi, &osd_op](auto&& bl) -> read_errorator::future<> {
     if (!_read_verify_data(oi, bl)) {
@@ -301,6 +315,49 @@ PGBackend::read(const ObjectState& os, OSDOp& osd_op,
     return read_errorator::future<>{crimson::ct_error::object_corrupted::make()};
   }),
   read_errorator::pass_further{});
+}
+
+int PGBackend::check_direct_read(const std::vector<OSDOp>& ops) const
+{
+  for (const auto& o : ops) {
+    if ((o.op.op == CEPH_OSD_OP_READ || o.op.op == CEPH_OSD_OP_SPARSE_READ) &&
+        !is_direct_read_local(o.op.extent.offset, o.op.extent.length)) {
+      return -EINVAL;
+    }
+  }
+  return 0;
+}
+
+PGBackend::ll_read_ierrorator::future<ceph::bufferlist>
+PGBackend::_read_local(const hobject_t&, uint64_t, uint64_t, uint32_t)
+{
+  ceph_abort_msg("only EC pools serve direct reads");
+}
+
+// as the classic PrimaryLogPG::do_read() with ec_direct_read()
+PGBackend::direct_read_ierrorator::future<>
+PGBackend::direct_read(const ObjectState& os, OSDOp& osd_op,
+                       object_stat_sum_t& delta_stats)
+{
+  if (!os.exists || os.oi.is_whiteout()) {
+    co_await direct_read_ierrorator::future<>(crimson::ct_error::enoent::make());
+  }
+  // op.extent.length stays as the client sent it, as in classic
+  if (const auto extent = get_read_extent(os.oi, osd_op.op); extent) {
+    auto bl = co_await _read_local(
+      os.oi.soid, extent->first, extent->second, osd_op.op.flags
+    ).handle_error_interruptible(
+      // the primary can rebuild the data from the other shards
+      crimson::ct_error::input_output_error::handle([] {
+        return direct_read_errorator::future<ceph::bufferlist>{
+          crimson::ct_error::eagain::make()};
+      }),
+      ll_read_errorator::pass_further{});
+    delta_stats.num_rd_kb += shift_round_up(bl.length(), 10);
+    osd_op.outdata = std::move(bl);
+  }
+  osd_op.rval = 0;
+  delta_stats.num_rd++;
 }
 
 PGBackend::read_ierrorator::future<>
