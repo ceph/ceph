@@ -8,104 +8,29 @@ Translate the Dashboard
    :description: Mark Ceph Dashboard text for translation, extract messages, and exchange translations with Transifex.
    :ceph-page-type: procedure
 
-How to extract messages from source code?
------------------------------------------
+The Dashboard is written in English and translated by volunteers on Transifex.
+As a developer, you mark each text that the user can see. To help with
+translations, go to `Translating process`_.
 
-To extract the I18N messages from the templates and the TypeScript files just
-run the following command in ``src/pybind/mgr/dashboard/frontend``::
+Mark text in the code
+---------------------
 
-  $ npm run i18n:extract
+In templates, add ``i18n``. For an attribute, add ``i18n-`` and its name:
 
-This will extract all marked messages from the HTML templates first and then
-add all marked strings from the TypeScript files to the translation template.
-Since the extraction from TypeScript files is still not supported by Angular
-itself, we are using the
-`ngx-translator <https://github.com/ngx-translate/i18n-polyfill>`_ extractor to
-parse the TypeScript files.
+.. code-block:: html
 
-When the command ran successfully, it should have created or updated the file
-``src/locale/messages.xlf``.
+   <h2 i18n>Physical disks</h2>
+   <input placeholder="Name..." i18n-placeholder>
 
-The file isn't tracked by git, you can just use it to start with the
-translation offline or add/update the resource files on transifex.
+In TypeScript, use ``$localize``:
 
-Supported languages
--------------------
+.. code-block:: typescript
 
-All our supported languages should be registered in both exports in
-``supported-languages.enum.ts`` and have a corresponding test in
-``language-selector.component.spec.ts``.
+   const title = $localize`Create pool`;
+   const message = $localize`Pool '${name}' created`;
 
-The ``SupportedLanguages`` enum will provide the list for the default language selection.
-
-Translating process
--------------------
-
-To facilitate the translation process of the dashboard we are using a web tool
-called `transifex <https://www.transifex.com/>`_.
-
-If you wish to help translating to any language just go to our `transifex
-project page <https://app.transifex.com/ceph/ceph-dashboard/>`_, join the
-project and you can start translating immediately.
-
-All translations will then be reviewed and later pushed upstream.
-
-Updating translated messages
-----------------------------
-
-1. Download the `transifex CLI tool <https://github.com/transifex/cli>`_
-
-2. Create an `API token <https://app.transifex.com/user/settings/api/>`_.
-
-3. Pushing translation:
-
-  $ tx push -s
-
-  This will push the source file in transifex.
-
-4. Pulling translation:
-
-  $ tx pull -r ceph-dashboard.<resource_slug> -f
-
-  e.g `tx pull -r ceph-dashboard.main`
-
-  This will pull all translations of the resource.
-
-Add a new release resource to transifex
----------------------------------------
-
-In order to organize the translations, we create a
-`transifex resource <https://app.transifex.com/ceph/ceph-dashboard/content/>`_
-for every Ceph release. This means, once a new version has been released, the
-``src/pybind/mgr/dashboard/frontend/.tx/config`` needs to be updated on
-the release branch.
-
-Please replace::
-`resource_name          = Main`
-
-by::
-`resource_name          = <Release-name>`
-
-E.g. the resource definition for the Tentacle release::
-`resource_name          = Tentacle`
-
-And replace::
-`[o:ceph:p:ceph-dashboard:r:main]`
-
-by::
-`[o:ceph:p:ceph-dashboard:r:<release-name>]`
-
-E.g. the resource definition for the Tentacle release::
-`[o:ceph:p:ceph-dashboard:r:tentacle]`
-
-Once done push the translations::
-  $ tx push -s
-
-Note:
-  Only the <Release-name> is capitalized.
-
-Suggestions
------------
+Write text that is easy to translate
+------------------------------------
 
 Strings need to start and end in the same line as the element:
 
@@ -159,7 +84,7 @@ Remove elements that are outside the context of the translation:
 
   <!-- recommended -->
   <label>
-    <ng-container i18n>Profile<ng-container>
+    <ng-container i18n>Profile</ng-container>
     <span class="required"></span>
   </label>
 
@@ -169,3 +94,68 @@ Keep elements that affect the sentence:
 
   <!-- recommended -->
   <span i18n>Profile <b>foo</b> will be removed.</span>
+
+Extract the messages
+--------------------
+
+.. prompt:: bash $
+
+   npm run i18n:extract
+
+This writes all marked texts to ``src/locale/messages.xlf``. Git ignores this
+file. You need it only to work on translations offline or to update Transifex.
+
+Supported languages
+-------------------
+
+All our supported languages should be registered in both exports in
+``supported-languages.enum.ts`` and have a corresponding test in
+``language-selector.component.spec.ts``.
+
+The ``SupportedLanguages`` enum will provide the list for the default language selection.
+
+Translating process
+-------------------
+
+To facilitate the translation process of the dashboard we are using a web tool
+called `transifex <https://www.transifex.com/>`_.
+
+If you wish to help translating to any language just go to our `transifex
+project page <https://app.transifex.com/ceph/ceph-dashboard/>`_, join the
+project and you can start translating immediately.
+
+All translations will then be reviewed and later pushed upstream.
+
+Update the translations
+-----------------------
+
+#. Install the `Transifex CLI <https://github.com/transifex/cli>`_ and create an
+   `API token <https://app.transifex.com/user/settings/api/>`_.
+#. Extract the messages and send them to Transifex:
+
+   .. prompt:: bash $
+
+      npm run i18n:extract
+      tx push -s
+
+#. Get the new translations:
+
+   .. prompt:: bash $
+
+      tx pull -r ceph-dashboard.main -f
+
+Add a resource for a new release
+--------------------------------
+
+Each Ceph release has its own `resource
+<https://app.transifex.com/ceph/ceph-dashboard/content/>`_ on Transifex. After a
+release branch is created, change two lines in
+``src/pybind/mgr/dashboard/frontend/.tx/config`` on that branch. For Tentacle,
+for example:
+
+.. code-block:: ini
+
+   [o:ceph:p:ceph-dashboard:r:tentacle]
+   resource_name          = Tentacle
+
+Then run ``tx push -s``.
