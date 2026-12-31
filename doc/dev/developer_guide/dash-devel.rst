@@ -20,6 +20,7 @@ The Ceph Dashboard has two parts, both in ``src/pybind/mgr/dashboard``:
    :caption: Start here
 
    Set up an environment <dash-devel/environment>
+   Send your change <dash-devel/contributing>
 
 .. toctree::
    :hidden:
@@ -62,12 +63,26 @@ The Ceph Dashboard has two parts, both in ``src/pybind/mgr/dashboard``:
      api -> a; api -> b; api -> c; api -> e;
    }
 
+Make your first change
+----------------------
+
+#. :ref:`Start a development cluster <dashdevel-environment>`. The quickest way is
+   ``ceph-dev``, which needs no compiling.
+#. :ref:`Start the frontend with live reload <dashdevel-dev-server>`.
+#. Pick an issue in the `tracker
+   <https://tracker.ceph.com/projects/dashboard/issues>`_ and make your change.
+#. :ref:`Test it and send a pull request <dashdevel-contributing>`.
+
+Questions are welcome in the ``#ceph-dashboard`` channel on `Slack
+<https://ceph.io/en/community/connect/>`_.
+
 Find a guide
 ------------
 
 **Start here**
 
 * :ref:`Set up an environment <dashdevel-environment>`
+* :ref:`Send your change <dashdevel-contributing>`
 
 **Frontend**
 

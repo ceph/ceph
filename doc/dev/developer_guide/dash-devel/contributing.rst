@@ -44,6 +44,9 @@ rules.
 Check it yourself
 -----------------
 
+The :ref:`pre-commit hook <dashdevel-pre-commit>` checks the frontend for you
+when you commit. Run the rest yourself:
+
 .. list-table::
    :header-rows: 1
    :widths: 40 60
