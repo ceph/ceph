@@ -201,6 +201,114 @@ respective repository README files.
 .. _ceph-dev-docker: https://github.com/ricardoasmarques/ceph-dev-docker
 .. _ceph-dev: https://github.com/rhcs-dashboard/ceph-dev
 
+.. _dashboard-kcli:
+
+Cephadm cluster with KCLI
+-------------------------
+
+Some features, such as hosts, services and upgrades, need a real cluster that
+cephadm manages. `KCLI <https://kcli.readthedocs.io/en/latest/>`_ is a tool that
+creates and manages virtual machines. The Dashboard has a script that uses it to
+create a cluster on your computer:
+
+- Each host is a virtual machine with its own disks for OSDs. By default, there
+  are three hosts with 2 GiB of memory each.
+- cephadm installs Ceph on the hosts, as it does on a real cluster.
+- The hosts share your Ceph clone, so the Dashboard runs from your source code.
+
+You also need Podman and Node.js.
+
+Set up KCLI
+~~~~~~~~~~~
+
+You need to do this only once.
+
+#. Install libvirt and KCLI as described in the `KCLI documentation
+   <https://kcli.readthedocs.io/en/latest/#prerequisites>`__. KCLI has packages
+   for RPM-based and Debian-based distributions.
+
+#. Log out and log in again, so that your new groups take effect. Then check that
+   KCLI works:
+
+   .. prompt:: bash $
+
+      kcli version
+
+#. Create the storage pool and the network:
+
+   .. prompt:: bash $
+
+      sudo mkdir -p /var/lib/libvirt/images/ceph-dashboard
+      sudo setfacl -m u:$(id -un):rwx /var/lib/libvirt/images/ceph-dashboard
+      kcli create pool -p /var/lib/libvirt/images/ceph-dashboard ceph-dashboard
+      kcli create network -c 192.168.100.0/24 ceph-dashboard
+
+Create the cluster
+~~~~~~~~~~~~~~~~~~
+
+#. Build the frontend:
+
+   .. prompt:: bash $
+
+      cd <path-to-ceph>/src/pybind/mgr/dashboard/frontend
+      npm ci
+      npm run build
+
+#. Create the cluster, with the full path of your Ceph clone:
+
+   .. prompt:: bash $
+
+      cd ../ci/cephadm
+      ./quick-bootstrap.sh -e -dir=<path-to-ceph>
+
+#. When the log shows that the bootstrap is complete, open
+   https://192.168.100.100:8443 and sign in as ``admin`` with the password
+   ``password``.
+
+The script downloads the images for the virtual machines and for Ceph, and builds
+the ``cephadm`` binary. These are its main options:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Option
+     - What it does
+   * - ``-dir=<path>``
+     - Sets the path of your Ceph clone
+   * - ``-e``
+     - Adds all the hosts and creates OSDs
+   * - ``-u``
+     - Uses the Ceph image that you already have. Add it from the second time on,
+       to skip the download.
+   * - ``-h``
+     - Lists all options
+
+Work on the code
+~~~~~~~~~~~~~~~~
+
+Rebuild the frontend each time you save a file, and refresh the browser when the
+build is done:
+
+.. prompt:: bash $
+
+   cd <path-to-ceph>/src/pybind/mgr/dashboard/frontend
+   npm run build -- --deleteOutputPath=false --watch
+
+If you used ceph-dev_ with the same clone before, make the build directories your
+own first:
+
+.. prompt:: bash $
+
+   sudo chown -R $(id -un) dist node_modules
+
+Delete the cluster
+~~~~~~~~~~~~~~~~~~
+
+.. prompt:: bash $
+
+   kcli delete plan -y ceph
+
 Frontend Development
 --------------------
 
@@ -426,15 +534,8 @@ run-cephadm-e2e-tests.sh
 ``run-cephadm-e2e-tests.sh`` runs a subset of E2E tests to verify that the Dashboard and cephadm as
 Orchestrator backend behave correctly.
 
-Prerequisites: you need to install `KCLI
-<https://kcli.readthedocs.io/en/latest/>`_ and Node.js in your local machine.
-
-Configure KCLI plan requirements::
-
-  $ sudo chown -R $(id -un) /var/lib/libvirt/images
-  $ mkdir -p /var/lib/libvirt/images/ceph-dashboard
-  $ kcli create pool -p /var/lib/libvirt/images/ceph-dashboard ceph-dashboard
-  $ kcli create network -c 192.168.100.0/24 ceph-dashboard
+Prerequisites: install Node.js and set up KCLI as described in
+:ref:`dashboard-kcli`.
 
 Note:
   This script is aimed to be run as jenkins job so the cleanup is triggered only in a jenkins
