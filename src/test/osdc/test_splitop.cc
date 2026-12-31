@@ -169,7 +169,6 @@ osdc_opvec reads(std::initializer_list<std::pair<uint64_t, uint64_t>> extents) {
 // It rejects operations that:
 //   - lack BALANCE_READS, and LOCALIZE_READS on a multi-zone pool
 //   - are flagged as WRITE
-//   - target an EC pool of crimson OSDs
 // ===========================================================================
 
 class TestValidateFlags : public ::testing::Test {
@@ -246,10 +245,10 @@ TEST_F(TestValidateFlags, WritePlusBalanceReadsRejected)
     cct));
 }
 
-// An EC pool of crimson OSDs is rejected regardless of read flags.
-TEST_F(TestValidateFlags, CrimsonPoolRejected)
+// An EC pool of crimson OSDs splits reads.
+TEST_F(TestValidateFlags, CrimsonPoolAccepted)
 {
-  EXPECT_FALSE(SplitOp::validate_flags(
+  EXPECT_TRUE(SplitOp::validate_flags(
     &ec_crimson_pool, CEPH_OSD_FLAG_BALANCE_READS, cct));
 }
 
