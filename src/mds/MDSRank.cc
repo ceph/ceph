@@ -900,6 +900,10 @@ void MDSRankDispatcher::shutdown()
 
   dout(1) << __func__ << ": shutting down rank " << whoami << dendl;
 
+  // each redirect session holds a connection: drop them before the
+  // messenger shuts down
+  server->clear_redirect_sessions();
+
   g_conf().remove_observer(this);
 
   timer.shutdown();
@@ -1662,6 +1666,8 @@ Session *MDSRank::get_session(const cref_t<Message> &m)
         }
         imported_session->auth_caps = session->auth_caps;
         imported_session->last_seen = session->last_seen;
+        // the set of redirect sessions holds a reference
+        server->forget_redirect_session(session);
         ceph_assert(session->get_nref() == 1);
         imported_session->get_connection()->set_priv(imported_session->get());
         session = imported_session;
@@ -2536,6 +2542,13 @@ void MDSRank::stopping_start()
 void MDSRank::stopping_done()
 {
   if (is_draining()) {
+    /* Close the redirect sessions before each report: the monitor can
+     * hold the report while a different rank recovers, and the rank
+     * then calls this function again at each tick. After the report,
+     * Server::redirect_client_request() closes each redirect session
+     * after a forward.
+     */
+    server->close_redirect_sessions();
     if (g_conf().get_val<uint64_t>("mds_inject_drain_hold") == 2) {
       dout(5) << __func__ << ": holding the drain (mds_inject_drain_hold)"
               << dendl;

@@ -284,6 +284,29 @@ options:
   services:
   - mds
   with_legacy: true
+- name: mds_drain_redirect_session_open
+  type: bool
+  level: advanced
+  desc: answer a new client session on a draining rank that accepts no session
+  long_desc: At the end of a drain, a rank other than 0 accepts no new client
+    session. If this option is true, the rank answers the session open
+    request of a client, but keeps no session state and writes nothing to its
+    journal. The rank forwards each request of the client to rank 0. It drops
+    a request that it forwarded 2 times, and the request waits until the rank
+    closes the session. The rank closes these sessions at the end of the
+    drain. The perf counters redirect_session_open, redirect_request_forward,
+    redirect_request_drop, redirect_request_loop_drop, redirect_session_close
+    and redirect_sessions of mds_server count them. If this option is false,
+    the rank drops the session open request, and the client waits. The wait
+    of a kernel client does not end when the rank is drained. A request
+    waits until the rank is active again, and a new mount waits at most for
+    its mount_timeout. A change applies only to the next session open
+    requests.
+  default: true
+  services:
+  - mds
+  flags:
+  - runtime
 # how many sessions should I try to load/store in a single OMAP operation?
 - name: mds_sessionmap_keys_per_op
   type: uint

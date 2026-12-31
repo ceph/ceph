@@ -415,6 +415,14 @@ public:
   // False if the session is forced to open, until it is opened again by the client.
   bool client_opened = false;
 
+  // True if a draining rank answered the session open of the client, but
+  // keeps the session closed and out of the SessionMap: the rank forwards
+  // each request of the session to the root rank (see
+  // Server::open_redirect_session()).
+  bool redirect_open = false;
+  // The number of forwards of each request tid of such a session.
+  std::map<ceph_tid_t, uint8_t> redirect_forwards;
+
   xlist<Session*>::item item_session_list;
 
   std::list<ceph::ref_t<Message>> preopen_out_queue;  ///< messages for client, queued before they connect
