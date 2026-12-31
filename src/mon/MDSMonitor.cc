@@ -188,19 +188,10 @@ void MDSMonitor::create_pending()
 
 void MDSMonitor::assign_quiesce_db_leader(FSMap &fsmap) {
 
-  // the quiesce leader is the lowest rank with the highest state up to ACTIVE
-  auto less_leader = [](MDSMap::mds_info_t const* l, MDSMap::mds_info_t const* r) {
-    ceph_assert(l->rank != MDS_RANK_NONE);
-    ceph_assert(r->rank != MDS_RANK_NONE);
-    ceph_assert(l->state <= MDSMap::STATE_ACTIVE);
-    ceph_assert(r->state <= MDSMap::STATE_ACTIVE);
-    if (l->rank == r->rank) {
-      return l->state < r->state;
-    } else {
-      return l->rank > r->rank;
-    }
-  };
-
+  /* The members of the quiesce db cluster are the daemons in up:active.
+   * The leader is the member with the lowest rank (see
+   * MDSMap::calc_quiesce_db_cluster()).
+   */
   for (const auto& [fscid, fs] : std::as_const(fsmap)) {
     auto &&mdsmap = fs.get_mds_map();
 
@@ -212,21 +203,9 @@ void MDSMonitor::assign_quiesce_db_leader(FSMap &fsmap) {
       continue;
     }
 
-    std::priority_queue<MDSMap::mds_info_t const*, std::vector<MDSMap::mds_info_t const*>, decltype(less_leader)> 
-      member_info(less_leader);
-    
+    mds_gid_t leader = MDS_GID_NONE;
     std::unordered_set<mds_gid_t> members;
-
-    for (auto&& [gid, info] : mdsmap.get_mds_info()) {
-      // if it has a rank and state <= ACTIVE, it's good enough
-      // if (info.rank != MDS_RANK_NONE && info.state <= MDSMap::STATE_ACTIVE) {
-      if (info.rank != MDS_RANK_NONE && info.state == MDSMap::STATE_ACTIVE) {
-        member_info.push(&info);
-        members.insert(info.global_id);
-      }
-    }
-
-    auto leader = member_info.empty() ? MDS_GID_NONE : member_info.top()->global_id;
+    mdsmap.calc_quiesce_db_cluster(leader, members);
 
     fsmap.modify_filesystem(fscid, [&leader, &members](auto &writable_fs) -> bool {
       return writable_fs.get_mds_map().update_quiesce_db_cluster(leader, std::move(members));
