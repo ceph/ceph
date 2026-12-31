@@ -20,6 +20,7 @@
 #include <boost/optional.hpp>
 #include <iomanip>
 #include <fstream>
+#include <optional>
 
 #include <stdlib.h>
 
@@ -48,7 +49,6 @@
 
 #include "rebuild_mondb.h"
 #include "ceph_objectstore_tool.h"
-#include "osd_layout.h"
 #include "include/compat.h"
 #include "include/util.h"
 
@@ -115,7 +115,9 @@ int _action_on_all_objects_in_pg(ObjectStore *store, coll_t coll, action_on_obje
 	 obj != list.end();
 	 ++obj) {
       object_info_t oi;
-      if (coll != coll_t::meta() && !obj->is_pgmeta()) {
+      // a PG's internal objects have no object info
+      if (coll != coll_t::meta() && !obj->is_pgmeta() &&
+          !obj->is_internal_pg_local()) {
         bufferlist attr;
         r = store->getattr(ch, *obj, OI_ATTR, attr);
         if (r < 0) {
@@ -485,7 +487,7 @@ void dump_log(Formatter *formatter, ostream &out, pg_log_t &log,
 }
 
 //Based on part of OSD::load_pgs()
-int finish_remove_pgs(ObjectStore *store)
+int finish_remove_pgs(ObjectStore *store, const OSDLayout &layout)
 {
   vector<coll_t> ls;
   int r = store->list_collections(ls);
@@ -503,7 +505,13 @@ int finish_remove_pgs(ObjectStore *store)
     if (it->is_temp(&pgid) ||
        (it->is_pg(&pgid) && PG::_has_removal_flag(store, pgid))) {
       cout << "finish_remove_pgs " << *it << " removing " << pgid << std::endl;
-      OSD::recursive_remove_collection(g_ceph_context, store, pgid, *it);
+      r = layout.remove_pg_collection(g_ceph_context, store, pgid, *it);
+      if (r < 0) {
+        cerr << fmt::format("finish_remove_pgs: failed to remove {}: {}",
+                            it->to_str(), cpp_strerror(r))
+             << std::endl;
+        return r;
+      }
       continue;
     }
 
@@ -561,10 +569,11 @@ void wait_until_done(ObjectStore::Transaction* txn, Func&& func)
   cond.wait(lock, [&] {return finished;});
 }
 
-int initiate_new_remove_pg(ObjectStore *store, spg_t r_pgid)
+int initiate_new_remove_pg(
+  ObjectStore *store, const OSDLayout &layout, spg_t r_pgid)
 {
   if (!dry_run)
-    finish_remove_pgs(store);
+    finish_remove_pgs(store, layout);
   if (!store->collection_exists(coll_t(r_pgid)))
     return -ENOENT;
 
@@ -578,8 +587,7 @@ int initiate_new_remove_pg(ObjectStore *store, spg_t r_pgid)
   }
   ObjectStore::CollectionHandle ch = store->open_collection(coll_t(r_pgid));
   store->queue_transaction(ch, std::move(rmt));
-  finish_remove_pgs(store);
-  return r;
+  return finish_remove_pgs(store, layout);
 }
 
 int write_info(ObjectStore::Transaction &t, epoch_t epoch, pg_info_t &info,
@@ -1029,7 +1037,10 @@ int ObjectStoreTool::export_files(ObjectStore *store, coll_t coll, bool force)
 	 i != objects.end();
 	 ++i) {
       ceph_assert(!i->hobj.is_meta());
-      if (i->is_pgmeta() || i->hobj.is_temp() || !i->is_no_gen()) {
+      // the PG's internal objects are not exported either. They are specific
+      // to Crimson, and an import creates them as needed.
+      if (i->is_pgmeta() || i->hobj.is_temp() || !i->is_no_gen() ||
+          i->is_internal_pg_local()) {
 	continue;
       }
       r = export_file(store, coll, *i, force);
@@ -1960,7 +1971,8 @@ int ObjectStoreTool::dump_export(Formatter *formatter,
   return 0;
 }
 
-int ObjectStoreTool::do_import(ObjectStore *store, OSDSuperblock& sb,
+int ObjectStoreTool::do_import(ObjectStore *store,
+                               const OSDLayout &layout, OSDSuperblock& sb,
 			       bool force, std::string pgidstr)
 {
   bufferlist ebl;
@@ -1969,7 +1981,7 @@ int ObjectStoreTool::do_import(ObjectStore *store, OSDSuperblock& sb,
   bool skipped_objects = false;
 
   if (!dry_run)
-    finish_remove_pgs(store);
+    finish_remove_pgs(store, layout);
 
   int ret = read_super();
   if (ret)
@@ -2073,11 +2085,9 @@ int ObjectStoreTool::do_import(ObjectStore *store, OSDSuperblock& sb,
 
   ObjectStore::CollectionHandle ch;
 
-  OSDriver driver(
-    store,
-    coll_t(),
-    OSD::make_snapmapper_oid());
-  SnapMapper mapper(g_ceph_context, &driver, 0, 0, 0, pgid.shard);
+  // set once the collection of the PG exists, as the snap mapper may be in it
+  std::optional<OSDriver> driver;
+  std::optional<SnapMapper> mapper;
 
   cout << "Importing pgid " << pgid;
   cout << std::endl;
@@ -2100,7 +2110,7 @@ int ObjectStoreTool::do_import(ObjectStore *store, OSDSuperblock& sb,
     switch(type) {
     case TYPE_OBJECT_BEGIN:
       ceph_assert(found_metadata);
-      ret = get_object(store, driver, mapper, coll, ebl, ms.osdmap,
+      ret = get_object(store, *driver, *mapper, coll, ebl, ms.osdmap,
 		       &skipped_objects);
       if (ret) return ret;
       break;
@@ -2170,6 +2180,7 @@ int ObjectStoreTool::do_import(ObjectStore *store, OSDSuperblock& sb,
 	  t, pgid,
 	  pgid.get_split_bits(ms.osdmap.get_pg_pool(pgid.pool())->get_pg_num()));
 	init_pg_ondisk(t, pgid, NULL);
+        layout.create_pg_snapmapper(t, pgid);
 
 	// mark this coll for removal until we're done
 	map<string,bufferlist> values;
@@ -2179,6 +2190,8 @@ int ObjectStoreTool::do_import(ObjectStore *store, OSDSuperblock& sb,
 	store->queue_transaction(ch, std::move(t));
       }
 
+      driver.emplace(layout.make_snapmapper_driver(store, coll));
+      mapper.emplace(g_ceph_context, &*driver, 0, 0, 0, pgid.shard);
       break;
     case TYPE_PG_END:
       ceph_assert(found_metadata);
@@ -2347,7 +2360,7 @@ int remove_object(coll_t coll, ghobject_t &ghobj,
 
 int get_snapset(ObjectStore *store, coll_t coll, ghobject_t &ghobj, SnapSet &ss, bool silent);
 
-int do_remove_object(ObjectStore *store, coll_t coll,
+int do_remove_object(ObjectStore *store, const OSDLayout &layout, coll_t coll,
 		     ghobject_t &ghobj, bool all, bool force, enum rmtype type)
 {
   auto ch = store->open_collection(coll);
@@ -2357,10 +2370,7 @@ int do_remove_object(ObjectStore *store, coll_t coll,
   }
   spg_t pg;
   coll.is_pg_prefix(&pg);
-  OSDriver driver(
-    store,
-    coll_t(),
-    OSD::make_snapmapper_oid());
+  OSDriver driver = layout.make_snapmapper_driver(store, coll);
   SnapMapper mapper(g_ceph_context, &driver, 0, 0, 0, pg.shard);
   struct stat st;
 
@@ -4246,7 +4256,7 @@ int main(int argc, char **argv)
   if (op == "import") {
     ceph_assert(superblock != nullptr);
     try {
-      ret = tool.do_import(fs.get(), *superblock, force, pgidstr);
+      ret = tool.do_import(fs.get(), layout, *superblock, force, pgidstr);
     }
     catch (const buffer::error &e) {
       cerr << "do_import threw exception error " << e.what() << std::endl;
@@ -4375,9 +4385,15 @@ int main(int argc, char **argv)
       ret = -EINVAL;
       goto out;
     }
-    ret = initiate_new_remove_pg(fs.get(), pgid);
-    if (ret < 0) {
+    ret = initiate_new_remove_pg(fs.get(), layout, pgid);
+    if (ret == -ENOENT) {
       cerr << "PG '" << pgid << "' not found" << std::endl;
+      goto out;
+    }
+    if (ret < 0) {
+      cerr << fmt::format("Failed to remove PG '{}': {}", pgid,
+                          cpp_strerror(ret))
+           << std::endl;
       goto out;
     }
     cout << "Remove successful" << std::endl;
@@ -4515,7 +4531,7 @@ int main(int argc, char **argv)
           type = NOSNAPMAP;
         else if (rmtypestr == "snapmap")
           type = SNAPMAP;
-        ret = do_remove_object(fs.get(), coll, ghobj, all, force, type);
+        ret = do_remove_object(fs.get(), layout, coll, ghobj, all, force, type);
         goto out;
       } else if (objcmd == "list-attrs") {
         ret = do_list_attrs(fs.get(), coll, ghobj);
@@ -4801,9 +4817,13 @@ int main(int argc, char **argv)
       if (ret == 0) {
         cerr << "Export successful" << std::endl;
         if (op == "export-remove") {
-          ret = initiate_new_remove_pg(fs.get(), pgid);
-          // Export succeeded, so pgid is there
-          ceph_assert(ret == 0);
+          ret = initiate_new_remove_pg(fs.get(), layout, pgid);
+          if (ret < 0) {
+            cerr << fmt::format("Failed to remove PG '{}': {}", pgid,
+                                cpp_strerror(ret))
+                 << std::endl;
+            goto out;
+          }
           cerr << "Remove successful" << std::endl;
         }
       }

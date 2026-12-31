@@ -15,6 +15,7 @@
 #include <string_view>
 
 #include "os/ObjectStore.h"
+#include "osd/SnapMapper.h"
 #include "osd/osd_types.h"
 
 /**
@@ -44,6 +45,24 @@ public:
   /// write an encoded superblock, the way the OSD itself does
   void write_superblock(
     ObjectStore::Transaction &t, const ceph::buffer::list &bl) const;
+
+  /**
+   * Access to the snap mapper that covers the objects of 'cid'.
+   *
+   * In a Crimson OSD, the collection must exist.
+   */
+  OSDriver make_snapmapper_driver(ObjectStore *store, const coll_t &cid) const;
+
+  /// create what the snap mapper of a new PG needs
+  void create_pg_snapmapper(ObjectStore::Transaction &t, spg_t pgid) const;
+
+  /**
+   * Remove a PG's collection, and all that is in it. Waits for the commit.
+   *
+   * \param cid either the PG's main collection, or its temp one
+   */
+  int remove_pg_collection(
+    CephContext *cct, ObjectStore *store, spg_t pgid, const coll_t &cid) const;
 
 private:
   explicit OSDLayout(bool is_crimson) : is_crimson{is_crimson} {}
