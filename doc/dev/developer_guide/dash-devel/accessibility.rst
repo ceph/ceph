@@ -43,7 +43,7 @@ Color contrast checkers
 When adding new colors, making sure they are accessible is also important. Here are some tools which can help with color contrast testing:
 
 - `Accessible web color-contrast checker <https://accessibleweb.com/color-contrast-checker/>`_
-- `Colorsafe generator <https://colorsafe.co/>`_
+- `WebAIM contrast checker <https://webaim.org/resources/contrastchecker/>`_
 
 Accessibility linters
 ---------------------
@@ -85,4 +85,4 @@ Tests can be found under the `a11y folder <https://github.com/ceph/ceph/tree/mai
 Additional guidelines
 ---------------------
 
-If you're unsure about which UI pattern to follow in order to implement an accessibility fix, `patternfly <https://www.patternfly.org/accessibility/overview/>`_ guidelines can be used.
+If you're unsure about which UI pattern to follow in order to implement an accessibility fix, use the `Carbon accessibility guidelines <https://carbondesignsystem.com/guidelines/accessibility/overview/>`_.
