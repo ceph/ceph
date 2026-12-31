@@ -245,6 +245,11 @@ public:
     seastar::future<> write_meta(const std::string& key,
                                  const std::string& value);
 
+    // Read a meta key from the authoritative on-disk root meta block.
+    // Requires the transaction_manager to be mounted.
+    seastar::future<std::optional<std::string>> read_meta(
+      const std::string& key);
+
     seastar::future<std::string> get_default_device_class();
 
     seastar::future<store_statfs_t> stat() const;
@@ -1007,6 +1012,9 @@ private:
   };
   std::string root;
   MDStoreRef mdstore;
+  // true once the store (and thus the shard stores' transaction managers)
+  // is mounted, so read_meta() may consult the on-disk root meta block.
+  bool mounted = false;
   Device* primary_device = nullptr; // the lowest-id device in
                                     // cache_devices or data_devices
                                     // if cache_devices is empty.
