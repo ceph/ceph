@@ -188,12 +188,13 @@ void MDSMonitor::create_pending()
 
 void MDSMonitor::assign_quiesce_db_leader(FSMap &fsmap) {
 
-  /* The members of the quiesce db cluster are the daemons in up:active
-   * and up:stopping. A daemon of an older release in
+  /* The members of the quiesce db cluster are the daemons in up:active,
+   * up:draining and up:stopping. A daemon of an older release in
    * up:stopping is not a member: it does not quiesce its metadata. The
-   * leader is the member in up:active with the lowest rank, and a member
-   * in up:stopping only if no member is up:active (see
-   * MDSMap::calc_quiesce_db_cluster()).
+   * leader is the member with the active role (up:active, or rank 0 in
+   * up:draining) and the lowest rank. A member that leaves (up:stopping,
+   * or up:draining of a rank other than 0) is the leader only if no
+   * member has the active role (see MDSMap::calc_quiesce_db_cluster()).
    */
   for (const auto& [fscid, fs] : std::as_const(fsmap)) {
     auto &&mdsmap = fs.get_mds_map();

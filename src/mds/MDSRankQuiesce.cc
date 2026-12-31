@@ -330,14 +330,14 @@ void MDSRank::quiesce_cluster_update() {
     inject_request = new CancelAll(whoami);
   }
 
-  /* A rank in up:stopping serves clients until it has
+  /* A rank in up:draining or up:stopping serves clients until it has
    * exported its metadata: it keeps its agent and quiesces its metadata
    * like an active rank. An older monitor does not make a rank in
    * up:stopping a member. Then the db manager of the rank does not notify
    * the agent, so reset the agent like on an inactive rank.
    */
   const bool keep_agent = is_active() ||
-    (is_stopping() && membership.members.contains(me));
+    (is_stopping_or_draining() && membership.members.contains(me));
   if (!keep_agent) {
     quiesce_db_manager->reset_agent_callback([whoami = whoami, degraded, is_sr = is_standby_replay()](QuiesceMap& quiesce_map) {
       for (auto it = quiesce_map.roots.begin(); it != quiesce_map.roots.end();) {
