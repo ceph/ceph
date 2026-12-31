@@ -2298,6 +2298,14 @@ void MDSRank::rejoin_done()
        * max_mds is lower. A monitor older than Vampire does not know
        * down:drained. Thus, if the drain is not requested and a monitor
        * is older than Vampire, the rank requests down:stopped.
+       *
+       * The monitor does not hold this request:
+       * MDSMap::must_hold_drained_report() holds only a daemon in
+       * up:draining. Thus a peer in up:rejoin that did not yet process
+       * the last OP_ACK of this rank waits for it with no end. A request
+       * of down:stopped has the same problem, also before Vampire. A
+       * hold of a request from up:rejoin would make two empty ranks in
+       * up:rejoin hold each other.
        */
       const auto min_mon_release = monc->with_monmap(
         [](const MonMap& monmap) { return monmap.min_mon_release; });
