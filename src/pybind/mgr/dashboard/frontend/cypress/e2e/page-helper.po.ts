@@ -298,7 +298,9 @@ export abstract class PageHelper {
   searchTable(text: string, delay = 35) {
     this.waitDataTableToLoad();
 
-    cy.get('.cds--search-input').first().clear({ force: true }).type(text, { delay });
+    // the input can be re-rendered on clear, so query it again before typing
+    cy.get('.cds--search-input').first().clear({ force: true });
+    cy.get('.cds--search-input').first().type(text, { delay });
   }
 
   clearTableSearchInput() {
