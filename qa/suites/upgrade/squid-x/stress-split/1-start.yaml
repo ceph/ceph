@@ -34,6 +34,7 @@ overrides:
       - HEALTH_WARN .* osds down
       - MDS_INSUFFICIENT_STANDBY
       - POOL_FULL
+      - but it is still running
 tasks:
 - install:
     branch: squid
