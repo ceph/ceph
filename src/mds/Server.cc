@@ -7836,14 +7836,19 @@ public:
 
     mdr->apply();
 
+    if (newi->is_dir()) {
+      // We do this now so that the linkages on the new directory are stable,
+      // and before the inode is replicated: a replica only learns about the
+      // pin from the state it is created with.  A rank that imports the
+      // directory without knowing about the pin sends it back.
+      newi->maybe_ephemeral_rand();
+    }
+
     MDRequestRef null_ref;
     get_mds()->mdcache->send_dentry_link(dn, null_ref);
 
     if (newi->is_file()) {
       get_mds()->locker->share_inode_max_size(newi);
-    } else if (newi->is_dir()) {
-      // We do this now so that the linkages on the new directory are stable.
-      newi->maybe_ephemeral_rand();
     }
 
     // hit pop
