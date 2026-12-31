@@ -2880,6 +2880,9 @@ void Client::_closed_mds_session(MetaSession *s, int err, bool rejected)
   s->con->mark_down();
   s->deferred_msgs.clear();
   signal_context_list(s->waiting_for_open);
+  // no reclaim reply comes on a closed session: start_reclaim() tries again
+  if (s->reclaim_state == MetaSession::RECLAIMING)
+    signal_cond_list(waiting_for_reclaim);
   mount_cond.notify_all();
   remove_session_caps(s, err);
   kick_requests_closed(s);
