@@ -990,106 +990,34 @@ For example - ``throw new DashboardNotFoundError()``.
 Internationalization (i18n)
 ---------------------------
 
-How to extract messages from source code?
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The Dashboard is written in US English. Developers mark the text that users see,
+and the marked text is translated on Transifex.
 
-To extract the I18N messages from the templates and the TypeScript files just
-run the following command in ``src/pybind/mgr/dashboard/frontend``::
+Mark text for translation
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
-  $ npm run i18n:extract
+In HTML templates, add ``i18n`` to the element. For an attribute, add ``i18n-``
+followed by its name:
 
-This will extract all marked messages from the HTML templates first and then
-add all marked strings from the TypeScript files to the translation template.
-Since the extraction from TypeScript files is still not supported by Angular
-itself, we are using the
-`ngx-translator <https://github.com/ngx-translate/i18n-polyfill>`_ extractor to
-parse the TypeScript files.
+.. code-block:: html
 
-When the command ran successfully, it should have created or updated the file
-``src/locale/messages.xlf``.
+  <h2 i18n>Physical disks</h2>
+  <input placeholder="Name..." i18n-placeholder>
 
-The file isn't tracked by git, you can just use it to start with the
-translation offline or add/update the resource files on transifex.
+In TypeScript, use ``$localize``:
 
-Supported languages
-~~~~~~~~~~~~~~~~~~~
+.. code-block:: typescript
 
-All our supported languages should be registered in both exports in
-``supported-languages.enum.ts`` and have a corresponding test in
-``language-selector.component.spec.ts``.
+  const title = $localize`Create pool`;
+  const message = $localize`Pool '${name}' created`;
 
-The ``SupportedLanguages`` enum will provide the list for the default language selection.
+For more, see the `Angular i18n guide <https://angular.dev/guide/i18n/prepare>`__.
 
-Translating process
-~~~~~~~~~~~~~~~~~~~
+Write translatable text
+~~~~~~~~~~~~~~~~~~~~~~~
 
-To facilitate the translation process of the dashboard we are using a web tool
-called `transifex <https://www.transifex.com/>`_.
-
-If you wish to help translating to any language just go to our `transifex
-project page <https://app.transifex.com/ceph/ceph-dashboard/>`_, join the
-project and you can start translating immediately.
-
-All translations will then be reviewed and later pushed upstream.
-
-Updating translated messages
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-1. Download the `transifex CLI tool <https://github.com/transifex/cli>`_
-
-2. Create an `API token <https://app.transifex.com/user/settings/api/>`_.
-
-3. Pushing translation:
-
-  $ tx push -s
-
-  This will push the source file in transifex.
-
-4. Pulling translation:
-
-  $ tx pull -r ceph-dashboard.<resource_slug> -f
-
-  e.g `tx pull -r ceph-dashboard.main`
-
-  This will pull all translations of the resource. 
-
-Add a new release resource to transifex
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-In order to organize the translations, we create a
-`transifex resource <https://app.transifex.com/ceph/ceph-dashboard/content/>`_
-for every Ceph release. This means, once a new version has been released, the
-``src/pybind/mgr/dashboard/frontend/.tx/config`` needs to be updated on
-the release branch.
-
-Please replace::
-`resource_name          = Main`
-
-by::
-`resource_name          = <Release-name>`
-
-E.g. the resource definition for the Tentacle release::
-`resource_name          = Tentacle`
-
-And replace::
-`[o:ceph:p:ceph-dashboard:r:main]`
-
-by::
-`[o:ceph:p:ceph-dashboard:r:<release-name>]`
-
-E.g. the resource definition for the Tentacle release::
-`[o:ceph:p:ceph-dashboard:r:tentacle]`
-
-Once done push the translations::
-  $ tx push -s
-
-Note:
-  Only the <Release-name> is capitalized.
-
-Suggestions
-~~~~~~~~~~~
-
-Strings need to start and end in the same line as the element:
+Start and end the text on the same line as the element. Otherwise the line
+breaks and spaces become part of the text to translate:
 
 .. code-block:: html
 
@@ -1100,17 +1028,6 @@ Strings need to start and end in the same line as the element:
 
   <!-- recommended -->
   <span i18n>Foo</span>
-
-
-  <!-- avoid -->
-  <span i18n>
-    Foo bar baz.
-    Foo bar baz.
-  </span>
-
-  <!-- recommended -->
-  <span i18n>Foo bar baz.
-    Foo bar baz.</span>
 
 Isolated interpolations should not be translated:
 
@@ -1141,7 +1058,7 @@ Remove elements that are outside the context of the translation:
 
   <!-- recommended -->
   <label>
-    <ng-container i18n>Profile<ng-container>
+    <ng-container i18n>Profile</ng-container>
     <span class="required"></span>
   </label>
 
@@ -1151,6 +1068,75 @@ Keep elements that affect the sentence:
 
   <!-- recommended -->
   <span i18n>Profile <b>foo</b> will be removed.</span>
+
+Translate the Dashboard
+~~~~~~~~~~~~~~~~~~~~~~~
+
+You need a `Transifex <https://app.transifex.com/signup/>`__ account.
+
+#. Open the `Ceph Dashboard project
+   <https://explore.transifex.com/ceph/ceph-dashboard/>`__ and click
+   :guilabel:`Join this project`.
+
+#. Choose your language, or request it if it is not in the list.
+
+#. Start translating. Your request to join may need approval first.
+
+Update the translations
+~~~~~~~~~~~~~~~~~~~~~~~
+
+#. Install the `Transifex CLI <https://github.com/transifex/cli>`__ and create
+   an `API token <https://app.transifex.com/user/settings/api/>`__.
+
+#. Prepare the frontend:
+
+   .. prompt:: bash $
+
+      cd src/pybind/mgr/dashboard/frontend
+      npm ci
+      npm run env_build
+
+#. Extract the marked text to ``src/locale/messages.xlf`` and push it to
+   Transifex:
+
+   .. prompt:: bash $
+
+      npm run i18n:extract
+      tx push -s
+
+#. Pull the translations and commit the changed ``src/locale/messages.*.xlf``
+   files:
+
+   .. prompt:: bash $
+
+      tx pull -f
+
+Add a language
+~~~~~~~~~~~~~~
+
+In ``src/pybind/mgr/dashboard/frontend``:
+
+#. Pull the translation with ``tx pull -l <language code>``.
+
+#. Add the language and its translation file to ``locales`` in
+   ``angular.json``.
+
+#. Add the language to ``supported-languages.enum.ts`` with the same key, and a
+   test for it to ``language-selector.component.spec.ts``.
+
+Add a new release
+~~~~~~~~~~~~~~~~~
+
+To keep the translations of a release separate, give it its own resource on
+Transifex. On the release branch, change these two lines in
+``src/pybind/mgr/dashboard/frontend/.tx/config``. For example, for Tentacle:
+
+.. code-block:: ini
+
+  [o:ceph:p:ceph-dashboard:r:tentacle]
+  resource_name          = Tentacle
+
+Then extract and push the text as described in `Update the translations`_.
 
 
 .. _accessibility:
