@@ -43,6 +43,9 @@ The Dedup Estimate process collects all the needed information directly from
 the bucket indices reading one full bucket index object with thousands of
 entries at a time.
 
+For versioned buckets, the scan includes current and noncurrent object versions,
+including the null version. Delete markers are not counted.
+
 The bucket indices objects are sharded between the participating
 members so every bucket index object is read exactly one time.
 The sharding allow processing to scale almost linearly splitting the

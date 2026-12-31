@@ -343,6 +343,9 @@ using tombstone_cache_t = lru_map<rgw_obj, tombstone_entry>;
 
 class RGWIndexCompletionManager;
 
+rgw_obj_index_key rgw_list_resume_marker(const rgw_bucket_dir_entry& dirent,
+                                         bool list_versions);
+
 class RGWRados
 {
   friend class RGWGC;
