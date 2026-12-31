@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Changing the tags, ACL, retention or legal hold of a cloud-tiered stub
+          that has not been restored no longer lets a later lifecycle transition
+          to a non-cloud storage class replace the stub with an empty object.
+          Previously the replaced object could not be restored from the cloud.
+          See [issue 83177](https://tracker.ceph.com/issues/83177).
