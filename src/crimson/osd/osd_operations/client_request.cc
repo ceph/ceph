@@ -55,6 +55,7 @@ void ClientRequest::Orderer::clear_and_cancel(PG &pg, std::exception_ptr error)
 
 void ClientRequest::complete_request(PG &pg)
 {
+  OperationRef keep_alive{this};
   track_event<CompletionEvent>();
   pg.client_request_orderer.remove_request(*this);
   on_complete.set_value();

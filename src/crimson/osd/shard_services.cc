@@ -111,6 +111,9 @@ seastar::future<> PerShardState::broadcast_map_to_pgs(
   epoch_t epoch)
 {
   assert_core();
+  if (auto osdmap = shard_services.get_map()) {
+    pg_map.cancel_unmapped_pg_creations(*osdmap, whoami);
+  }
   auto &pgs = pg_map.get_pgs();
   return seastar::parallel_for_each(
     pgs.begin(), pgs.end(),

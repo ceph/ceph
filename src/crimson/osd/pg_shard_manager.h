@@ -314,6 +314,15 @@ public:
           return seastar::make_ready_future<Ref<PG>>();
         }));
       if (!pgref) {
+        turn.reset();
+        if (opref.requires_pg()) {
+          auto osdmap = target_shard_services.get_map();
+          if (osdmap->get_epoch() > opref.get_epoch_sent_at()) {
+            co_await target_shard_services.send_incremental_map(
+              std::ref(opref.get_foreign_connection()),
+              opref.get_epoch_sent_at() + 1);
+          }
+        }
         co_return;
       }
     }
