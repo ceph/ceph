@@ -2803,6 +2803,9 @@ MetaSessionRef Client::_open_mds_session(mds_rank_t mds)
   auto em = mds_sessions.emplace(std::piecewise_construct,
       std::forward_as_tuple(mds),
       std::forward_as_tuple(new MetaSession(mds, messenger->connect_to_mds(addrs), addrs)));
+  // A dentry lease outlives the session that got it, and the MDS does not
+  // revoke it any more then: let no lease of an earlier session match.
+  em.first->second->cap_gen = ++last_cap_gen;
   ceph_assert(em.second); /* not already present */
   auto session = em.first->second;
 
@@ -2959,7 +2962,7 @@ void Client::handle_client_session(const MConstRef<MClientSession>& m)
 
   case CEPH_SESSION_STALE:
     // invalidate session caps/leases
-    session->cap_gen++;
+    session->cap_gen = ++last_cap_gen;
     session->cap_ttl = ceph_clock_now();
     session->cap_ttl -= 1;
     renew_caps(session.get());
