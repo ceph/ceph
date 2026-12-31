@@ -21,6 +21,7 @@ nothing else to install on your computer.
    Hosts, disks, OSDs and pools <dashboard/cluster>
    Block storage <dashboard/block>
    File storage <dashboard/file>
+   Object storage <dashboard/object>
    Services, upgrades and settings <dashboard/administration>
 
 .. toctree::
@@ -57,6 +58,8 @@ What do you want to do?
      - :ref:`dashboard-block`
    * - Create file systems, mirror them, or share them over NFS or SMB
      - :ref:`dashboard-file`
+   * - Manage buckets, users, tiering and multisite
+     - :ref:`dashboard-object`
    * - Deploy a service, upgrade, or connect several clusters
      - :ref:`dashboard-administration`
    * - Give people access
