@@ -216,8 +216,11 @@ class FSPerfStats(object):
                 return
             for value in gid_state:
                 rank0_gid, state = value
-                if (rank0_gid and rank0_gid != self.prev_rank0_gid and state == 'up:active'):
-                    #the new rank0 MDS is up:active
+                # Rank 0 in up:draining has the active role: it collects
+                # the metrics, like in up:active.
+                if (rank0_gid and rank0_gid != self.prev_rank0_gid and
+                        state in ('up:active', 'up:draining')):
+                    #the new rank0 MDS is up:active or up:draining
                     ua_last_updated = time.monotonic()
                     if (self.rqtimer and self.rqtimer.is_alive()):
                         self.rqtimer.cancel()
