@@ -1,6 +1,7 @@
-import { HttpClientTestingModule } from '@angular/common/http/testing';
+import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { BrowserAnimationsModule } from '@angular/platform-browser/animations';
+import { Router } from '@angular/router';
 import { RouterTestingModule } from '@angular/router/testing';
 
 import { NgbNavModule } from '@ng-bootstrap/ng-bootstrap';
@@ -23,6 +24,7 @@ import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
 import { SharedModule } from '~/app/shared/shared.module';
 import { configureTestBed, expectItemTasks, Mocks } from '~/testing/unit-test-helper';
 import { Pool, transformPgStatus } from '../pool';
+import { PoolResourceBreadcrumbResolver } from '../pool-resource-page/pool-resource-breadcrumb.resolver';
 import { PoolListComponent } from './pool-list.component';
 
 describe('PoolListComponent', () => {
@@ -64,6 +66,34 @@ describe('PoolListComponent', () => {
     getECPList = spyOn(TestBed.inject(ErasureCodeProfileService), 'list');
     getECPList.and.returnValue(of(getECPProfiles()));
     fixture.detectChanges();
+  });
+
+  it('keeps a pool name containing a slash in one segment for view and edit', async () => {
+    const row = Mocks.getPool('foo/bar', 0);
+    const view = component.poolNameTpl.createEmbeddedView({ data: { row } });
+    view.detectChanges();
+    const href = view.rootNodes[0].getAttribute('href');
+    view.destroy();
+    expect(href).toBe('/pool/view/foo%2Fbar');
+    const router = TestBed.inject(Router);
+    router.resetConfig([
+      { path: 'pool/view/:name', children: [] },
+      { path: 'pool/edit/:name', children: [] }
+    ]);
+    await router.navigateByUrl(href);
+    const route = router.routerState.snapshot.root.firstChild;
+    expect(TestBed.inject(PoolResourceBreadcrumbResolver).resolve(route)).toEqual([
+      { text: 'foo/bar', path: href, disableSplit: true }
+    ]);
+
+    component.selection.selected = [row];
+    const edit = component.tableActions.find((action) => action.permission === 'update');
+    const commands = (edit.routerLink as () => string[])();
+    await router.navigate(commands);
+    expect(router.url).toBe('/pool/edit/foo%2Fbar');
+    const { name } = router.routerState.snapshot.root.firstChild.params;
+    poolService.get(name).subscribe();
+    TestBed.inject(HttpTestingController).expectOne('api/pool/foo%2Fbar').flush({});
   });
 
   it('should create', () => {

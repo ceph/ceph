@@ -6,9 +6,7 @@ import { BehaviorSubject, Observable, of, throwError } from 'rxjs';
 import { mergeMap, take, tap } from 'rxjs/operators';
 
 import { RgwDaemon, RgwDaemonDetailsResponse } from '~/app/ceph/rgw/models/rgw-daemon';
-import { cdEncode } from '~/app/shared/decorators/cd-encode';
 
-@cdEncode
 @Injectable({
   providedIn: 'root'
 })
@@ -36,7 +34,7 @@ export class RgwDaemonService {
   }
 
   get(id: string): Observable<RgwDaemonDetailsResponse> {
-    return this.http.get<RgwDaemonDetailsResponse>(`${this.url}/${id}`);
+    return this.http.get<RgwDaemonDetailsResponse>(`${this.url}/${encodeURIComponent(id)}`);
   }
 
   selectDaemon(daemon: RgwDaemon) {

@@ -106,8 +106,7 @@ export class PoolListComponent extends ListWithDetails implements OnInit {
       {
         permission: 'update',
         icon: Icons.edit,
-        routerLink: () =>
-          this.urlBuilder.getEdit(encodeURIComponent(this.selection.first().pool_name)),
+        routerLink: () => [`/${BASE_URL}`, URLVerbs.EDIT, this.selection.first().pool_name],
         name: this.actionLabels.EDIT
       },
       {

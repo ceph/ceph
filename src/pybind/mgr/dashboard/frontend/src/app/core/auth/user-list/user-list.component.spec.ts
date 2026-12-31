@@ -1,12 +1,14 @@
-import { HttpClientTestingModule } from '@angular/common/http/testing';
+import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { BrowserAnimationsModule } from '@angular/platform-browser/animations';
+import { Router } from '@angular/router';
 import { RouterTestingModule } from '@angular/router/testing';
 
 import { NgbNavModule } from '@ng-bootstrap/ng-bootstrap';
 import { of } from 'rxjs';
 
 import { TableActionsComponent } from '~/app/shared/datatable/table-actions/table-actions.component';
+import { UserService } from '~/app/shared/api/user.service';
 import { SettingsService } from '~/app/shared/api/settings.service';
 import { SharedModule } from '~/app/shared/shared.module';
 import { configureTestBed, PermissionHelper } from '~/testing/unit-test-helper';
@@ -31,6 +33,20 @@ describe('UserListComponent', () => {
   beforeEach(() => {
     fixture = TestBed.createComponent(UserListComponent);
     component = fixture.componentInstance;
+  });
+
+  it('passes the username from the edit link to the API unchanged', async () => {
+    const username = 'a+b@example.org';
+    component.selection.selected = [{ username }];
+    const edit = component.tableActions.find((action) => action.permission === 'update');
+    const commands = (edit.routerLink as () => string[])();
+    const router = TestBed.inject(Router);
+    router.resetConfig([{ path: 'user-management/users/edit/:username', children: [] }]);
+    await router.navigate(commands);
+    const params = router.routerState.snapshot.root.firstChild.params;
+    expect(params.username).toBe(username);
+    TestBed.inject(UserService).get(params.username).subscribe();
+    TestBed.inject(HttpTestingController).expectOne('api/user/a%2Bb%40example.org').flush({});
   });
 
   it('should create', () => {

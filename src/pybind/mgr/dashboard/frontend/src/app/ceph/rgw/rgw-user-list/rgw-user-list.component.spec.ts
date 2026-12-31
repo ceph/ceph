@@ -1,7 +1,8 @@
-import { HttpClientTestingModule } from '@angular/common/http/testing';
+import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
 import { NO_ERRORS_SCHEMA } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { BrowserAnimationsModule } from '@angular/platform-browser/animations';
+import { Router } from '@angular/router';
 import { RouterTestingModule } from '@angular/router/testing';
 
 import { of } from 'rxjs';
@@ -9,7 +10,8 @@ import { of } from 'rxjs';
 import { RgwUserService } from '~/app/shared/api/rgw-user.service';
 import { TableActionsComponent } from '~/app/shared/datatable/table-actions/table-actions.component';
 import { SharedModule } from '~/app/shared/shared.module';
-import { configureTestBed, PermissionHelper } from '~/testing/unit-test-helper';
+import { configureTestBed, PermissionHelper, RgwHelper } from '~/testing/unit-test-helper';
+import { RgwUserDetailsResolver } from '../rgw-user-resource-page/rgw-user-details.resolver';
 import { RgwUserListComponent } from './rgw-user-list.component';
 import { RgwUserAccountsService } from '~/app/shared/api/rgw-user-accounts.service';
 
@@ -38,6 +40,26 @@ describe('RgwUserListComponent', () => {
     component = fixture.componentInstance;
     spyOn(component, 'setTableRefreshTimeout').and.stub();
     fixture.detectChanges();
+  });
+
+  it('passes the tenant UID from the overview link to the user API unchanged', async () => {
+    RgwHelper.selectDaemon();
+    const uid = 'tenant$user%2F';
+    const view = component.usernameTpl.createEmbeddedView({ data: { row: { uid } } });
+    view.detectChanges();
+    const href = view.rootNodes[0].querySelector('a').getAttribute('href');
+    view.destroy();
+    const router = TestBed.inject(Router);
+    router.resetConfig([{ path: 'rgw/user/:uid/overview', children: [] }]);
+    await router.navigateByUrl(href);
+    const route = router.routerState.snapshot.root.firstChild;
+    expect(route.params.uid).toBe(uid);
+    TestBed.inject(RgwUserDetailsResolver).resolve(route).subscribe();
+    const http = TestBed.inject(HttpTestingController);
+    const url = 'api/rgw/user/tenant%24user%252F';
+    for (const suffix of ['', '/quota', '/ratelimit']) {
+      http.expectOne(`${url}${suffix}?${RgwHelper.DAEMON_QUERY_PARAM}`).flush({});
+    }
   });
 
   it('should create', () => {

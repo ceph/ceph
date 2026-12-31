@@ -34,6 +34,12 @@ describe('RgwTopicService', () => {
     req.flush(['foo', 'bar']);
   });
 
+  it('should encode the topic key once when checking existence', () => {
+    service.exists('alerts').subscribe((exists) => expect(exists).toBe(true));
+    const req = httpTesting.expectOne('api/rgw/topic/%3Aalerts');
+    req.flush({});
+  });
+
   it('should call create', () => {
     service.create({} as any).subscribe();
     const req = httpTesting.expectOne(`api/rgw/topic?${RgwHelper.DAEMON_QUERY_PARAM}`);

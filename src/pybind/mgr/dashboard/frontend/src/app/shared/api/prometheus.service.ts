@@ -275,7 +275,7 @@ export class PrometheusService {
 
                 if (validRangeQueries.includes(queryName)) {
                   const request = this.getMultiClusterQueryRangeData({
-                    params: encodeURIComponent(query),
+                    params: query,
                     start,
                     end,
                     step
@@ -284,7 +284,7 @@ export class PrometheusService {
                   queryNames.push(queryName);
                 } else {
                   const request = this.getMultiClusterData({
-                    params: encodeURIComponent(query),
+                    params: query,
                     start,
                     end,
                     step
@@ -342,7 +342,7 @@ export class PrometheusService {
 
             const observables = Object.entries(queries).map(([queryName, query]) =>
               this.getPrometheusData({
-                params: encodeURIComponent(query),
+                params: query,
                 start: updatedTime.start,
                 end: updatedTime.end,
                 step: updatedTime.step

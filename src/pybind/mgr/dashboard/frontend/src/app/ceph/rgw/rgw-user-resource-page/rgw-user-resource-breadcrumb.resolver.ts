@@ -19,7 +19,7 @@ export class RgwUserResourceBreadcrumbResolver extends BreadcrumbsResolver {
       .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
       .join(' ');
     return [
-      { text: uid, path: `/rgw/user/${uid}/overview` },
+      { text: uid, path: `/rgw/user/${encodeURIComponent(uid)}/overview` },
       { text: sectionLabel, path: this.getFullPath(route) }
     ];
   }

@@ -53,8 +53,7 @@ export class RgwTopicService extends ApiClient {
   }
 
   exists(key: string): Observable<boolean> {
-    const encodedKey = encodeURIComponent(`:${key}`);
-    return this.getTopic(encodedKey).pipe(
+    return this.getTopic(`:${key}`).pipe(
       mapTo(true),
       catchError((error: Event) => {
         if (_.isFunction(error.preventDefault)) {

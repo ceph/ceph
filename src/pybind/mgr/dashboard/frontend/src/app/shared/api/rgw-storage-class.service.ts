@@ -25,10 +25,13 @@ export class RgwStorageClassService {
     if (zonegroup_name) {
       params.zonegroup_name = zonegroup_name;
     }
-    return this.http.delete(`${this.url}/${placement_target}/${storage_class}`, {
-      params,
-      observe: 'response'
-    });
+    return this.http.delete(
+      `${this.url}/${encodeURIComponent(placement_target)}/${encodeURIComponent(storage_class)}`,
+      {
+        params,
+        observe: 'response'
+      }
+    );
   }
 
   createStorageClass(requestModel: RequestModel) {
@@ -41,9 +44,12 @@ export class RgwStorageClassService {
 
   getPlacement_target(placement_id: string, zonegroup_name: string = '') {
     const params: any = zonegroup_name ? { zonegroup_name } : {};
-    return this.http.get(`${this.baseUrl}/get_placement_target_by_placement_id/${placement_id}`, {
-      params
-    });
+    return this.http.get(
+      `${this.baseUrl}/get_placement_target_by_placement_id/${encodeURIComponent(placement_id)}`,
+      {
+        params
+      }
+    );
   }
 
   createStorageClassZone(zoneRequest: ZoneRequest) {
