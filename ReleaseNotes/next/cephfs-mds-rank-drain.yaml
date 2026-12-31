@@ -20,6 +20,20 @@ release-notes:
         - |
           The recovery tools `cephfs-data-scan`, `cephfs-journal-tool` and
           `first-damage.py` now handle a fragmented root directory.
+        - |
+          Run `cephfs-data-scan scan_frags` before
+          `cephfs-data-scan scan_inodes`. `scan_frags` now repairs the
+          fragment tree of the root directory.
+        - |
+          `cephfs-data-scan scan_inodes` and `cephfs-data-scan scan_links` now
+          stop with exit status 251 when a leaf of the root directory has no
+          readable dirfrag object. An example is a lost object `1.00000000` of
+          an unfragmented root directory.
+        - |
+          If ranks other than 0 own dirfrags of the root directory, reset the
+          journal of each rank before `ceph fs reset`. See
+          [Advanced: Metadata repair tools](https://docs.ceph.com/en/latest/cephfs/disaster-recovery-experts/)
+          for the limits of a journal reset.
     upgrade:
       notes:
         - |
