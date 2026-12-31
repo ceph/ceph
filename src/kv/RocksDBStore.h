@@ -20,6 +20,7 @@
 #include "rocksdb/iostats_context.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
 #include "rocksdb/db.h"
 #include "rocksdb/utilities/backup_engine.h"
 #include "kv/rocksdb_cache/BinnedLRUCache.h"
@@ -400,6 +401,10 @@ public:
   /// Every older single delete of the key was checked when it was issued, so
   /// the newest versions are enough.
   static constexpr size_t single_delete_check_max_versions = 256;
+  /// Marks an SST file for compaction once trigger tombstones are seen in a
+  /// window of keys; with single_deletes, SingleDeletes count as tombstones.
+  static std::shared_ptr<rocksdb::TablePropertiesCollectorFactory>
+  compact_on_deletion_factory(size_t window, size_t trigger, bool single_deletes);
   void get_lsm_statistics(ceph::Formatter *f) override;
 private:
   rocksdb::ColumnFamilyHandle *cf_handle_by_id(uint32_t id) const;

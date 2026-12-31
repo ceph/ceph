@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <array>
 #include <set>
 #include <string>
 #include <string_view>
@@ -90,6 +91,81 @@ static rocksdb::ConfigOptions make_config_options()
   return config_options;
 }
 #endif
+
+namespace {
+// RocksDB's CompactOnDeletionCollector counts Deletes only, so a file of
+// SingleDeletes is never marked for compaction. Same sliding window, counting
+// both.
+class CompactOnTombstoneCollector : public rocksdb::TablePropertiesCollector {
+  static constexpr size_t num_buckets = 128;
+  const size_t bucket_size;
+  const size_t trigger;
+  size_t bucket = 0;
+  size_t keys_in_bucket = 0;
+  size_t in_window = 0;
+  std::array<size_t, num_buckets> per_bucket{};
+  bool need_compaction = false;
+
+public:
+  CompactOnTombstoneCollector(size_t window, size_t trigger)
+    : bucket_size((window + num_buckets - 1) / num_buckets), trigger(trigger) {}
+
+  rocksdb::Status AddUserKey(const rocksdb::Slice&, const rocksdb::Slice&,
+                             rocksdb::EntryType type, rocksdb::SequenceNumber,
+                             uint64_t) override {
+    if (need_compaction || !bucket_size) {
+      return rocksdb::Status::OK();
+    }
+    if (keys_in_bucket == bucket_size) {
+      bucket = (bucket + 1) % num_buckets;
+      in_window -= per_bucket[bucket];
+      per_bucket[bucket] = 0;
+      keys_in_bucket = 0;
+    }
+    ++keys_in_bucket;
+    if (type == rocksdb::kEntryDelete || type == rocksdb::kEntrySingleDelete) {
+      ++per_bucket[bucket];
+      need_compaction = ++in_window >= trigger;
+    }
+    return rocksdb::Status::OK();
+  }
+  rocksdb::Status Finish(rocksdb::UserCollectedProperties*) override {
+    return rocksdb::Status::OK();
+  }
+  rocksdb::UserCollectedProperties GetReadableProperties() const override {
+    return {};
+  }
+  const char* Name() const override { return "CompactOnTombstoneCollector"; }
+  bool NeedCompact() const override { return need_compaction; }
+};
+
+class CompactOnTombstoneCollectorFactory
+  : public rocksdb::TablePropertiesCollectorFactory {
+  const size_t window;
+  const size_t trigger;
+
+public:
+  CompactOnTombstoneCollectorFactory(size_t window, size_t trigger)
+    : window(window), trigger(trigger) {}
+  rocksdb::TablePropertiesCollector* CreateTablePropertiesCollector(
+    rocksdb::TablePropertiesCollectorFactory::Context) override {
+    return new CompactOnTombstoneCollector(window, trigger);
+  }
+  const char* Name() const override {
+    return "CompactOnTombstoneCollectorFactory";
+  }
+};
+} // anonymous namespace
+
+std::shared_ptr<rocksdb::TablePropertiesCollectorFactory>
+RocksDBStore::compact_on_deletion_factory(size_t window, size_t trigger,
+                                          bool single_deletes)
+{
+  if (single_deletes) {
+    return std::make_shared<CompactOnTombstoneCollectorFactory>(window, trigger);
+  }
+  return rocksdb::NewCompactOnDeletionCollectorFactory(window, trigger);
+}
 
 static const char* sharding_def_dir = "sharding";
 static const char* sharding_def_file = "sharding/def";
@@ -1018,7 +1094,9 @@ int RocksDBStore::load_rocksdb_options(bool create_if_missing, rocksdb::Options&
     size_t sliding_window = cct->_conf->rocksdb_cf_compact_on_deletion_sliding_window;
     size_t trigger = cct->_conf->rocksdb_cf_compact_on_deletion_trigger;
     opt.table_properties_collector_factories.emplace_back(
-        rocksdb::NewCompactOnDeletionCollectorFactory(sliding_window, trigger));
+      compact_on_deletion_factory(
+        sliding_window, trigger,
+        cct->_conf.get_val<bool>("rocksdb_cf_compact_on_deletion_single_delete")));
   }
 
   opt.table_factory.reset(rocksdb::NewBlockBasedTableFactory(bbt_opts));

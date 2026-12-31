@@ -4101,6 +4101,18 @@ options:
   with_legacy: true
   see_also:
   - rocksdb_cf_compact_on_deletion
+- name: rocksdb_cf_compact_on_deletion_single_delete
+  type: bool
+  level: dev
+  desc: Count SingleDeletes as tombstones for rocksdb_cf_compact_on_deletion
+  long_desc: RocksDB's deletion collector counts Deletes only, so a file of
+    SingleDeletes (such as trimmed PG log keys with osd_pg_log_single_delete)
+    is never marked for compaction, and the single deletes and the values they
+    remove stay in the SST files longer.
+  default: false
+  see_also:
+  - rocksdb_cf_compact_on_deletion
+  - osd_pg_log_single_delete
 - name: osd_client_op_priority
   type: uint
   level: advanced

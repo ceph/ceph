@@ -641,6 +641,47 @@ TEST(RocksDBSingleDelete, OverDeleteFailsFlush) {
   std::filesystem::remove_all(dir);
 }
 
+// RocksDB's own deletion collector ignores SingleDeletes, so a flushed file of
+// them is never marked for compaction.
+TEST(RocksDBCompactOnDeletion, SingleDeletes) {
+  for (bool single_deletes : {false, true}) {
+    for (bool use_single_delete : {false, true}) {
+      std::string dir = "kv_test_compact_on_deletion";
+      std::filesystem::remove_all(dir);
+      rocksdb::Options opt;
+      opt.create_if_missing = true;
+      opt.disable_auto_compactions = true;
+      opt.table_properties_collector_factories.emplace_back(
+        RocksDBStore::compact_on_deletion_factory(64, 32, single_deletes));
+      rocksdb::DB* db = nullptr;
+      ASSERT_TRUE(rocksdb::DB::Open(opt, dir, &db).ok());
+      rocksdb::WriteOptions wo;
+      for (int i = 0; i < 100; ++i) {
+        ASSERT_TRUE(db->Put(wo, "key" + std::to_string(i), "v").ok());
+      }
+      ASSERT_TRUE(db->Flush(rocksdb::FlushOptions()).ok());
+      for (int i = 0; i < 100; ++i) {
+        std::string key = "key" + std::to_string(i);
+        auto s = use_single_delete ? db->SingleDelete(wo, key) : db->Delete(wo, key);
+        ASSERT_TRUE(s.ok());
+      }
+      ASSERT_TRUE(db->Flush(rocksdb::FlushOptions()).ok());
+      rocksdb::ColumnFamilyMetaData md;
+      db->GetColumnFamilyMetaData(&md);
+      EXPECT_EQ(2u, md.levels[0].files.size());
+      // two L0 files are below the size trigger, so a compaction is pending
+      // only if the file of tombstones was marked for one
+      uint64_t pending = 0;
+      ASSERT_TRUE(db->GetIntProperty("rocksdb.compaction-pending", &pending));
+      EXPECT_EQ(use_single_delete && !single_deletes ? 0u : 1u, pending)
+        << "single_deletes " << single_deletes
+        << " use_single_delete " << use_single_delete;
+      delete db;
+      std::filesystem::remove_all(dir);
+    }
+  }
+}
+
 TEST_P(KVTest, RocksDBColumnFamilyTest) {
   if(string(GetParam()) != "rocksdb")
     return;
