@@ -158,8 +158,8 @@ void MgrStatMonitor::calc_pool_availability()
 
   // Add new pools from digest
   for ([[maybe_unused]] const auto& [poolid, _] : digest.pool_pg_unavailable_map) {
-    if (!pool_availability.contains(poolid)) {
-      pool_availability.emplace(poolid, PoolAvailability{});
+    if (!pending_pool_availability.contains(poolid)) {
+      pending_pool_availability.emplace(poolid, PoolAvailability{});
       dout(20) << fmt::format("{}: Adding pool: {}",
                               __func__, poolid) << dendl;
     }
@@ -169,7 +169,7 @@ void MgrStatMonitor::calc_pool_availability()
   // A pool is removed if it meets either of the following criteria:
   // 1. It is not present in the digest's pool_pg_unavailable_map.
   // 2. It is not present in the osdmap (checked via mon.osdmon()->osdmap).
-  std::erase_if(pool_availability, [&](const auto& kv) {
+  std::erase_if(pending_pool_availability, [&](const auto& kv) {
     const auto& poolid = kv.first;
 
     if (!digest.pool_pg_unavailable_map.contains(poolid)) {
@@ -187,7 +187,7 @@ void MgrStatMonitor::calc_pool_availability()
 
   // Update pool availability
   utime_t now(ceph_clock_now());
-  for (auto& [poolid, avail] : pool_availability) {
+  for (auto& [poolid, avail] : pending_pool_availability) {
     avail.pool_name = mon.osdmon()->osdmap.get_pool_name(poolid);
 
     auto it = digest.pool_pg_unavailable_map.find(poolid);
@@ -225,7 +225,6 @@ void MgrStatMonitor::calc_pool_availability()
     }
 
   }
-  pending_pool_availability = pool_availability;
   pool_availability_last_updated = now; 
 }
 
@@ -261,6 +260,20 @@ void MgrStatMonitor::update_from_paxos(bool *need_bootstrap)
   check_subs();
   update_logger();
   mon.osdmon()->notify_new_pg_digest();
+
+  {
+    // pending_pool_availability holds results that are not committed yet.
+    // This refresh can come from a commit of any service, also while our
+    // own proposal (pending_pool_availability_version == version + 1) is
+    // in flight. Reload it from the committed state only if it is older
+    // than the last committed version (e.g. a peon, or a new leader after
+    // an election, where on_restart() sets the version to 0).
+    std::scoped_lock l(lock);
+    if (!mon.is_leader() || pending_pool_availability_version < version) {
+      pending_pool_availability = pool_availability;
+      pending_pool_availability_version = version;
+    }
+  }
 
   // only calculate pool_availability within leader mon
   // and if configured interval has elapsed
@@ -310,6 +323,13 @@ void MgrStatMonitor::update_logger()
 
 }
 
+void MgrStatMonitor::on_restart()
+{
+  // called on every election: the pending state may be based on a
+  // proposal that did not commit, so reload it on the next refresh
+  pending_pool_availability_version = 0;
+}
+
 void MgrStatMonitor::create_pending()
 {
   dout(10) << " " << version << dendl;
@@ -331,7 +351,11 @@ void MgrStatMonitor::encode_pending(MonitorDBStore::TransactionRef t)
   ceph_assert(pending_service_map_bl.length());
   bl.append(pending_service_map_bl);
   encode(pending_progress_events, bl);
-  encode(pending_pool_availability, bl);
+  {
+    std::scoped_lock l(lock);
+    encode(pending_pool_availability, bl);
+    pending_pool_availability_version = version;
+  }
   put_version(t, version, bl);
   put_last_committed(t, version);
 }
