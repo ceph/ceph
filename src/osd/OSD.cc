@@ -10896,8 +10896,14 @@ MetricPayload OSD::get_perf_reports() {
     // request, and it is protected by by mgr client's lock, which is held
     // when set_perf_queries/get_perf_reports are called, so we may not hold
     // m_perf_queries_lock here.
+    //
+    // An op waiting for the disk holds its PG lock.  Do not wait for it: with a
+    // hung disk no report, and so no perf counter, would reach the mgr.  The
+    // stats of a PG that is skipped stay there until the next report.
+    if (!pg->try_lock()) {
+      continue;
+    }
     DynamicPerfStats pg_dps(m_perf_queries);
-    pg->lock();
     pg->get_dynamic_perf_stats(&pg_dps);
     pg->unlock();
     dps.merge(pg_dps);
