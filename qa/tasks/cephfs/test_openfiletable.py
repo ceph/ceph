@@ -235,3 +235,76 @@ class OpenFileTable(CephFSTestCase):
         # It must have waited for the in-flight commit, so the window
         # was really open.
         self.assertGreaterEqual(took, delay - 2)
+
+    @staticmethod
+    def _encode_anchor(ino, dirino, d_name, d_type):
+        """
+        Encode an Anchor and the empty frag list that follows it in a value
+        of the open file table.
+        """
+        name = d_name.encode()
+        body = struct.pack("<QQ", ino, dirino) + \
+            struct.pack("<I", len(name)) + name + \
+            struct.pack("<B", d_type) + \
+            struct.pack("<I", 0)  # frags
+        return struct.pack("<BBI", 2, 1, len(body)) + body + \
+            struct.pack("<I", 0)  # unused frag list
+
+    def test_prefetch_auth_hint_of_stopped_rank(self):
+        """
+        In up:rejoin, rank 0 opens the inodes of its open file table. The
+        anchor of a stray directory gives the owner rank of the directory
+        as the auth hint of the inodes in the directory. If that rank
+        stopped, it is not active and it does not come back. Rank 0 must
+        ask the active ranks, and not wait for the rank that stopped.
+        """
+
+        if len(self.mds_cluster.mds_ids) < 3:
+            self.skipTest("Require three MDSes")
+
+        self.fs.set_max_mds(3)
+        self.fs.wait_for_daemons()
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+        self.assertIn(2, self.fs.get_mds_map()['stopped'])
+
+        # Make rank 0 write its open file table.
+        p = self.mount_a.open_background("open_file")
+        def oft_written():
+            self.fs.rank_asok(["flush", "journal"], rank=0)
+            try:
+                self.fs.radosm(["stat", "mds0_openfiles.0"])
+                return True
+            except CommandFailedError:
+                return False
+        self.wait_until_true(oft_written, timeout=60)
+        self.mount_a.kill_background(p)
+        self.mount_a.umount_wait()
+
+        self.fs.fail()
+
+        # Add the anchors of a file in ~mds2/stray0. The file does not
+        # exist, so the prefetch cannot find it on a rank.
+        DT_DIR = 4
+        DT_REG = 8
+        stray_ino = 0x600 + 2 * 10 + 0  # MDS_INO_STRAY(2, 0)
+        mdsdir_ino = 0x100 + 2          # MDS_INO_MDSDIR(2)
+        file_ino = (2 + 1) << 40        # an inode number of rank 2
+        anchors = {
+            stray_ino: self._encode_anchor(stray_ino, mdsdir_ino,
+                                           "stray0", DT_DIR),
+            file_ino: self._encode_anchor(file_ino, stray_ino,
+                                          f"{file_ino:x}", DT_REG),
+        }
+        for ino, blob in anchors.items():
+            self._write_metadata_blob(
+                ["setomapval", "mds0_openfiles.0", f"{ino:x}"], blob)
+
+        # Without a fix, rank 0 waits in up:rejoin for rank 2 to be
+        # active.
+        self.fs.set_joinable()
+        try:
+            self.fs.wait_for_state('up:active', rank=0, timeout=120)
+        except RuntimeError as e:
+            self.fail(f"rank 0 did not become active: {e}")
+        self.fs.wait_for_daemons()
