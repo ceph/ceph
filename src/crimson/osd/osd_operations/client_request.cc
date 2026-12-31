@@ -269,6 +269,7 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
     op_info.set_ec_direct_read();
   }
 
+  replica_read_bound.reset();
   if (!pg.is_primary()) {
     // primary can handle both normal ops and balanced reads
     if (is_misdirected_replica_read(pg)) {
@@ -303,6 +304,7 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
     } else {
       DEBUGDPP("{}.{}: serving replica read on oid {}",
 	       pg, *this, this_instance_id, m->get_hobj());
+      replica_read_bound = pg.get_peering_state().get_pg_committed_to();
       pg.get_perf_logger().inc(l_osd_replica_read_served);
     }
   }
@@ -632,6 +634,14 @@ ClientRequest::do_process(
     co_return;
   }
 
+  if (!ret && has_write_since_replica_read_check(*pg)) {
+    DEBUGDPP("{}.{}: write during replica read, bouncing to primary",
+	     *pg, *this, this_instance_id);
+    pg->get_perf_logger().inc(l_osd_replica_read_redirect_conflict);
+    co_await reply_op_error(pg, -EAGAIN);
+    co_return;
+  }
+
   size_t inb = 0, outb = 0;
   {
     auto all_completed = interruptor::now();
@@ -743,6 +753,18 @@ ClientRequest::do_process(
       get_foreign_connection().send_with_throttling(std::move(reply))
     );
   }
+}
+
+// Repops and EC sub-writes take no obc lock, so one can commit between
+// can_serve_read() and the read: https://tracker.ceph.com/issues/85846
+bool ClientRequest::has_write_since_replica_read_check(const PG& pg) const
+{
+  if (!replica_read_bound) {
+    return false;
+  }
+  const auto &log = pg.get_log().get_log();
+  return log.tail > *replica_read_bound ||
+    log.has_write_since(m->get_hobj(), *replica_read_bound);
 }
 
 bool ClientRequest::is_misdirected_replica_read(const PG& pg) const
