@@ -63,3 +63,11 @@ add_executable(unittest_mds_quiesce_cluster
 )
 add_ceph_unittest(unittest_mds_quiesce_cluster)
 target_link_libraries(unittest_mds_quiesce_cluster mds ceph-common global ${BLKID_LIBRARIES})
+
+# unittest_mds_mdsmap
+add_executable(unittest_mds_mdsmap
+  TestMDSMap.cc
+  $<TARGET_OBJECTS:unit-main>
+)
+add_ceph_unittest(unittest_mds_mdsmap)
+target_link_libraries(unittest_mds_mdsmap mds ceph-common global ${BLKID_LIBRARIES})
