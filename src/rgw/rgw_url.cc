@@ -3,6 +3,9 @@
 
 #include <string>
 #include <regex>
+#include <cstdint>
+#include <boost/url/parse.hpp>
+#include <boost/url/url_view.hpp>
 
 namespace rgw {
 
@@ -45,5 +48,23 @@ bool parse_url_userinfo(const std::string& url, std::string& user, std::string& 
 
   return false;
 }
+
+bool parse_url_host_port(const std::string& url,
+                         std::string& host,
+                         uint16_t& port,
+                         uint16_t default_port) {
+  auto r = boost::urls::parse_uri(url);
+  if (!r) {
+    return false;
+  }
+  const auto& v = r.value();
+  if (v.host().empty()) {
+    return false;
+  }
+  host = std::string(v.host_address());
+  port = v.has_port() ? v.port_number() : default_port;
+  return true;
+}
+
 }
 
