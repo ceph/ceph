@@ -671,6 +671,101 @@ class TestDataScan(CephFSTestCase):
         # Remove the whole 'sudbdir' directory
         self.mount_a.run_shell(["rm", "-rf", "subdir/"])
 
+    def _split_dirfrag(self, path, frag="0/0", bits=1, rank=0):
+        """
+        Split the dirfrag `frag` of the directory at `path` by `bits` on
+        `rank`, the auth of the directory, and wait until the split ends.
+        "dirfrag split" returns before the fragment tree changes, and the
+        fragment tree changes before the end of the operation (the counter
+        dir_split).
+        """
+        def leaves():
+            return len(self.fs.rank_tell(["dirfrag", "ls", path], rank=rank))
+
+        def splits():
+            return self.fs.rank_asok(['perf', 'dump', 'mds'],
+                                     rank=rank)['mds']['dir_split']
+        count = leaves() - 1 + 2 ** bits
+        before = splits()
+        self.fs.rank_tell(["dirfrag", "split", path, frag, str(bits)],
+                          rank=rank)
+        self.wait_until_true(
+            lambda: leaves() == count and splits() > before, timeout=30)
+
+    def test_fragmented_injection_in_fragmented_parent(self):
+        """
+        That when injecting a dentry into a fragmented directory whose parent
+        directory is also fragmented, we put it in the right fragment. The
+        dentry of the directory is not in the dirfrag 0/0 of the parent, so
+        the tool must get the fragment tree of the parent from its dentry.
+        """
+
+        file_count = 100
+
+        # Make sure and disable dirfrag auto merging and splitting
+        for key, value in (("mds_bal_merge_size", 0),
+                           ("mds_bal_split_size", 100 * file_count)):
+            self.config_set('mds', key, value)
+            self.addCleanup(self.config_rm, 'mds', key)
+
+        # Create the directory /a/b of `file_count` files, each named after
+        # its decimal number and containing the string of its decimal number
+        self.mount_a.run_shell_payload(
+            f"mkdir -p a/b && for n in $(seq 0 {file_count - 1}); do "
+            f"printf %s $n > a/b/$n; done && sync")
+        a_ino = self.mount_a.path_to_ino("a")
+        b_ino = self.mount_a.path_to_ino("a/b")
+
+        # Only one MDS should be active!
+        self.assertEqual(len(self.fs.get_active_names()), 1)
+        mds_id = self.fs.get_active_names()[0]
+
+        # Fragment the parent /a, then /a/b
+        for path in ("/a", "/a/b"):
+            self._split_dirfrag(path)
+
+        # Flush journal and stop MDS
+        self.mount_a.umount_wait()
+        self.fs.mds_asok(["flush", "journal"], mds_id=mds_id)
+        self.fs.fail()
+
+        # A 1 bit split gives the objects <inode>.01000000 and
+        # <inode>.01800000. The dentry of b is not in the dirfrag 0/0 of a.
+        self.assertEqual(self._dirfrag_keys("{0:x}.00000000".format(a_ino)),
+                         [])
+        a_keys = (self._dirfrag_keys("{0:x}.01000000".format(a_ino)) +
+                  self._dirfrag_keys("{0:x}.01800000".format(a_ino)))
+        self.assertEqual(a_keys, ["b_head"])
+
+        # Pick a dentry of b and wipe out its key
+        frag_obj_id = "{0:x}.01000000".format(b_ino)
+        keys = self._dirfrag_keys(frag_obj_id)
+        victim_key = keys[7]  # arbitrary choice
+        log.info("victim_key={0}".format(victim_key))
+        victim_dentry = victim_key.split("_head")[0]
+        self.fs.radosm(["rmomapkey", frag_obj_id, victim_key])
+
+        # Run data-scan, observe that it inserts our dentry back into the
+        # correct fragment of b, and not into the dirfrag 0/0 of b
+        self.fs.data_scan(["scan_extents"])
+        self.fs.data_scan(["scan_inodes"])
+        self.fs.data_scan(["scan_links"])
+        self.assertIn(victim_key, self._dirfrag_keys(frag_obj_id))
+        self.assertEqual(self._dirfrag_keys("{0:x}.00000000".format(b_ino)),
+                         [])
+
+        # Start the filesystem and check that the dentry we deleted is now
+        # once again visible and points to the correct file data. Use sudo
+        # because cephfs-data-scan will reinsert the dentry with root
+        # ownership, it can't know the real owner.
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        out = self.mount_a.run_shell_payload(
+            f"sudo cat a/b/{victim_dentry}",
+            omit_sudo=False).stdout.getvalue().strip()
+        self.assertEqual(out, victim_dentry)
+
     @for_teuthology
     def test_parallel_execution(self):
         self._rebuild_metadata(ManyFilesWorkload(self.fs, self.mount_a, 25), workers=7)
