@@ -1,0 +1,38 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          The MDS now splits and merges the root directory by size, like
+          other directories, but not by load. Ranks other than 0 can own its
+          dirfrags. The new option `mds_bal_fragment_root` (default `true`)
+          controls the split and the merge of the root directory. Clients
+          need no change.
+        - |
+          A fragmented root directory needs the new incompat feature
+          `fragmented root directory` of the MDS map. A new file system gets
+          the feature when its first MDS daemon starts.
+        - |
+          After a split or a merge of the root directory, the MDS flushes its
+          journal, by default at most one time in 10 seconds. The developer
+          options `mds_flush_journal_after_root_fragment` and
+          `mds_flush_journal_after_root_fragment_interval` control this flush.
+        - |
+          The recovery tools `cephfs-data-scan`, `cephfs-journal-tool` and
+          `first-damage.py` now handle a fragmented root directory.
+    upgrade:
+      notes:
+        - |
+          An existing file system gets the incompat feature
+          `fragmented root directory` during the MDS upgrade only while it is
+          down, or while it has one rank or no MDS daemon up and
+          `allow_standby_replay` is off.
+        - |
+          After a file system has the incompat feature
+          `fragmented root directory`, MDS daemons older than Vampire cannot
+          hold its ranks, and a downgrade is not possible. Do not run
+          `ceph fs compat <fs_name> rm_incompat 13`.
+        - |
+          Do not increase `max_mds` until all MDS daemons run Vampire. When a
+          file system gets the incompat feature `fragmented root directory`,
+          each MDS daemon of an older release in the file system stops.
