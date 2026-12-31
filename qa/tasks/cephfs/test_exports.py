@@ -1428,6 +1428,141 @@ class TestExportToStoppingRank(CephFSTestCase):
         self.status = self.fs.wait_for_daemons()
 
 
+class TestStopUnderCreateLoad(CephFSTestCase):
+    MDSS_REQUIRED = 2
+    CLIENTS_REQUIRED = 1
+
+    # The number of client loops that create files in the pinned directory.
+    LOAD_WORKERS = 4
+    # The most files that each loop creates. All loops together stay below
+    # mds_bal_split_size, so no split of the directory freezes it.
+    LOAD_FILES = 600
+    # The time in seconds between two creates of a loop.
+    LOAD_SLEEP = 0.1
+    # The time in seconds for the export of the last subtree under load.
+    EXPORT_TIMEOUT = 60
+    # The time in seconds for the stop of the rank after the load ends.
+    STOP_TIMEOUT = 120
+
+    COUNTERS = [('mds', 'exported'),
+                ('mds_cache', 'ireq_exportdir'),
+                ('mds_server', 'handle_peer_request'),
+                ('mds_cache', 'strays_migrated')]
+
+    def setUp(self):
+        super().setUp()
+
+        self.fs.set_max_mds(2)
+        self.status = self.fs.wait_for_daemons()
+
+    def _counters(self, name):
+        """
+        Return the counters of COUNTERS of the daemon, or None if its admin
+        socket does not answer.
+        """
+        try:
+            perf = self.fs.mds_asok(['perf', 'dump'], mds_id=name)
+        except CommandFailedError as e:
+            log.info(f"no perf dump of mds.{name}: {e}")
+            return None
+        if perf is None:
+            return None
+        return [perf[section][key] for section, key in self.COUNTERS]
+
+    def _rank1_state(self, gid):
+        """
+        Return True if rank 1 is not in, else False. Fail if a different
+        daemon has rank 1.
+        """
+        mds_map = self.fs.get_mds_map()
+        if 1 not in mds_map['in']:
+            return True
+        gids = [info['gid'] for info in mds_map['info'].values()
+                if info['rank'] == 1]
+        self.assertEqual(gids, [gid], "rank 1 daemon failed")
+        return False
+
+    def test_stop_with_create_load_on_last_subtree(self):
+        """
+        That a stopping rank exports its last subtree while clients create
+        files in the directory of that subtree all the time.
+
+        The stopping rank freezes the subtree for the export. A create gets
+        an early reply and keeps its auth pin until its journal write
+        commits. With no other log flush, that write starts with the log
+        flush of the next tick, so the freeze completes in that tick. The
+        scatter nudge of the same tick can start a change of the nestlock
+        of the subtree root inode. Migrator::export_frozen() then cannot
+        get its locks and cancels the export. This repeated on each tick,
+        and the export did not complete while the load ran.
+
+        A create of a new file makes no stray and needs no peer request, so
+        the test depends on no other log flush.
+        """
+        # A pin does not export an empty directory.
+        self.mount_a.run_shell_payload("mkdir d && : > d/keep")
+        self.mount_a.setfattr("d", "ceph.dir.pin", "1")
+        self._wait_subtrees([("/d", 1)], rank=1, path="/d")
+        info = self.fs.get_rank(rank=1)
+        name, gid = info['name'], info['gid']
+
+        # Nudge the dirty scatterlocks on each tick. This is not a debug
+        # level: it only makes the collision of each tick more likely.
+        self.config_set('mds', 'mds_scatter_nudge_interval', '1')
+        self.addCleanup(self.config_rm, 'mds', 'mds_scatter_nudge_interval')
+
+        # ": >" creates the file with no setattr, as touch(1) does.
+        loader = self.mount_a.run_shell_payload(
+            f"for w in $(seq 1 {self.LOAD_WORKERS}); do "
+            "(i=0; while ! test -f stop_load && "
+            f"[ $i -lt {self.LOAD_FILES} ]; do "
+            f": > d/f.$w.$i; i=$((i+1)); sleep {self.LOAD_SLEEP}; done) & "
+            "done; wait",
+            wait=False)
+        exported = False
+        message = None
+        try:
+            # Let the load make the locks of the directory dirty.
+            time.sleep(5)
+            before = self._counters(name)
+            self.assertIsNotNone(before, f"no perf dump of mds.{name}")
+            self.fs.set_max_mds(1)
+            start = time.time()
+            while time.time() < start + self.EXPORT_TIMEOUT:
+                if self._rank1_state(gid):
+                    exported = True
+                    break
+                now = self._counters(name)
+                if now is not None and now[0] > before[0]:
+                    exported = True
+                    break
+                time.sleep(1)
+            if exported:
+                log.info(f"rank 1 exported its last subtree in "
+                         f"{time.time() - start:.1f} s")
+            else:
+                # Read the counters while rank 1 is still up.
+                after = self._counters(name)
+                if after is None:
+                    changes = "no perf dump"
+                else:
+                    changes = ", ".join(
+                        f"{section}.{key} +{a - b}" for (section, key), a, b
+                        in zip(self.COUNTERS, after, before))
+                message = (f"rank 1 did not export its last subtree in "
+                           f"{self.EXPORT_TIMEOUT} s under load: {changes}")
+        finally:
+            self.mount_a.run_shell_payload("touch stop_load", timeout=30,
+                                           check_status=False)
+            self.wait_until_true(lambda: loader.finished, timeout=60)
+        self.assertTrue(exported, message)
+        loader.wait()
+
+        # The rank must finish its stop with no load.
+        self.wait_until_true(lambda: self._rank1_state(gid),
+                             timeout=self.STOP_TIMEOUT, period=1)
+
+
 class TestBalMask(CephFSTestCase):
     MDSS_REQUIRED = 3
 
