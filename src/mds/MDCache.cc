@@ -8351,17 +8351,21 @@ void MDCache::shutdown_start()
 
 
 
-bool MDCache::shutdown_pass()
+bool MDCache::shutdown_pass(bool show_state)
 {
   dout(5) << "shutdown_pass" << dendl;
   ceph_assert(kill_shutdown_at != KILL_SHUTDOWN_AT::SHUTDOWN_START);
 
   if (mds->is_stopped()) {
     dout(5) << " already shut down" << dendl;
-    show_cache();
-    show_subtrees();
+    if (show_state) {
+      show_cache();
+      show_subtrees();
+    }
     return true;
   }
+
+  shutdown_exported = false;
 
   // empty stray dir
   bool strays_all_exported = shutdown_export_strays();
@@ -8415,9 +8419,13 @@ bool MDCache::shutdown_pass()
   if (num_auth_subtree > 0) {
     ceph_assert(mds->get_nodeid() > 0);
     dout(5) << "still have " << num_auth_subtree << " auth subtrees" << dendl;
-    show_subtrees();
+    if (show_state) {
+      show_subtrees();
+    }
     return false;
   }
+
+  shutdown_exported = true;
 
   // close out any sessions (and open files!) before we try to trim the log, etc.
   if (mds->sessionmap.have_unclosed_sessions()) {
@@ -8471,11 +8479,13 @@ bool MDCache::shutdown_pass()
   // subtrees map not empty yet?
   if (subtrees.size() > (mydir ? 1 : 0)) {
     dout(5) << "still have " << num_subtrees() << " subtrees" << dendl;
-    show_subtrees();
-    migrator->show_importing();
-    migrator->show_exporting();
-    if (!migrator->is_importing() && !migrator->is_exporting())
-      show_cache();
+    if (show_state) {
+      show_subtrees();
+      migrator->show_importing();
+      migrator->show_exporting();
+      if (!migrator->is_importing() && !migrator->is_exporting())
+        show_cache();
+    }
     return false;
   }
   ceph_assert(!migrator->is_exporting());
@@ -8519,7 +8529,9 @@ bool MDCache::shutdown_pass()
   // trim what we can from the cache
   if (lru.lru_get_size() > 0 || bottom_lru.lru_get_size() > 0) {
     dout(5) << "there's still stuff in the cache: " << lru.lru_get_size() << "/" << bottom_lru.lru_get_size()  << dendl;
-    show_cache();
+    if (show_state) {
+      show_cache();
+    }
     //dump();
     return false;
   }
@@ -8528,7 +8540,9 @@ bool MDCache::shutdown_pass()
   if (mydir) {
     if (mydir->get_num_ref() > 1) { // subtree pin
       dout(5) << "there's still reference to mydir " << *mydir << dendl;
-      show_cache();
+      if (show_state) {
+        show_cache();
+      }
       return false;
     }
 
