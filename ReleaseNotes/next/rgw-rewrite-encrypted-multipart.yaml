@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin object rewrite` and `radosgw-admin bucket rewrite` now keep
+          encrypted multipart objects readable. Previously, reading such an object
+          after a rewrite could return corrupted data or fail. See
+          [issue 83173](https://tracker.ceph.com/issues/83173).
