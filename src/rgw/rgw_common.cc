@@ -1474,6 +1474,26 @@ bool verify_requester_payer_permission(const perm_state_base *s)
   return false;
 }
 
+// ACL grants don't authorize the actions op_is_owner_reserved() lists. When no
+// policy allows or denies one, only the bucket owner may perform it. Account
+// principals and roles need an Allow from a policy.
+static bool verify_owner_reserved_no_policy(const DoutPrefixProvider* dpp,
+                                            const perm_state_base* const ps,
+                                            const uint64_t op)
+{
+  const auto& identity = *ps->identity;
+  if (identity.get_account() || identity.get_identity_type() == TYPE_ROLE) {
+    return false;
+  }
+  const int perm = op_to_perm(op);
+  const bool allowed = (perm & (int)ps->perm_mask) == perm &&
+      identity.is_owner_of(ps->bucket_info.owner);
+  ldpp_dout(dpp, 10) << __func__ << ": no policy decision, "
+      << (allowed ? "granted to bucket owner"
+                  : "denied: ACL grants don't authorize this action") << dendl;
+  return allowed;
+}
+
 bool verify_bucket_permission(const DoutPrefixProvider* dpp,
                               const perm_state_base * const s,
                               const rgw::ARN& arn,
@@ -1512,6 +1532,10 @@ bool verify_bucket_permission(const DoutPrefixProvider* dpp,
   }
   if (effect == Effect::Allow) {
     return true;
+  }
+
+  if (rgw::IAM::op_is_owner_reserved(op)) {
+    return verify_owner_reserved_no_policy(dpp, s, op);
   }
 
   const auto perm = op_to_perm(op);
@@ -1687,6 +1711,10 @@ bool verify_object_permission(const DoutPrefixProvider* dpp, struct perm_state_b
   }
   if (effect == Effect::Allow) {
     return true;
+  }
+
+  if (rgw::IAM::op_is_owner_reserved(op)) {
+    return verify_owner_reserved_no_policy(dpp, ps, op);
   }
 
   const auto perm = op_to_perm(op);
