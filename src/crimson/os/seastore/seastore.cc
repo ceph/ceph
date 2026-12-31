@@ -15,7 +15,6 @@
 #include <seastar/core/lowres_clock.hh>
 #include <seastar/core/metrics.hh>
 #include <seastar/core/shared_mutex.hh>
-#include <seastar/core/sleep.hh>
 
 #include "common/JSONFormatter.h"
 #include "common/safe_io.h"

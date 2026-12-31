@@ -630,7 +630,6 @@ public:
     copied_lba_keys.clear();
     update_copied_lba_key = nullptr;
     touched_prefix.clear();
-    lognode_deltas.clear();
   }
 
   bool did_reset() const {

@@ -144,7 +144,6 @@ public:
     if (t.did_reset()) {
       SUBDEBUGT(seastore_t, "reset", t);
     }
-    release_lognode_reservations(t.get_trans_id());
     t.reset_preserve_handle();
   }
 
