@@ -7620,9 +7620,10 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
       }
       int64_t poolid = ioctx.get_id();
 
-      // Retain Object category as CloudTiered while restore is in
-      // progress or failed or if its temporarily restored copy
-      RGWObjCategory category = RGWObjCategory::Main;
+      // Retain Object category as CloudTiered for a cloud-tiered stub, while
+      // restore is in progress or failed or if its temporarily restored copy
+      RGWObjCategory category = (manifest && manifest->is_tier_type_s3()) ?
+                                RGWObjCategory::CloudTiered : RGWObjCategory::Main;
       auto r_iter = attrs.find(RGW_ATTR_RESTORE_STATUS);
       auto t_iter = attrs.find(RGW_ATTR_RESTORE_TYPE);
       if (r_iter != attrs.end()) {
