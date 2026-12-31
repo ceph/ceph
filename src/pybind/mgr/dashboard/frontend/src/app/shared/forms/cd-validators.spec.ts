@@ -500,29 +500,50 @@ describe('CdValidators', () => {
 
     it('should error when values are different', () => {
       formHelper.setValue('y', 'aab');
-      CdValidators.match('x', 'y')(form);
+      expect(CdValidators.match('x', 'y')(form)).toEqual({ match: true });
       formHelper.expectValid('x');
       formHelper.expectError('y', 'match');
+      expect(form.invalid).toBe(true);
     });
 
     it('should not error when values are equal', () => {
-      CdValidators.match('x', 'y')(form);
+      expect(CdValidators.match('x', 'y')(form)).toBeNull();
       formHelper.expectValid('x');
       formHelper.expectValid('y');
+      expect(form.valid).toBe(true);
     });
 
     it('should unset error when values are equal', () => {
       y.setErrors({ match: true });
-      CdValidators.match('x', 'y')(form);
+      expect(CdValidators.match('x', 'y')(form)).toBeNull();
       formHelper.expectValid('x');
       formHelper.expectValid('y');
     });
 
     it('should keep other existing errors', () => {
       y.setErrors({ match: true, notUnique: true });
-      CdValidators.match('x', 'y')(form);
+      expect(CdValidators.match('x', 'y')(form)).toBeNull();
       formHelper.expectValid('x');
       formHelper.expectError('y', 'notUnique');
+    });
+
+    it('should not error when confirm value is empty', () => {
+      formHelper.setValue('y', '');
+      expect(CdValidators.match('x', 'y')(form)).toBeNull();
+      formHelper.expectValid('y');
+    });
+
+    it('should keep the form invalid even after child-only revalidation', () => {
+      form.setValidators(CdValidators.match('x', 'y'));
+      formHelper.setValue('y', 'aab');
+      form.updateValueAndValidity();
+      expect(form.hasError('match')).toBe(true);
+      expect(form.invalid).toBe(true);
+
+      // Simulate a child-only pass that would previously wipe the mirrored field error.
+      y.updateValueAndValidity({ onlySelf: true });
+      expect(form.hasError('match')).toBe(true);
+      expect(form.invalid).toBe(true);
     });
   });
 
