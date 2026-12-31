@@ -241,6 +241,58 @@ class TestBacktrace(CephFSTestCase):
         self.fs.flush()
         self._check_backtraces(self._list_inos("bt_a"))
 
+    def test_split_during_backtrace_expire(self):
+        """
+        That a directory can be split, and files be created in it, while
+        most of its inodes wait for their backtraces to be written by an
+        expiring journal segment.
+        """
+        nfiles = 1000
+
+        def set_config(who, opt, val):
+            self.addCleanup(self.config_rm, who, opt)
+            self.config_set(who, opt, val)
+
+        def get_perf(subsys, name):
+            return self.fs.rank_asok(['perf', 'dump', subsys, name])[subsys][name]
+
+        # Leave all the backtraces to the flush below.
+        set_config('mds', 'mds_log_max_segments', 100000)
+        set_config('mds', 'mds_log_expire_backtrace_max_inflight', 1)
+        self.mount_a.create_n_files("splitdir/file", nfiles)
+
+        # One write at a time, and each takes 10 ms or more.
+        set_config('osd', 'osd_debug_inject_dispatch_delay_duration', 0.01)
+        set_config('osd', 'osd_debug_inject_dispatch_delay_probability', 1)
+
+        writes = get_perf('objecter', 'op_w')
+        splits = get_perf('mds', 'dir_split')
+        flush = self.run_ceph_cmd(args=['tell', f'mds.{self.fs.id}:0',
+                                        'flush', 'journal'], wait=False)
+        self.wait_until_true(
+            lambda: get_perf('objecter', 'op_w') - writes >= 20,
+            timeout=60, period=1)
+
+        self.fs.rank_asok(['dirfrag', 'split', '/splitdir', '0/0', '1'])
+        # Waits for the split, which waits for the inodes with an auth pin.
+        self.mount_a.run_shell(['touch', 'splitdir/during'])
+        written = get_perf('objecter', 'op_w') - writes
+        self.assertEqual(get_perf('mds', 'dir_split') - splits, 1)
+        self.assertLess(written, nfiles)
+
+        self.config_set('osd', 'osd_debug_inject_dispatch_delay_probability', 0)
+        flush.wait()
+        # The backtraces were indeed waiting for the flush.
+        self.assertGreaterEqual(get_perf('objecter', 'op_w') - writes, nfiles)
+
+        # None got lost on the way.
+        self.fs.flush()
+        files = self._list_inos("splitdir")
+        self.assertEqual(len(files), nfiles + 1)
+        sample = [f"splitdir/file_{i}" for i in range(0, nfiles, 50)]
+        sample.append("splitdir/during")
+        self._check_backtraces({path: files[path] for path in sample})
+
     def test_backtrace_flush_on_deleted_data_pool(self):
         """
         that the MDS does not go read-only when handling backtrace update errors
