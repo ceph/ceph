@@ -9,6 +9,7 @@
 #include "cls/version/cls_version_ops.h"
 #include "erasure-code/consistency/RadosCommands.h"
 #include "common/ceph_json.h"
+#include "include/scope_guard.h"
 
 using namespace std;
 using namespace librados;
@@ -620,6 +621,52 @@ TEST_P(LibRadosSplitOpPP, CancelReplica)
   ret = c->get_return_value();
 
   EXPECT_EQ(-ECANCELED, ret);
+}
+
+// A write that commits on a non-primary while it serves its part of a
+// split read must not give a mix of old and new data:
+// https://tracker.ceph.com/issues/85846
+TEST_P(LibRadosSplitOpPP, WriteDuringReplicaRead)
+{
+  if (!split_ops) {
+    GTEST_SKIP() << "needs split_ops";
+  }
+  bufferlist old_bl;
+  ASSERT_NO_FATAL_FAILURE(write_pattern_object(3, 0, &old_bl));
+  bufferlist new_bl;
+  new_bl.append(std::string(old_bl.length(), 'n'));
+
+  // crimson OSDs wait this long before a read on a non-primary
+  auto set_delay = [this](const char *value) {
+    bufferlist outbl;
+    std::string outs;
+    return cluster.mon_command(fmt::format(
+      R"({{"prefix": "config set", "who": "osd", )"
+      R"("name": "crimson_osd_debug_replica_read_delay", "value": "{}"}})",
+      value), {}, &outbl, &outs);
+  };
+  ASSERT_EQ(0, set_delay("3"));
+  auto reset_delay = make_scope_guard([&] { set_delay("0"); });
+  sleep(2); // for the OSDs to get the config
+
+  bufferlist read_bl;
+  int read_rval = 0;
+  ObjectReadOperation read;
+  read.read(0, old_bl.length(), &read_bl, &read_rval);
+  auto c = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  ASSERT_EQ(0, ioctx.aio_operate("foo", c.get(), &read, balanced_read_flags,
+                                 nullptr));
+  sleep(1);
+  ObjectWriteOperation write;
+  write.write_full(new_bl);
+  ASSERT_EQ(0, ioctx.operate("foo", &write));
+  {
+    TestAlarm alarm;
+    ASSERT_EQ(0, c->wait_for_complete());
+  }
+  ASSERT_EQ(0, c->get_return_value());
+  ASSERT_EQ(0, read_rval);
+  ASSERT_TRUE(read_bl.contents_equal(old_bl) || read_bl.contents_equal(new_bl));
 }
 
 // ===========================================================================
