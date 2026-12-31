@@ -117,6 +117,141 @@ class DrainTestCase(CephFSTestCase):
             except Exception as e:
                 log.warning(f"a background load did not stop: {e}")
 
+    # create load
+
+    # The number of client loops of a create load.
+    CREATE_LOAD_WORKERS = 4
+    # The most files that each loop creates. All loops together stay below
+    # mds_bal_split_size, so the load does not split the directory.
+    CREATE_LOAD_FILES = 2000
+    # The time in seconds between two creates of a loop.
+    CREATE_LOAD_SLEEP = 0.1
+    # The fewest files that all loops together must create. The load runs
+    # for more than 5 seconds.
+    CREATE_LOAD_MIN_FILES = 100
+    # The time in seconds for the move of the metadata under the load.
+    CREATE_LOAD_MOVE_TIMEOUT = 60
+    # The perf counters that a failure under the load reports.
+    CREATE_LOAD_COUNTERS = [('mds', 'exported'),
+                            ('mds_cache', 'ireq_exportdir'),
+                            ('mds_server', 'dispatch_server_request'),
+                            ('mds_cache', 'strays_migrated')]
+
+    def _load_counters(self, name):
+        """
+        Return the values of CREATE_LOAD_COUNTERS of the daemon, or None if
+        its admin socket does not answer or if it has no such counter. A
+        drained daemon respawns as a standby daemon, which has no counters
+        of a rank.
+        """
+        try:
+            perf = self.fs.mds_asok(['perf', 'dump'], mds_id=name)
+        except CommandFailedError as e:
+            log.info(f"no perf dump of mds.{name}: {e}")
+            return None
+        if perf is None:
+            return None
+        try:
+            return [perf[section][key]
+                    for section, key in self.CREATE_LOAD_COUNTERS]
+        except KeyError as e:
+            log.info(f"no counter {e} in the perf dump of mds.{name}")
+            return None
+
+    def _check_rank_daemon(self, rank, gid):
+        """
+        Return the MDSMap. Fail if the rank is failed or if a daemon other
+        than `gid` holds it. A rank other than rank 0 can have no daemon:
+        it is drained.
+        """
+        mdsmap = self._mdsmap()
+        allowed = (gid,) if rank == 0 else (gid, None)
+        self.assertNotIn(rank, mdsmap['failed'], f"rank {rank} daemon failed")
+        self.assertIn(self._rank_gid(rank, mdsmap), allowed,
+                      f"rank {rank} daemon failed")
+        return mdsmap
+
+    def _drain_under_create_load(self, rank, directory, moved, what):
+        """
+        Drain the rank while CREATE_LOAD_WORKERS client loops create new
+        empty files in `directory` of mount_a. Wait at most
+        CREATE_LOAD_MOVE_TIMEOUT seconds, while the load runs, until
+        moved(mdsmap, before, now) is true. `before` and `now` are the
+        values of CREATE_LOAD_COUNTERS of the daemon of the rank at the
+        drain and now, and `now` can be None. Then stop the load, and check
+        that it created at least CREATE_LOAD_MIN_FILES files. Return the
+        gid of the daemon of the rank.
+
+        The failure message gives `what` and the change of each counter.
+        The test reads counters only: a high debug level under this load
+        can fill the disk.
+        """
+        info = self.fs.get_rank(rank=rank)
+        name, gid = info['name'], info['gid']
+
+        # Nudge the dirty scatterlocks on each tick. This is not a debug
+        # level: it only makes the collision of a nudge and an export in
+        # the same tick more likely.
+        self._config_set('mds', 'mds_scatter_nudge_interval', '1')
+
+        # ": >" creates the file with no setattr, as touch(1) does. A loop
+        # that cannot create a file fails the process.
+        stop = "stop_load"
+        loader = self.mount_a.run_shell_payload(
+            "pids=; "
+            f"for w in $(seq 1 {self.CREATE_LOAD_WORKERS}); do "
+            f"(i=0; while ! test -f {stop} && "
+            f"[ $i -lt {self.CREATE_LOAD_FILES} ]; do "
+            f": > {directory}/f.$w.$i || exit 1; i=$((i+1)); "
+            f"sleep {self.CREATE_LOAD_SLEEP}; done) & "
+            "pids=\"$pids $!\"; done; "
+            "rc=0; for p in $pids; do wait $p || rc=1; done; exit $rc",
+            wait=False)
+        self._add_load(stop, loader)
+        done = False
+        message = None
+        try:
+            # Let the load make the locks of the directory dirty.
+            time.sleep(5)
+            before = self._load_counters(name)
+            self.assertIsNotNone(before, f"no perf dump of mds.{name}")
+            self._drain(rank)
+            start = time.time()
+            while time.time() < start + self.CREATE_LOAD_MOVE_TIMEOUT:
+                mdsmap = self._check_rank_daemon(rank, gid)
+                if moved(mdsmap, before, self._load_counters(name)):
+                    done = True
+                    break
+                time.sleep(1)
+            if done:
+                log.info(f"rank {rank}: {what} in "
+                         f"{time.time() - start:.1f} s under load")
+            else:
+                # Read the counters while the daemon is still up.
+                after = self._load_counters(name)
+                if after is None:
+                    changes = "no perf dump"
+                else:
+                    changes = ", ".join(
+                        f"{section}.{key} +{a - b}"
+                        for (section, key), a, b
+                        in zip(self.CREATE_LOAD_COUNTERS, after, before))
+                message = (f"rank {rank} did not {what} in "
+                           f"{self.CREATE_LOAD_MOVE_TIMEOUT} s under load: "
+                           f"{changes}")
+        finally:
+            self._end_loads()
+        self.assertTrue(done, message)
+        self.assertTrue(loader.finished, "the create load did not stop")
+        loader.wait()
+        files = int(self.mount_a.run_shell_payload(
+            f'ls {directory} | grep -c "^f\\." || true'
+        ).stdout.getvalue().strip())
+        log.info(f"the create load made {files} files")
+        self.assertGreaterEqual(files, self.CREATE_LOAD_MIN_FILES,
+                                "the create load did not run")
+        return gid
+
     # commands
 
     def _drain(self, rank, fs_name=None):
@@ -2795,6 +2930,33 @@ class TestDrain(DrainTestCase):
                            f"no drain of {cycles} made rank 0 keep a stray "
                            f"for the draining rank")
 
+    def test_drain_under_create_load(self):
+        """
+        Drain rank 1 while a client creates files all the time in the
+        directory of its last subtree. Rank 1 exports the subtree while the
+        load runs, and it is drained after the load ends.
+
+        The draining rank freezes the subtree for the export. A create gets
+        an early reply and keeps its auth pin until its journal write
+        commits. With no other log flush, that write starts with the log
+        flush of the next tick, so the freeze completes in that tick. The
+        scatter nudge of the same tick must not start a change of the
+        nestlock of the subtree root inode: Migrator::export_frozen() then
+        cannot get its locks and cancels the export. A create of a new file
+        makes no stray and needs no peer request, so the test depends on no
+        other log flush.
+        """
+        self._setup_ranks(2)
+        # A pin does not export an empty directory.
+        self.mount_a.run_shell_payload("mkdir d && : > d/keep")
+        self._pin("d", 1)
+
+        def exported(mdsmap, before, now):
+            return (self._is_drained(1, mdsmap) or
+                    (now is not None and now[0] > before[0]))
+        self._drain_under_create_load(1, "d", exported, "export /d")
+        self._wait_drained(1)
+
     def test_reclaim_with_held_drained_rank(self):
         """
         A libcephfs client that reclaims the state of an earlier client
@@ -3195,6 +3357,29 @@ class TestDrainRank0(DrainTestCase):
         self.assertEqual(mdsmap['drained'], [])
         self._wait_root_merged()
         self._check_root_entries(names)
+
+    def test_drain_under_create_load_in_root(self):
+        """
+        Drain rank 0 while a client creates files all the time in the root.
+        Rank 0 moves the dirfrags of the root to rank 1 while the load
+        runs, and it is drained after the load ends.
+
+        This test covers MDCache::drain_root_rank_pass() under a create
+        load. It is not a regression test of
+        Locker::defer_nudge_for_export(): it passed in 3 of 3 runs without
+        the call of that function. TestDrain.test_drain_under_create_load
+        is the regression test. All files stay below mds_bal_split_size,
+        so the root splits only for the drain.
+        """
+        self._setup_ranks(2)
+        gid0 = self._rank_gid(0)
+
+        def moved(mdsmap, before, now):
+            return self._root_frags(0) == []
+        self._drain_under_create_load(0, ".", moved,
+                                      "move the dirfrags of /")
+        self._wait_root_drained()
+        self._wait_rank0_drained(gid=gid0)
 
     def _check_rank0_active(self, gid):
         """
