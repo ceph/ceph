@@ -401,16 +401,17 @@ public:
   const bool check_special_bal_rank_mask(std::string val, bal_rank_mask_type_t type) const;
 
   /**
-   * Get a rank of `mask` that can take the metadata of a rank that stops:
-   * the rank is lower than max_mds and it is up:active. Return `prefer` if
-   * it fits. Else return the lowest rank that fits, or MDS_RANK_NONE if no
-   * rank fits.
+   * Get a rank of `mask` that can take the metadata of a rank that stops or
+   * drains: the rank is lower than max_mds, it is up:active, and it is not
+   * in the draining set or the drained set. Return `prefer` if it fits.
+   * Else return the lowest rank that fits, or MDS_RANK_NONE if no rank
+   * fits.
    */
   mds_rank_t get_active_import_rank(const max_mds_bitset_t& mask,
                                     mds_rank_t prefer) const {
     auto fits = [&](mds_rank_t r) {
       return r >= 0 && r < max_mds && r < MAX_MDS && mask.test(r) &&
-             is_active(r);
+             is_active(r) && !is_draining_or_drained(r);
     };
     if (fits(prefer)) {
       return prefer;
@@ -672,6 +673,20 @@ public:
    */
   bool is_draining_or_drained(mds_rank_t m) const {
     return is_drain_requested(m) || is_drained(m);
+  }
+  /**
+   * Get the lowest rank of `mask` that is lower than max_mds and that can
+   * take metadata: it does not drain and it is not drained. Return
+   * MDS_RANK_NONE if no rank fits. The rank does not have to be active:
+   * Migrator::export_dir() refuses an export to a rank that is not active.
+   */
+  mds_rank_t get_lowest_import_rank(const max_mds_bitset_t& mask) const {
+    for (mds_rank_t r = 0; r < max_mds && r < MAX_MDS; ++r) {
+      if (mask.test(r) && !is_draining_or_drained(r)) {
+        return r;
+      }
+    }
+    return MDS_RANK_NONE;
   }
 
   bool is_dne(mds_rank_t m) const      { return in.count(m) == 0; }

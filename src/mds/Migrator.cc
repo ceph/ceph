@@ -925,6 +925,15 @@ void Migrator::export_dir(CDir *dir, mds_rank_t dest)
   ceph_assert(dest != mds->get_nodeid());
    
   CDir* parent = dir->inode->get_projected_parent_dir();
+  const bool in_stray = parent && parent->inode->is_stray();
+  /* The dirfrag of an unlinked directory in a stray directory of dest can
+   * go to dest also when dest is in the draining set: dest holds the inode
+   * as a stray, the dirfrag has no head entry, and dest cannot purge the
+   * stray while this rank holds the dirfrag. A rank that leaves then does
+   * not wait for the end of the drain of dest.
+   */
+  const bool in_dest_stray = in_stray &&
+    parent->get_parent_dir()->ino() == MDS_INO_MDSDIR(dest);
   if (!mds->is_stopping() && !dir->is_exportable(dest) && dir->get_num_head_items() > 0) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": dir is export pinned" << dendl;
     return;
@@ -936,6 +945,9 @@ void Migrator::export_dir(CDir *dir, mds_rank_t dest)
     return;
   } else if (!mds->mdsmap->is_active(dest)) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": destination not active" << dendl;
+    return;
+  } else if (mds->mdsmap->is_draining_or_drained(dest) && !in_dest_stray) {
+    dout(7) << "Cannot export to mds." << dest << " " << *dir << ": destination is draining" << dendl;
     return;
   } else if (mds->is_cluster_degraded()) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": cluster degraded" << dendl;
@@ -954,8 +966,7 @@ void Migrator::export_dir(CDir *dir, mds_rank_t dest)
   } else if (dir->state_test(CDir::STATE_EXPORTING)) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": already exporting" << dendl;
     return;
-  } else if (parent && parent->inode->is_stray()
-             && parent->get_parent_dir()->ino() != MDS_INO_MDSDIR(dest)) {
+  } else if (in_stray && !in_dest_stray) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": in stray directory" << dendl;
     return;
   } else if (dir->inode->is_quiesced()) {
