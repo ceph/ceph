@@ -1,0 +1,12 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The lifecycle filters `ObjectSizeGreaterThan` and `ObjectSizeLessThan`
+          now check each object version by the size that `ListObjectVersions`
+          reports. Previously they used the stored size of an object that was
+          compressed or encrypted with AES-256-GCM, and could use the size of the
+          current version for a noncurrent `null` version, so a rule could expire
+          or keep the wrong versions. See
+          [issue 83179](https://tracker.ceph.com/issues/83179).
