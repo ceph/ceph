@@ -23,6 +23,8 @@
 
 #include <stdlib.h>
 
+#include <fmt/format.h>
+
 #include "common/Formatter.h"
 #include "common/errno.h"
 #include "common/ceph_argparse.h"
@@ -46,6 +48,7 @@
 
 #include "rebuild_mondb.h"
 #include "ceph_objectstore_tool.h"
+#include "osd_layout.h"
 #include "include/compat.h"
 #include "include/util.h"
 
@@ -4075,10 +4078,14 @@ int main(int argc, char **argv)
   bufferlist bl;
   auto ch = fs->open_collection(coll_t::meta());
   std::unique_ptr<OSDSuperblock> superblock;
+  const auto layout = OSDLayout::detect(fs.get());
+  if (debug) {
+    cerr << fmt::format("OSD layout: {}", layout.get_name()) << std::endl;
+  }
   if (!no_superblock) {
     superblock.reset(new OSDSuperblock);
     bufferlist::const_iterator p;
-    ret = fs->read(ch, OSD_SUPERBLOCK_GOBJECT, 0, 0, bl);
+    ret = fs->read(ch, layout.get_superblock_oid(), 0, 0, bl);
     if (ret < 0) {
       cerr << "Failure to read OSD superblock: " << cpp_strerror(ret) << std::endl;
       goto out;
@@ -4340,12 +4347,8 @@ int main(int argc, char **argv)
     if (ret < 0) {
       cerr << "Failed to read superblock " << cpp_strerror(ret) << std::endl;
     } else {
-      // OSD::write_superblock
       ObjectStore::Transaction t;
-      t.write(coll_t::meta(), OSD_SUPERBLOCK_GOBJECT, 0, bl.length(), bl);
-      std::map<std::string, ceph::buffer::list> attrs;
-      attrs.emplace(OSD_SUPERBLOCK_OMAP_KEY, bl);
-      t.omap_setkeys(coll_t::meta(), OSD_SUPERBLOCK_GOBJECT, attrs);
+      layout.write_superblock(t, bl);
       auto ch = fs.get()->open_collection(coll_t::meta());
       ret = fs.get()->queue_transaction(ch, std::move(t));
       if (ret < 0) {
