@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `PutObjectRetention` no longer refuses to change the retention mode of an
+          object version after its retention period has expired. Previously such a
+          request failed with `403` when it changed `COMPLIANCE` to `GOVERNANCE`, or
+          `GOVERNANCE` to `COMPLIANCE` without the governance bypass. See
+          [issue 82402](https://tracker.ceph.com/issues/82402).
