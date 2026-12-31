@@ -462,6 +462,46 @@ TEST_P(LibRadosIoPP, RmXattrPP) {
   ASSERT_EQ(-ENOENT, ioctx.rmxattr("foo_rmxattr", attr2));
 }
 
+TEST_P(LibRadosIoPP, OmapRmDNEPP) {
+  // removing omap keys from an object that does not exist fails and does
+  // not create the object
+  std::set<std::string> keys{"key1"};
+  ASSERT_EQ(-ENOENT, ioctx.omap_rm_keys("foo_omap_dne", keys));
+  {
+    ObjectWriteOperation op;
+    op.omap_rm_range("key0", "key9");
+    ASSERT_EQ(-ENOENT, ioctx.operate("foo_omap_dne", &op));
+  }
+  uint64_t size;
+  time_t mtime;
+  ASSERT_EQ(-ENOENT, ioctx.stat("foo_omap_dne", &size, &mtime));
+
+  // nor from a removed object
+  std::map<std::string, bufferlist> vals;
+  vals["key1"].append("value1");
+  vals["key2"].append("value2");
+  ASSERT_EQ(0, ioctx.omap_set("foo_omap_rm", vals));
+  ASSERT_EQ(0, ioctx.remove("foo_omap_rm"));
+  ASSERT_EQ(-ENOENT, ioctx.omap_rm_keys("foo_omap_rm", keys));
+  {
+    ObjectWriteOperation op;
+    op.omap_rm_range("key0", "key9");
+    ASSERT_EQ(-ENOENT, ioctx.operate("foo_omap_rm", &op));
+  }
+
+  // an earlier op of the same request that creates the object makes the
+  // removal work
+  {
+    ObjectWriteOperation op;
+    op.omap_set(vals);
+    op.omap_rm_keys(keys);
+    ASSERT_EQ(0, ioctx.operate("foo_omap_new", &op));
+  }
+  std::set<std::string> out;
+  ASSERT_EQ(0, ioctx.omap_get_keys2("foo_omap_new", "", 10, &out, nullptr));
+  ASSERT_EQ(std::set<std::string>{"key2"}, out);
+}
+
 TEST_P(LibRadosIoPP, XattrListPP) {
   char buf[128];
   char attr1[] = "attr1";

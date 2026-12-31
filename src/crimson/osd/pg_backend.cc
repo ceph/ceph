@@ -1729,12 +1729,17 @@ PGBackend::omap_set_header(
   return seastar::now();
 }
 
-PGBackend::interruptible_future<> PGBackend::omap_remove_range(
+PGBackend::omap_remove_iertr::future<>
+PGBackend::omap_remove_range(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
   object_stat_sum_t& delta_stats)
 {
+  if (!os.exists || os.oi.is_whiteout()) {
+    logger().debug("{}: {} DNE", __func__, os.oi.soid);
+    return crimson::ct_error::enoent::make();
+  }
   std::string key_begin, key_end;
   try {
     auto p = osd_op.indata.cbegin();
@@ -1746,14 +1751,19 @@ PGBackend::interruptible_future<> PGBackend::omap_remove_range(
   txn.omap_rmkeyrange(coll->get_cid(), ghobject_t{os.oi.soid}, key_begin, key_end);
   delta_stats.num_wr++;
   os.oi.clear_omap_digest();
-  return seastar::now();
+  return omap_remove_iertr::now();
 }
 
-PGBackend::interruptible_future<> PGBackend::omap_remove_key(
+PGBackend::omap_remove_iertr::future<>
+PGBackend::omap_remove_key(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn)
 {
+  if (!os.exists || os.oi.is_whiteout()) {
+    logger().debug("{}: {} DNE", __func__, os.oi.soid);
+    return crimson::ct_error::enoent::make();
+  }
   ceph::bufferlist to_rm_bl;
   try {
     auto p = osd_op.indata.cbegin();
@@ -1766,7 +1776,7 @@ PGBackend::interruptible_future<> PGBackend::omap_remove_key(
   // ctx->clean_regions.mark_omap_dirty();
   // ctx->delta_stats.num_wr++;
   os.oi.clear_omap_digest();
-  return seastar::now();
+  return omap_remove_iertr::now();
 }
 
 PGBackend::omap_clear_iertr::future<>
