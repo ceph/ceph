@@ -1,0 +1,15 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `UploadPartCopy` with `x-amz-copy-source-range` now returns `403`
+          (`InvalidObjectState`) when the source object was transitioned to a
+          cloud storage class and is not restored. Before, the request could
+          succeed and store an empty part. See
+          [issue 83193](https://tracker.ceph.com/issues/83193).
+        - |
+          `UploadPartCopy` without `x-amz-copy-source-range` no longer refuses a
+          temporarily restored object as the source. Before, the request
+          returned `403` (`InvalidObjectState`) even after the restore had
+          completed. See [issue 83193](https://tracker.ceph.com/issues/83193).
