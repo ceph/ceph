@@ -163,6 +163,29 @@ online and that your cluster is healthy by running the following command:
 
    ceph -s
 
+If the health warning ``FS_WITH_DRAINING_RANK`` occurs, clear each drain and
+wait until each rank is ``up:active`` before you start the upgrade (see
+:ref:`cephfs-drain`). This also applies to rank 0. While rank 0 drains or is
+drained, its MDS daemon is in ``up:draining``. A drain that you do not clear
+can stop the upgrade:
+
+- If ``fail_fs`` is ``false`` (the default), the upgrade runs ``ceph fs set
+  <fs_name> max_mds 1``. The Monitors refuse this command with ``EBUSY``
+  while rank 0 drains or is drained. They also refuse it while a rank other
+  than 0 drains or is drained and a higher rank must stop. The upgrade then
+  pauses with the health error ``UPGRADE_EXCEPTION``. Clear the drains with
+  ``ceph fs clear-drain <fs_name> <rank>``. Wait until each rank is
+  ``up:active``: a rank that still drains stays in ``up:draining`` until
+  its drain ends, and until then the Monitors refuse ``max_mds 1`` again.
+  Then resume the upgrade with ``ceph orch upgrade resume``.
+- If ``fail_fs`` is ``true``, the upgrade fails the file system and keeps
+  the drains. After it upgrades the MDS daemons, it makes the file system
+  joinable and waits until each rank in the ``in`` set is ``up:active``. A
+  drained rank other than 0 has no MDS daemon, and the MDS daemon of rank 0
+  stays in ``up:draining``. After 10 minutes, the upgrade pauses with the
+  health error ``UPGRADE_EXCEPTION``. Clear the drains, wait until each rank
+  is ``up:active``, and then resume the upgrade.
+
 To upgrade to a specific release, run a command of the following form:
 
 .. prompt:: bash #
