@@ -582,6 +582,164 @@ done
         self.mount_a.run_shell_payload(
             "test $(cat one1/f20) = 20 && test $(cat one2/f20) = 20")
 
+    def test_lookup_stopped_rank_no_up_rank(self):
+        """
+        That a lookup does not loop when the client chooses a stopped rank
+        from its replica map and no rank is up. The test shows the removal
+        of the stopped rank from the replica map. See
+        check_lookup_with_no_up_rank().
+        """
+        def stop_ranks():
+            self.fs.set_max_mds(1)
+            self.wait_until_true(
+                lambda: self.fs.get_mds_map()['in'] == [0], timeout=180)
+        check_lookup_with_no_up_rank(self, self.mount_a, stop_ranks)
+
+
+LOOKUP_SCRIPT = dedent("""
+    import os, sys, time
+    d, tmp = sys.argv[1], sys.argv[2]
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    open(os.path.join(tmp, "opened"), "w").close()
+    while not os.path.exists(os.path.join(tmp, "go")):
+        time.sleep(0.1)
+    try:
+        os.stat("absent", dir_fd=fd)
+    except FileNotFoundError:
+        pass
+    open(os.path.join(tmp, "done"), "w").close()
+    """)
+
+
+def client_replica_ranks(mount, ino):
+    """
+    Return the set of ranks in the replica map ("frag_repmap") of the client
+    for the directory ino.
+    """
+    ranks = set()
+    for entry in mount.admin_socket(['dump_cache'])['cache']:
+        if 'dir_hashed' in entry and int(entry['ino'], 16) == ino:
+            for frag in entry.get('dirfrags', []):
+                ranks.update(frag['repmap'])
+    return ranks
+
+
+def client_asok_answers(mount, timeout=30):
+    """
+    Return True if the admin socket of the client answers "status" in
+    timeout seconds. The command takes the client_lock.
+    """
+    p = mount.client_remote.run(
+        args=['timeout', str(timeout), 'sudo', mount._prefix + 'ceph',
+              '--admin-daemon', mount.find_admin_socket(), 'status'],
+        stdout=StringIO(), stderr=StringIO(), check_status=False)
+    return p.exitstatus == 0
+
+
+def check_lookup_with_no_up_rank(test, mount, stop_ranks):
+    """
+    That a lookup does not loop with the client_lock held when the client
+    chooses a rank that has stopped from its replica map and no rank is
+    up.
+
+    The replica map of a directory has the auth rank and the ranks with a
+    replica. Pin /repmap to rank 1 and /repmap/sub to rank 2: rank 1 keeps
+    a replica of the dirfrag of /repmap/sub, so a reply of rank 2 gives the
+    client the replica map {1, 2} with no rank that can come back. Then
+    stop_ranks() stops ranks 1 and 2, and "fs fail" leaves no rank up. A
+    lookup in /repmap/sub chooses rank 1 or 2 from the replica map. Before
+    the fix, the client then looped with no wait: it did not process the
+    next MDSMap, its admin socket did not answer, and the lookup did not
+    end.
+
+    The test shows the rule that removes a stopped rank from the replica
+    map. The client removes ranks 1 and 2, chooses rank 0 from the caps of
+    the directory, and waits for an MDSMap in which rank 0 is active. The
+    test does not reach the wait for a target rank that has stopped when
+    no rank is up (Client::make_request()).
+
+    The file system must have 3 active ranks. The test uses the admin
+    socket of ceph-fuse: it skips a mount that is not a FuseMount.
+
+    The test makes /repmap/sub after rank 1 gets /repmap. If rank 0 makes
+    /repmap/sub, rank 0 can keep a replica of its dirfrag after the export
+    of /repmap. Then the replica map has rank 0, which comes back.
+    """
+    if not isinstance(mount, FuseMount):
+        test.skipTest("the test uses the admin socket of ceph-fuse")
+    # An export pin moves only a directory with entries.
+    mount.run_shell_payload("mkdir repmap && touch repmap/keep")
+    mount.setfattr("repmap", "ceph.dir.pin", "1")
+    test._wait_subtrees([('/repmap', 1)], rank=1, path='/repmap')
+    # Rank 1 makes /repmap/sub, so rank 0 has no dirfrag of it to export.
+    mount.run_shell_payload("mkdir repmap/sub && touch repmap/sub/keep")
+    mount.setfattr("repmap/sub", "ceph.dir.pin", "2")
+    test._wait_subtrees([('/repmap', 1), ('/repmap/sub', 2)], rank=1,
+                        path='/repmap')
+    ino = mount.path_to_ino("repmap/sub")
+
+    # A reply of rank 2 gives the client the replicas that rank 2 lists for
+    # the dirfrag, and rank 2 itself.
+    def sub_replicas():
+        for s in test._get_subtrees(rank=2, path='/repmap/sub'):
+            if s['dir']['path'] == '/repmap/sub':
+                return set(s['dir']['auth_state']['replicas'])
+        return None
+    for _ in range(15):
+        replicas = sub_replicas()
+        if replicas == {'1'}:
+            break
+        time.sleep(2)
+    test.assertEqual(replicas, {'1'},
+                     "rank 2 must list only rank 1 as a replica of the "
+                     "dirfrag of /repmap/sub")
+
+    # A create goes to rank 2, the auth rank. Its reply has the replica map.
+    files = iter(range(1000))
+    def replica_map_filled():
+        mount.run_shell_payload(f"touch repmap/sub/f{next(files)}")
+        return client_replica_ranks(mount, ino) == {1, 2}
+    test.wait_until_true(replica_map_filled, timeout=60)
+
+    stop_ranks()
+    # The client changes the replica map only from a reply of the auth rank
+    # for the directory. No request went to the directory since the creates.
+    test.assertEqual(client_replica_ranks(mount, ino), {1, 2})
+
+    tmp = mount.client_remote.mkdtemp()
+    script = mount.client_remote.mktemp(data=LOOKUP_SCRIPT)
+    lookup = mount.run_shell_payload(f"python3 {script} repmap/sub {tmp}",
+                                     wait=False)
+
+    def marker(name):
+        p = mount.client_remote.run(args=['test', '-e', f"{tmp}/{name}"],
+                                    check_status=False)
+        return p.exitstatus == 0
+    test.wait_until_true(lambda: marker("opened"), timeout=30)
+
+    test.fs.fail()
+    test.wait_until_true(lambda: not test.fs.get_mds_map()['up'], timeout=60)
+    mount.client_remote.run(args=['touch', f"{tmp}/go"])
+
+    # The lookup waits for an MDSMap with an up rank. Meanwhile the client
+    # must process other work.
+    time.sleep(5)
+    test.assertFalse(lookup.finished)
+    test.assertTrue(client_asok_answers(mount),
+                    "the client admin socket does not answer")
+
+    test.fs.set_joinable(True)
+    def rank0_active():
+        mds_map = test.fs.get_mds_map()
+        return any(info['rank'] == 0 and info['state'] == 'up:active'
+                   for info in mds_map['info'].values())
+    test.wait_until_true(rank0_active, timeout=120)
+    test.wait_until_true(lambda: lookup.finished, timeout=60)
+    lookup.wait()
+    test.assertTrue(marker("done"))
+    test.assertTrue(client_asok_answers(mount))
+
+
 class TestEphemeralPins(CephFSTestCase):
     MDSS_REQUIRED = 3
     CLIENTS_REQUIRED = 1
