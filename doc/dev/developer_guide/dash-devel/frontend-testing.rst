@@ -8,6 +8,9 @@ Test the Frontend
    :description: Write and run Ceph Dashboard unit tests with Jest and end-to-end tests with Cypress.
    :ceph-page-type: reference
 
+Every change needs a test. Use a unit test wherever you can, because it is fast
+and precise. Add an end-to-end test when the change affects a whole workflow.
+
 Writing Unit Tests
 ------------------
 
@@ -40,7 +43,15 @@ Running Unit Tests
 ------------------
 
 Run ``npm run test`` to execute the unit tests via `Jest
-<https://jestjs.io/>`_.
+<https://jestjs.io/>`_. It keeps running and tests what you change.
+
+While you work, run only the files that you need::
+
+  $ npx jest src/app/ceph/pool
+
+If your computer gets slow, limit the number of workers::
+
+  $ npx jest --maxWorkers=3
 
 If you get errors on all tests, it could be because `Jest
 <https://jestjs.io/>`__ or something else was updated.
@@ -206,7 +217,7 @@ use the same directory no matter which command you use.
 Writing End-to-End Tests
 ------------------------
 
-The PagerHelper class
+The PageHelper class
 ~~~~~~~~~~~~~~~~~~~~~
 
 The ``PageHelper`` class is supposed to be used for general purpose code that
