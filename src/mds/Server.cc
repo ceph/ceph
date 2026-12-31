@@ -539,7 +539,7 @@ void Server::finish_reclaim_session(Session *session, const ref_t<MClientReclaim
 	    }
 	    auto epoch = mds->objecter->with_osdmap([](const OSDMap &map){ return map.get_epoch(); });
 	    reply->set_epoch(epoch);
-	    mds->send_message_client(reply, session);
+	    send_reclaim_reply(session, reply);
 	  });
     } else {
       send_reply = nullptr;
@@ -556,8 +556,32 @@ void Server::finish_reclaim_session(Session *session, const ref_t<MClientReclaim
       mds->evict_client(target->get_client().v, false, true, *css, send_reply);
     }
   } else if (reply) {
-    mds->send_message_client(reply, session);
+    send_reclaim_reply(session, reply);
   }
+}
+
+void Server::send_reclaim_reply(Session *session, const ref_t<MClientReclaimReply> &reply)
+{
+  auto delay = g_conf().get_val<double>("mds_inject_reclaim_reply_delay");
+  if (likely(delay <= 0)) {
+    mds->send_message_client(reply, session);
+    return;
+  }
+
+  // the session can close before the reply goes out: then drop the reply
+  dout(0) << __func__ << " delaying reclaim reply to " << session->info.inst
+	  << " by " << delay << "s (injected)" << dendl;
+  int64_t session_id = session->get_client().v;
+  mds->timer.add_event_after(delay, new LambdaContext([this, session_id, reply](int r) {
+	ceph_assert(ceph_mutex_is_locked_by_me(mds->mds_lock));
+	Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(session_id));
+	if (!session || (!session->is_open() && !session->is_stale())) {
+	  dout(0) << "send_reclaim_reply: session of client." << session_id
+		  << " is not open, dropping the delayed reclaim reply" << dendl;
+	  return;
+	}
+	mds->send_message_client(reply, session);
+      }));
 }
 
 void Server::handle_client_reclaim(const cref_t<MClientReclaim> &m)

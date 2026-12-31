@@ -188,6 +188,8 @@ public:
   Session *find_session_by_uuid(std::string_view uuid);
   void reclaim_session(Session *session, const cref_t<MClientReclaim> &m);
   void finish_reclaim_session(Session *session, const ref_t<MClientReclaimReply> &reply=nullptr);
+  // send the reply now, or after mds_inject_reclaim_reply_delay
+  void send_reclaim_reply(Session *session, const ref_t<MClientReclaimReply> &reply);
   void handle_client_reclaim(const cref_t<MClientReclaim> &m);
 
   void reconnect_clients(MDSContext *reconnect_done_);

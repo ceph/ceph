@@ -1686,6 +1686,18 @@ options:
   default: 0
   services:
   - mds
+- name: mds_inject_reclaim_reply_delay
+  type: float
+  level: dev
+  desc: delay (in seconds) the reply to a client session reclaim request
+  long_desc: Testing only. The MDS completes the reclaim but sends the reply
+    to the client only after this delay. If the session of the client is no
+    longer open after the delay, the MDS does not send the reply.
+  default: 0
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_inject_rename_forward
   type: bool
   level: dev
