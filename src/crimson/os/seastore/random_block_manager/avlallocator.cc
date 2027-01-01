@@ -27,6 +27,7 @@ void AvlAllocator::init(rbm_abs_addr addr, size_t size, size_t b_size)
   block_size = b_size;
   total_size = size;
   base_addr = addr;
+  alloc_cursor = base_addr;
 }
 
 void AvlAllocator::_remove_from_tree(rbm_abs_addr start, rbm_abs_addr size)
@@ -75,8 +76,56 @@ void AvlAllocator::_remove_from_tree(rbm_abs_addr start, rbm_abs_addr size)
   }
 }
 
+rbm_abs_addr AvlAllocator::find_next_fit(size_t size)
+{
+  // Limit the number of free extents examined by next-fit.
+  //
+  // An exhaustive next-fit search would make the best-fit fallback
+  // , since failure would already imply that no contiguous
+  // free extent can satisfy the request.
+  //
+  // Bounding the search allows us to favor physical locality while
+  // avoiding a linear scan of the entire address tree on fragmented
+  // devices. If the search fails, the caller can fall back to the
+  // size-ordered tree for an O(log n) best-fit lookup.
+  unsigned probes = 8;
+
+  const auto compare = extent_tree.key_comp();
+  auto rs = extent_tree.lower_bound(
+    extent_range_t{alloc_cursor, alloc_cursor + block_size},
+    compare);
+
+  // Search from the current allocation cursor.
+  for (; rs != extent_tree.end() && probes; ++rs, --probes) {
+    rbm_abs_addr offset = std::max(alloc_cursor, rs->start);
+
+    if (size <= rs->end - offset) {
+      return offset;
+    }
+  }
+
+  // Wrap around and search from the beginning.
+  for (rs = extent_tree.begin();
+       rs != extent_tree.end() &&
+       rs->start < alloc_cursor &&
+       probes;
+       ++rs, --probes) {
+    if (size <= rs->length()) {
+      return rs->start;
+    }
+  }
+
+  return get_end();
+}
+
 rbm_abs_addr AvlAllocator::find_block(size_t size)
 {
+  // Try next-fit first.
+  if (auto start = find_next_fit(size); start != get_end()) {
+    return start;
+  }
+
+  // Fall back to best-fit.
   const auto comp = extent_size_tree.key_comp();
   auto iter = extent_size_tree.lower_bound(
     extent_range_t{base_addr, base_addr + size}, comp);
@@ -94,19 +143,22 @@ extent_len_t AvlAllocator::find_block(
   size_t size,
   rbm_abs_addr &start)
 {
+  if (start != 0 &&
+     is_aligned(start, block_size) &&
+     is_free_extent(start, size)) {
+    return size;
+  }
+
+  // Try next-fit first.
+  if (auto pos = find_next_fit(size); pos != get_end()) {
+    start = pos;
+    return size;
+  }
+
   uint64_t max_size = 0;
   auto p = extent_size_tree.rbegin();
   if (p != extent_size_tree.rend()) {
     max_size = p->end - p->start;
-  }
-  const auto compare = extent_tree.key_comp();
-  auto rs = extent_tree.lower_bound(extent_range_t{start, size}, compare);
-  if (rs != extent_tree.end()) {
-    uint64_t offset = rs->start;
-    if (offset + size <= rs->end) {
-      start = offset;
-      return size;
-    }
   }
 
   assert(max_size);
@@ -115,6 +167,7 @@ extent_len_t AvlAllocator::find_block(
     return max_size;
   }
 
+  // Fall back to best-fit.
   const auto comp = extent_size_tree.key_comp();
   auto iter = extent_size_tree.lower_bound(
     extent_range_t{base_addr, base_addr + size}, comp);
@@ -193,6 +246,7 @@ std::optional<interval_set<rbm_abs_addr>> AvlAllocator::alloc_extent(
     rbm_abs_addr start = find_block(alloc_size);
     if (start != get_end()) {
       _remove_from_tree(start, alloc_size);
+      advance_cursor(start + alloc_size);
       DEBUG("allocate addr: {}, allocate size: {}, available size: {}",
 	start, alloc_size, available_size);
       result.insert(start, alloc_size);
@@ -219,7 +273,7 @@ std::optional<interval_set<rbm_abs_addr>> AvlAllocator::alloc_extent(
 }
 
 std::optional<interval_set<rbm_abs_addr>> AvlAllocator::alloc_extents(
-  size_t size, rbm_abs_addr hint)
+  size_t size, rbm_abs_addr hint, alloc_window_t window)
 {
   LOG_PREFIX(AvlAllocator::alloc_extents);
   if (available_size < size) {
@@ -233,13 +287,34 @@ std::optional<interval_set<rbm_abs_addr>> AvlAllocator::alloc_extents(
 
   interval_set<rbm_abs_addr> result;
 
+  if (hint == 0 && size <= max_alloc_size) {
+    const auto expected = window.expected_object_size;
+    const auto offset = window.logical_offset;
+    if (offset < expected && size <= expected - offset &&
+       is_aligned(expected, block_size) &&
+       is_aligned(offset, block_size)) {
+      const auto base = find_next_fit(expected);
+      if (base != get_end()) {
+        const auto start = base + offset;
+        _remove_from_tree(start, size);
+        result.insert(start, size);
+        advance_cursor(base + expected);
+      }
+    }
+  }
+
   auto try_to_alloc_block = [this, hint, &result, FNAME] (uint64_t alloc_size)
   {
-    rbm_abs_addr start = hint;
     while (alloc_size) {
+      const rbm_abs_addr target = result.empty() ? hint : 0;
+      rbm_abs_addr start = target;
       extent_len_t len = find_block(std::min(max_alloc_size, alloc_size), start);
       ceph_assert(len);
       _remove_from_tree(start, len);
+      // Preserve the cursor only if the entire request matches the hint
+      if (!target || start != target || len != alloc_size) {
+        advance_cursor(start + len);
+      }
       DEBUG("allocate addr: {}, allocate size: {}, available size: {}",
 	start, len, available_size);
       result.insert(start, len);
@@ -248,7 +323,9 @@ std::optional<interval_set<rbm_abs_addr>> AvlAllocator::alloc_extents(
     return 0;
   };
   
-  try_to_alloc_block(size);
+  if (result.empty()) {
+    try_to_alloc_block(size);
+  }
 
   assert(!result.empty());
   for (auto p : result) {

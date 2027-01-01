@@ -1961,7 +1961,7 @@ public:
   }
 
   std::list<alloc_paddr_result> alloc_paddrs(
-    extent_len_t length, paddr_t hint, rbm_window_t window = {}) {
+    extent_len_t length, paddr_t hint, alloc_window_t window = {}) {
     // TODO: implement allocation strategy (dirty metadata and multiple devices)
     auto rbs = rb_group->get_rb_managers();
     auto ret = rbs[0]->alloc_extents(length, hint, window);

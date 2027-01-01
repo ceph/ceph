@@ -61,13 +61,16 @@ paddr_t BlockRBManager::alloc_extent(size_t size)
 }
 
 BlockRBManager::allocate_ret_bare
-BlockRBManager::alloc_extents(size_t size, paddr_t hint)
+BlockRBManager::alloc_extents(size_t size, paddr_t hint, alloc_window_t window)
 {
   LOG_PREFIX(BlockRBManager::alloc_extents);
   assert(allocator);
-  rbm_abs_addr rbm_hint =
-    (hint == P_ADDR_NULL ? 0 : convert_paddr_to_abs_addr(hint));
-  auto alloc = allocator->alloc_extents(size, rbm_hint);
+  rbm_abs_addr rbm_hint = 0;
+  if (hint != P_ADDR_NULL) {
+    window = {};
+    rbm_hint = convert_paddr_to_abs_addr(hint);
+  }
+  auto alloc = allocator->alloc_extents(size, rbm_hint, window);
   if (!alloc) {
     return {};
   }

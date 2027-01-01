@@ -216,7 +216,7 @@ public:
   void reset_sibling_object_id() {
     sibling_object_id.reset();
   }
-  void set_alloc_hint(extent_len_t size) {
+  void set_alloc_hint(Transaction& t, extent_len_t size) {
     constexpr auto unit = laddr_t::UNIT_SIZE;
     if (!size || size % unit || size / unit > UINT16_MAX) {
       return;

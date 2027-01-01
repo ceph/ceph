@@ -65,7 +65,7 @@ public:
   std::optional<interval_set<rbm_abs_addr>> alloc_extent(
     size_t size) final;
   std::optional<interval_set<rbm_abs_addr>> alloc_extents(
-    size_t size, rbm_abs_addr hint) final;
+    size_t size, rbm_abs_addr hint, alloc_window_t window = {}) final;
 
   void free_extent(rbm_abs_addr addr, size_t size) final;
   void mark_extent_used(rbm_abs_addr addr, size_t size) final;
@@ -92,6 +92,7 @@ public:
     block_size = 0;
     available_size = 0;
     base_addr = 0;
+    alloc_cursor = 0;
   }
 
   uint64_t get_available_size() const final {
@@ -147,7 +148,12 @@ private:
 
   void _remove_from_tree(rbm_abs_addr start, rbm_abs_addr size);
   rbm_abs_addr find_block(size_t size);
+  rbm_abs_addr find_next_fit(size_t size);
   extent_len_t find_block(size_t size, rbm_abs_addr &start);
+  void advance_cursor(rbm_abs_addr end) {
+    ceph_assert(end <= get_end());
+    alloc_cursor = end == get_end() ? base_addr : end;
+  }
 
   using extent_tree_t = 
     boost::intrusive::avl_set<
@@ -173,6 +179,7 @@ private:
   uint64_t available_size = 0;
   uint64_t total_size = 0;
   uint64_t base_addr = 0;
+  rbm_abs_addr alloc_cursor = 0;
   uint64_t max_alloc_size = 4 << 20;
   bool detailed;
   interval_set<rbm_abs_addr> reserved_extent_tracker; 
