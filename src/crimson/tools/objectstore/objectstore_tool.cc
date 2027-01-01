@@ -3,6 +3,7 @@
 
 #include <boost/smart_ptr/intrusive_ptr.hpp>
 #include <fmt/format.h>
+#include <optional>
 #include <sstream>
 
 #include "common/hobject.h"
@@ -21,6 +22,50 @@ using crimson::os::FuturizedStore;
 namespace crimson {
 namespace tools {
 namespace kvstore {
+
+namespace {
+
+/// read the attribute 'name' of 'oid', and decode it as a T.
+/// Reports the failure and returns nullopt if there is no such attribute,
+/// or if it cannot be decoded.
+template <typename T>
+seastar::future<std::optional<T>> read_and_decode_attr(
+  FuturizedStore::Shard& shard,
+  FuturizedStore::Shard::CollectionRef coll,
+  ghobject_t oid,
+  std::string name)
+{
+  using maybe_bl_t = std::optional<ceph::bufferlist>;
+  auto attr_bl = co_await shard.get_attr(coll, oid, name).safe_then(
+    [](ceph::bufferlist&& bl) {
+      return maybe_bl_t{std::move(bl)};
+    },
+    FuturizedStore::Shard::get_attr_errorator::all_same_way(
+      [&oid, &name](const std::error_code& e) {
+        fmt::println(
+          std::cerr, "Failed to get attribute '{}' of {}: {}",
+          name, oid, e.message());
+        return maybe_bl_t{};
+      })
+  );
+  if (!attr_bl) {
+    co_return std::nullopt;
+  }
+
+  T decoded;
+  try {
+    auto bp = attr_bl->cbegin();
+    decode(decoded, bp);
+  } catch (const ceph::buffer::error& e) {
+    fmt::println(
+      std::cerr, "Failed to decode attribute '{}' of {}: {}",
+      name, oid, e.what());
+    co_return std::nullopt;
+  }
+  co_return decoded;
+}
+
+} // anonymous namespace
 
 seastar::future<> StoreTool::stop()
 {
@@ -592,8 +637,73 @@ seastar::future<bool> StoreTool::set_object_size(
       co_return false;
     }
 
+    if (oid.hobj.is_snapdir()) {
+      fmt::println(std::cerr, "Can't set the size of a snapdir");
+      co_return false;
+    }
+
+    auto& shard = store->get_sharded_store();
+    auto oi = co_await read_and_decode_attr<object_info_t>(
+      shard, coll, oid, OI_ATTR);
+    if (!oi) {
+      co_return false;
+    }
+
+    using maybe_size_t = std::optional<uint64_t>;
+    const auto stored_size = co_await shard.stat(coll, oid).safe_then(
+      [](struct stat st) {
+        return maybe_size_t{st.st_size};
+      },
+      FuturizedStore::Shard::stat_ertr::all_same_way(
+        [&oid](const std::error_code& e) {
+          fmt::println(std::cerr, "Failed to stat {}: {}", oid, e.message());
+          return maybe_size_t{};
+        })
+    );
+    if (!stored_size) {
+      co_return false;
+    }
+
+    // the size of a clone is also kept in the SnapSet of its head
+    ghobject_t head{oid};
+    head.hobj = oid.hobj.get_head();
+    std::optional<SnapSet> snapset;
+    if (oid.hobj.is_snap()) {
+      snapset = co_await read_and_decode_attr<SnapSet>(
+        shard, coll, head, SS_ATTR);
+      if (!snapset) {
+        co_return false;
+      }
+      if (!snapset->clone_size.contains(oid.hobj.snap)) {
+        fmt::println(
+          std::cerr, "SnapSet is missing clone_size for snap {}",
+          oid.hobj.snap);
+        co_return false;
+      }
+    }
+
+    if (*stored_size == size && oi->size == size &&
+        (!snapset || snapset->clone_size.at(oid.hobj.snap) == size)) {
+      fmt::println(std::cout, "Size of object is already {}", size);
+      co_return true;
+    }
+
     ceph::os::Transaction txn;
-    txn.truncate(cid, oid, size);
+    if (*stored_size != size) {
+      txn.truncate(cid, oid, size);
+      // the digest does not match the modified data
+      oi->clear_data_digest();
+    }
+    oi->size = size;
+    ceph::bufferlist oi_bl;
+    encode(*oi, oi_bl, -1);  // using full features
+    txn.setattr(cid, oid, OI_ATTR, oi_bl);
+    if (snapset) {
+      snapset->clone_size[oid.hobj.snap] = size;
+      ceph::bufferlist ss_bl;
+      encode(*snapset, ss_bl);
+      txn.setattr(cid, head, SS_ATTR, ss_bl);
+    }
 
     co_await store->get_sharded_store().do_transaction(coll, std::move(txn));
     co_await store->get_sharded_store().flush(coll);
@@ -618,8 +728,18 @@ seastar::future<bool> StoreTool::clear_data_digest(
       co_return false;
     }
 
+    // the digest is a field of the object info
+    auto oi = co_await read_and_decode_attr<object_info_t>(
+      store->get_sharded_store(), coll, oid, OI_ATTR);
+    if (!oi) {
+      co_return false;
+    }
+    oi->clear_data_digest();
+
+    ceph::bufferlist oi_bl;
+    encode(*oi, oi_bl, -1);  // using full features
     ceph::os::Transaction txn;
-    txn.rmattr(cid, oid, "data_digest");
+    txn.setattr(cid, oid, OI_ATTR, oi_bl);
 
     co_await store->get_sharded_store().do_transaction(coll, std::move(txn));
     co_await store->get_sharded_store().flush(coll);
