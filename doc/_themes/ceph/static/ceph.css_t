@@ -197,3 +197,9 @@ html.writer-html5 .rst-content table.docutils th,
 div[class*="highlight-"] {
   margin-bottom: 12px;
 }
+
+@media screen and (max-width: 768px) {
+  .wy-nav-content {
+    min-width: 0;
+  }
+}
