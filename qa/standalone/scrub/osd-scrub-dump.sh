@@ -399,8 +399,6 @@ function corrupt_and_measure()
   local extr_dbg=2 # note: 3 and above leaves some temp files around
   # must not do that: set -o nounset
   standard_scrub_wpq_cluster "$dir" alargs 0 || return 1
-  orig_osd_args=" ${alargs['osd_args']}"
-  orig_osd_args=" $(echo $orig_osd_args)"
 
   local poolid=${alargs['pool_id']}
   local poolname=${alargs['pool_name']}
@@ -493,11 +491,9 @@ function corrupt_and_measure()
     modify_obs_of_an_osd "$dir" "$osd" "${repl_objs_to_corrupt[$osd]}" \
                         obj_to_pgid ${alargs['manipulations']} || return 1
   done
-  echo "osd args:"
-  echo "\t$ceph_osd_args"
-  echo "\tsaved: $orig_osd_args"
+  # the OSDs are restarted with the arguments they were created with
   for ((osd=0; osd<OSDS; osd++)); do
-    activate_osd "$dir" "$osd" $orig_osd_args || return 1
+    activate_osd "$dir" "$osd" || return 1
   done
 
   sleep 6

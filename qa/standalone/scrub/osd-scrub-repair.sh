@@ -515,9 +515,8 @@ function TEST_auto_repair_bluestore_basic() {
     rados --pool $poolname put SOMETHING $dir/ORIGINAL || return 1
 
     # Remove the object from one shard physically
-    # Restarted osd get $ceph_osd_args passed
+    # The OSD is restarted with the arguments it was created with
     objectstore_tool $dir $(get_not_primary $poolname SOMETHING) SOMETHING remove || return 1
-    ceph tell osd.* config set osd_scrub_auto_repair true
 
     local pgid=$(get_pg $poolname SOMETHING)
     local primary=$(get_primary $poolname SOMETHING)
@@ -726,8 +725,6 @@ function TEST_repair_failed_list_inconsistent() {
     )
     standard_scrub_cluster $dir cluster_conf || return 1
     local poolname=${cluster_conf['pool_name']}
-    # the OSDs restarted by objectstore_tool are passed $ceph_osd_args
-    local ceph_osd_args=${cluster_conf['osd_args']}
 
     local payload=ABCDEF
     echo $payload > $dir/ORIGINAL
