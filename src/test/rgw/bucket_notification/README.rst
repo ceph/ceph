@@ -89,6 +89,46 @@ rejects the combination of ``--standalone`` with an explicit
 ``controller.quorum.voters``.
 
 --------------------
+Kafka Failover Tests
+--------------------
+
+The ``kafka_failover`` tests require a 3-broker Kafka cluster (ports
+``9091-9093``) so one broker can be killed and restarted mid-test.
+Using containers (``podman`` or ``docker``):
+
+1. Start 3 KRaft broker containers named ``kafka-failover-broker-1..3``::
+
+        HOST_IP=$(python3 -c "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect(('10.255.255.255',1)); print(s.getsockname()[0]); s.close()")
+        CLUSTER_ID="MkU3OEVBNTcwNTJENDM2Qk"
+        for i in 1 2 3; do
+          podman run -d --name kafka-failover-broker-$i --network host \
+            -e KAFKA_NODE_ID=$i \
+            -e KAFKA_PROCESS_ROLES=broker,controller \
+            -e KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:909$i,CONTROLLER://0.0.0.0:909$((i+6)) \
+            -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://$HOST_IP:909$i \
+            -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+            -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT \
+            -e KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT \
+            -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9097,2@localhost:9098,3@localhost:9099 \
+            -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=3 \
+            -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=3 \
+            -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=2 \
+            -e CLUSTER_ID=$CLUSTER_ID \
+            docker.io/apache/kafka:4.1.0
+        done
+
+   (Replace ``podman`` with ``docker`` if using Docker.)
+
+2. Run the failover tests after starting ``vstart.sh``::
+
+        KAFKA_BROKER_IDS=1,2,3 BNTESTS_CONF=bntests.conf python -m pytest -s /path/to/ceph/src/test/rgw/bucket_notification/test_bn.py -v -m 'kafka_failover'
+
+   Set ``KAFKA_CONTAINER_ENGINE=docker`` if using Docker (auto-detects
+   ``podman`` first by default). Clean up afterwards with
+   ``podman rm -f kafka-failover-broker-{1,2,3}`` (or
+   ``docker rm -f kafka-failover-broker-{1,2,3}`` if using Docker).
+
+--------------------
 Kafka Security Tests
 --------------------
 

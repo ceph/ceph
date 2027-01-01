@@ -527,7 +527,7 @@ def _kafka_cert_dir():
 
 class KafkaReceiver(object):
     """class for receiving and storing messages on a topic from the kafka broker"""
-    def __init__(self, topic_name, security_type, kafka_server, mechanism='PLAIN'):
+    def __init__(self, topic_name, security_type, kafka_server, mechanism='PLAIN', replication_factor=1):
         from kafka import KafkaConsumer
         from kafka.admin import KafkaAdminClient, NewTopic
         from kafka.errors import TopicAlreadyExistsError
@@ -597,7 +597,16 @@ class KafkaReceiver(object):
                 admin_client = KafkaAdminClient(
                         request_timeout_ms=16000,
                         **base_config)
-                topic = NewTopic(name=topic_name, num_partitions=1, replication_factor=1)
+                topic_configs = {}
+                if replication_factor >= 2:
+                    min_isr = max(1, replication_factor - 1)
+                    topic_configs['min.insync.replicas'] = str(min_isr)
+                topic = NewTopic(
+                    name=topic_name,
+                    num_partitions=1,
+                    replication_factor=replication_factor,
+                    topic_configs=topic_configs if topic_configs else None,
+                )
                 admin_client.create_topics([topic])
                 log.info('Kafka admin created topic: %s on broker/s: %s', topic_name, endpoint)
                 break
@@ -631,7 +640,7 @@ class KafkaReceiver(object):
                 break
             except Exception as error:
                 remaining_retries -= 1
-                log.warning('Kafka consumer failed to connect to broker/s: %s. for topic: %. remaining reties: %d. error: %s',
+                log.warning('Kafka consumer failed to connect to broker/s: %s. for topic: %s. remaining retries: %d. error: %s',
                             endpoint, topic_name,  remaining_retries, str(error))
                 time.sleep(1)
 
@@ -643,6 +652,25 @@ class KafkaReceiver(object):
         self.topic = topic_name
         self.stop = False
         self.producer_config = base_config
+        self._consumer_config = consumer_config
+        self.last_offset = None
+        self._reconnect_brokers = None
+        self._reconnect_done = threading.Event()
+        self._reconnect_error = None
+
+    def reconnect(self, bootstrap_servers, timeout=60):
+        """request the receiver thread to reconnect its consumer to surviving brokers"""
+        self._reconnect_error = None
+        self._reconnect_done.clear()
+        self._reconnect_brokers = bootstrap_servers
+        if not self._reconnect_done.wait(timeout):
+            raise RuntimeError(
+                'timed out waiting for receiver on topic {} to reconnect to {}'.format(
+                    self.topic, bootstrap_servers
+                )
+            )
+        if self._reconnect_error is not None:
+            raise self._reconnect_error
 
     def verify_s3_events(self, keys, exact_match=False, deletions=False, expected_sizes={}, etags=[]):
         """verify stored records agains a list of keys"""
@@ -659,12 +687,48 @@ class KafkaReceiver(object):
 
 def kafka_receiver_thread_runner(receiver):
     """main thread function for the kafka receiver"""
+    from kafka import KafkaConsumer, TopicPartition
     try:
         log.info('Kafka receiver for topic: %s started', receiver.topic)
         receiver.status = 'running'
         while not receiver.stop:
-            for msg in receiver.consumer:
-                receiver.events.append(json.loads(msg.value))
+            if receiver._reconnect_brokers is not None:
+                brokers = receiver._reconnect_brokers
+                receiver._reconnect_brokers = None
+                try:
+                    try:
+                        receiver.consumer.close()
+                    except Exception:
+                        pass
+                    cfg = dict(receiver._consumer_config)
+                    cfg['bootstrap_servers'] = brokers
+                    consumer = KafkaConsumer(**cfg)
+                    tp = TopicPartition(receiver.topic, 0)
+                    consumer.assign([tp])
+                    if receiver.last_offset is not None:
+                        consumer.seek(tp, receiver.last_offset + 1)
+                    else:
+                        consumer.seek_to_beginning(tp)
+                    receiver.consumer = consumer
+                except Exception as error:
+                    receiver._reconnect_error = error
+                    raise
+                finally:
+                    receiver._reconnect_done.set()
+            try:
+                for msg in receiver.consumer:
+                    receiver.last_offset = msg.offset
+                    receiver.events.append(json.loads(msg.value))
+                    if receiver._reconnect_brokers is not None:
+                        break
+            except Exception as error:
+                if receiver.stop:
+                    break
+                log.warning(
+                    'Kafka receiver for topic: %s consumer error: %s',
+                    receiver.topic,
+                    error,
+                )
             time.sleep(0.1)
         log.info('Kafka receiver for topic: %s ended', receiver.topic)
     except Exception as error:
@@ -672,9 +736,21 @@ def kafka_receiver_thread_runner(receiver):
     receiver.status = 'ended'
 
 
-def create_kafka_receiver_thread(topic, security_type='PLAINTEXT', kafka_brokers=None, mechanism='PLAIN'):
+def create_kafka_receiver_thread(
+    topic,
+    security_type='PLAINTEXT',
+    kafka_brokers=None,
+    mechanism='PLAIN',
+    replication_factor=1,
+):
     """create kafka receiver and thread"""
-    receiver = KafkaReceiver(topic, security_type, kafka_server=kafka_brokers, mechanism=mechanism)
+    receiver = KafkaReceiver(
+        topic,
+        security_type,
+        kafka_server=kafka_brokers,
+        mechanism=mechanism,
+        replication_factor=replication_factor,
+    )
     task = threading.Thread(target=kafka_receiver_thread_runner, args=(receiver,))
     task.daemon = True
     return task, receiver
@@ -709,6 +785,178 @@ def verify_kafka_receiver(receiver):
     assert len(events) == 1
     assert 'test' in events[0]
     log.info('Kafka receiver on topic: %s tested ok', receiver.topic)
+
+
+def _get_container_engine():
+    engine = os.environ.get('KAFKA_CONTAINER_ENGINE')
+    if engine:
+        return engine
+    for candidate in ('podman', 'docker'):
+        res = subprocess.run(['which', candidate], capture_output=True, text=True)
+        if res.returncode == 0:
+            return candidate
+    raise RuntimeError('Neither podman nor docker found; set KAFKA_CONTAINER_ENGINE')
+
+
+def _container_name(broker_id):
+    prefix = os.environ.get('KAFKA_CONTAINER_PREFIX', 'kafka-failover-broker-')
+    return '{}{}'.format(prefix, broker_id)
+
+
+def kill_broker_hard(broker_id):
+    """SIGKILL a broker container, simulating an ungraceful crash"""
+    engine = _get_container_engine()
+    cname = _container_name(broker_id)
+    log.info('Hard-killing broker %d container %s (%s)', broker_id, cname, engine)
+    subprocess.run([engine, 'kill', '-s', '9', cname], check=True, timeout=15)
+    time.sleep(1)
+
+
+def start_broker(broker_id, wait_secs=5):
+    """restart a previously-stopped broker container"""
+    engine = _get_container_engine()
+    cname = _container_name(broker_id)
+    log.info('Starting broker %d container %s (%s)', broker_id, cname, engine)
+    subprocess.run([engine, 'start', cname], check=True, timeout=30)
+    time.sleep(wait_secs)
+
+
+def _describe_topic(bootstrap_servers, topic):
+    """run kafka-topics.sh --describe inside a running broker container"""
+    engine = _get_container_engine()
+    broker_ids_str = os.environ.get('KAFKA_BROKER_IDS', '1,2,3')
+    running_cname = None
+    for bid in broker_ids_str.split(','):
+        cname = _container_name(bid.strip())
+        res = subprocess.run(
+            [engine, 'inspect', '-f', '{{.State.Running}}', cname],
+            capture_output=True, text=True, timeout=10,
+        )
+        if res.returncode == 0 and res.stdout.strip() == 'true':
+            running_cname = cname
+            break
+
+    if not running_cname:
+        raise RuntimeError('no running broker container found to query topic {}'.format(topic))
+
+    cmd = [
+        engine, 'exec', running_cname,
+        '/opt/kafka/bin/kafka-topics.sh',
+        '--describe', '--topic', topic,
+        '--bootstrap-server', bootstrap_servers,
+    ]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=True).stdout
+
+
+def get_partition_leader(bootstrap_servers, topic, partition=0):
+    """query the current leader broker id for a topic-partition via kafka-topics.sh"""
+    output = _describe_topic(bootstrap_servers, topic)
+    for line in output.splitlines():
+        if 'Partition: {}'.format(partition) in line and 'Leader:' in line:
+            for token in line.split():
+                if token.startswith('Leader:'):
+                    return int(line.split('Leader:')[1].split()[0])
+    raise RuntimeError(
+        'could not determine leader for topic {} partition {}. output: {}'.format(
+            topic, partition, output
+        )
+    )
+
+
+def get_partition_isr(bootstrap_servers, topic, partition=0):
+    """query the current ISR broker ids for a topic-partition via kafka-topics.sh"""
+    output = _describe_topic(bootstrap_servers, topic)
+    for line in output.splitlines():
+        if 'Partition: {}'.format(partition) in line and 'Isr:' in line:
+            isr_part = line.split('Isr:')[1].split()[0]
+            return {int(x) for x in isr_part.split(',') if x}
+    raise RuntimeError(
+        'could not determine ISR for topic {} partition {}. output: {}'.format(
+            topic, partition, output
+        )
+    )
+
+
+def wait_for_isr(bootstrap_servers, topic, expected_brokers, partition=0, timeout=90):
+    """poll until all expected brokers are in the topic-partition ISR"""
+    expected = set(expected_brokers)
+    deadline = time.time() + timeout
+    last_isr = set()
+    while time.time() < deadline:
+        try:
+            last_isr = get_partition_isr(bootstrap_servers, topic, partition=partition)
+            if expected.issubset(last_isr):
+                log.info('topic %s ISR recovered: %s', topic, sorted(last_isr))
+                return last_isr
+        except (subprocess.SubprocessError, RuntimeError, ValueError):
+            pass
+        time.sleep(1)
+    raise RuntimeError(
+        'timed out waiting for brokers {} in ISR for topic {} (last ISR: {})'.format(
+            sorted(expected), topic, sorted(last_isr)
+        )
+    )
+
+
+def wait_for_isr_removal(bootstrap_servers, topic, broker_id, partition=0, timeout=90):
+    """poll until a broker has left the topic-partition ISR"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if broker_id not in get_partition_isr(bootstrap_servers, topic, partition=partition):
+                return
+        except (subprocess.SubprocessError, RuntimeError, ValueError):
+            pass
+        time.sleep(1)
+    raise RuntimeError('broker {} still in ISR for topic {}'.format(broker_id, topic))
+
+
+def wait_for_new_leader(bootstrap_servers, topic, old_leader, partition=0, timeout=90):
+    """poll until a different broker is elected leader for the topic-partition"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            leader = get_partition_leader(bootstrap_servers, topic, partition=partition)
+            if leader != old_leader and leader != -1:
+                log.info('topic %s elected new leader: broker %d', topic, leader)
+                return leader
+        except (subprocess.SubprocessError, RuntimeError, ValueError):
+            pass
+        time.sleep(1)
+    raise RuntimeError(
+        'timed out waiting for new leader for topic {} (old leader: {})'.format(topic, old_leader)
+    )
+
+
+def wait_for_events(receiver, expected_count, timeout=30):
+    """poll until receiver has collected at least expected_count events or timeout"""
+    deadline = time.time() + timeout
+    while len(receiver.events) < expected_count and time.time() < deadline:
+        time.sleep(1)
+    assert len(receiver.events) >= expected_count, (
+        'timed out waiting for {} events on topic {}, got {}'.format(
+            expected_count, receiver.topic, len(receiver.events)
+        )
+    )
+
+
+def wait_for_object_events(receiver, expected_keys, timeout=120):
+    """poll until every expected key has at least one ObjectCreated event"""
+    deadline = time.time() + timeout
+    missing = set(expected_keys)
+    while missing and time.time() < deadline:
+        seen = {
+            r['s3']['object']['key']
+            for event in list(receiver.events)
+            for r in event.get('Records', [])
+            if r.get('eventName', '').startswith('ObjectCreated')
+        }
+        missing -= seen
+        if missing:
+            time.sleep(1)
+    assert not missing, '{} events missing: {}'.format(
+        len(missing), sorted(missing)[:20]
+    )
 
 
 def connection(no_retries=False):
@@ -1519,7 +1767,7 @@ def test_notification_errors():
     conn.delete_bucket(bucket_name)
 
 
-def notification(endpoint_type, conn, account=None, cloudevents=False, kafka_brokers=None):
+def notification(endpoint_type, conn, account=None, cloudevents=False, kafka_brokers=None, replication_factor=1):
     """ test pushinging notification """
     zonegroup = get_config_zonegroup()
     # create bucket
@@ -1577,7 +1825,7 @@ def notification(endpoint_type, conn, account=None, cloudevents=False, kafka_bro
         default_kafka_server_and_port = default_kafka_server + ':9092'
         if kafka_brokers is not None:
             kafka_brokers = kafka_brokers + ',' + default_kafka_server_and_port
-        task, receiver = create_kafka_receiver_thread(topic_name, kafka_brokers=kafka_brokers)
+        task, receiver = create_kafka_receiver_thread(topic_name, kafka_brokers=kafka_brokers, replication_factor=replication_factor)
         task.start()
         verify_kafka_receiver(receiver)
         endpoint_address = 'kafka://' + default_kafka_server_and_port
@@ -1804,14 +2052,447 @@ def test_notification_kafka():
 def test_notification_kafka_multiple_brokers_override():
     """ test pushing kafka notification """
     conn = connection()
-    notification('kafka', conn, kafka_brokers='{host}:9091,{host}:9092'.format(host=default_kafka_server))
+    notification('kafka', conn, kafka_brokers='{host}:9091,{host}:9092'.format(host=default_kafka_server), replication_factor=1)
 
 
 @pytest.mark.kafka_failover
 def test_notification_kafka_multiple_brokers_append():
     """ test pushing kafka notification """
     conn = connection()
-    notification('kafka', conn, kafka_brokers='{host}:9091'.format(host=default_kafka_server))
+    notification('kafka', conn, kafka_brokers='{host}:9091'.format(host=default_kafka_server), replication_factor=1)
+
+
+def _cleanup_kafka_failover(
+    conn,
+    bucket_name,
+    bucket,
+    topic_conf,
+    s3_notification_conf,
+    receiver,
+    task,
+    killed_broker,
+    all_brokers=None,
+    topic_name=None,
+    broker_ids=None,
+):
+    steps = []
+    if killed_broker is not None:
+        def _restart_broker():
+            start_broker(killed_broker, wait_secs=10)
+            if all_brokers and topic_name and broker_ids:
+                wait_for_isr(all_brokers, topic_name, broker_ids, timeout=90)
+        steps.append(('restart broker {}'.format(killed_broker), _restart_broker))
+    if s3_notification_conf is not None:
+        steps.append(('delete notification config', s3_notification_conf.del_config))
+    if topic_conf is not None:
+        steps.append(('delete topic config', topic_conf.del_config))
+    if bucket is not None:
+        def _delete_bucket():
+            if list(bucket.list()):
+                delete_all_objects(conn, bucket_name)
+            conn.delete_bucket(bucket_name)
+        steps.append(('delete bucket {}'.format(bucket_name), _delete_bucket))
+    if receiver is not None and task is not None:
+        steps.append(('close kafka receiver', lambda: receiver.close(task)))
+    for label, fn in steps:
+        try:
+            fn()
+        except Exception as err:
+            log.warning('cleanup failed during %s: %s', label, err)
+
+
+@pytest.mark.kafka_failover
+def test_kafka_broker_failover():
+    """ test notification delivery after the partition leader is killed """
+    broker_ids_str = os.environ.get('KAFKA_BROKER_IDS', '')
+    if not broker_ids_str:
+        pytest.skip('KAFKA_BROKER_IDS not set; need multi-broker kafka cluster')
+    broker_ids = [int(x) for x in broker_ids_str.split(',')]
+    if len(broker_ids) < 2:
+        pytest.skip('need at least 2 brokers for failover test, got {}'.format(len(broker_ids)))
+
+    host = default_kafka_server
+    all_brokers = ','.join(
+        '{h}:{p}'.format(h=host, p=9090 + bid) for bid in broker_ids
+    )
+    replication_factor = min(3, len(broker_ids))
+
+    conn = connection()
+    zonegroup = get_config_zonegroup()
+    bucket_name = gen_bucket_name()
+    topic_name = bucket_name + TOPIC_SUFFIX
+
+    bucket = None
+    task = None
+    receiver = None
+    topic_conf = None
+    s3_notification_conf = None
+    killed_broker = None
+    try:
+        bucket = conn.create_bucket(bucket_name)
+
+        task, receiver = create_kafka_receiver_thread(
+            topic_name, kafka_brokers=all_brokers, replication_factor=replication_factor)
+        task.start()
+        verify_kafka_receiver(receiver)
+
+        endpoint_address = 'kafka://{h}:{p}'.format(h=host, p=9090 + broker_ids[0])
+        endpoint_args = (
+            'push-endpoint=' + endpoint_address
+            + '&kafka-ack-level=broker'
+            + '&kafka-brokers=' + all_brokers
+        )
+        topic_conf = PSTopicS3(conn, topic_name, zonegroup, endpoint_args=endpoint_args)
+        topic_arn = topic_conf.set_config()
+        notification_name = bucket_name + NOTIFICATION_SUFFIX
+        topic_conf_list = [{'Id': notification_name,
+                            'TopicArn': topic_arn,
+                            'Events': []}]
+        s3_notification_conf = PSNotificationS3(conn, bucket_name, topic_conf_list)
+        response, status = s3_notification_conf.set_config()
+        assert 200 <= status < 300
+
+        num_before = 10
+        client_threads = []
+        objects_size = {}
+        etags = []
+        for i in range(num_before):
+            content = str(os.urandom(1024))
+            etag = hashlib.md5(content.encode()).hexdigest()
+            etags.append(etag)
+            key = bucket.new_key('before-' + str(i))
+            objects_size[key.name] = len(content)
+            thr = threading.Thread(target=set_contents_from_string, args=(key, content,))
+            thr.start()
+            client_threads.append(thr)
+        [thr.join() for thr in client_threads]
+
+        wait_for_events(receiver, num_before, timeout=20)
+        keys_before = list(bucket.list())
+        assert len(keys_before) == num_before, (
+            'expected {} objects before kill, found {}'.format(num_before, len(keys_before))
+        )
+        receiver.verify_s3_events(keys_before, exact_match=True, deletions=False,
+                                  expected_sizes=objects_size, etags=etags)
+
+        leader_id = get_partition_leader(all_brokers, topic_name)
+        log.info('topic %s partition leader is broker %d – killing it', topic_name, leader_id)
+        killed_broker = leader_id
+        kill_broker_hard(leader_id)
+        surviving = ','.join(
+            '{h}:{p}'.format(h=host, p=9090 + bid)
+            for bid in broker_ids if bid != leader_id
+        )
+        wait_for_new_leader(surviving, topic_name, leader_id, timeout=90)
+        receiver.reconnect(surviving, timeout=60)
+
+        num_after = 10
+        client_threads = []
+        for i in range(num_after):
+            content = str(os.urandom(1024))
+            etag = hashlib.md5(content.encode()).hexdigest()
+            etags.append(etag)
+            key = bucket.new_key('after-' + str(i))
+            objects_size[key.name] = len(content)
+            thr = threading.Thread(target=set_contents_from_string, args=(key, content,))
+            thr.start()
+            client_threads.append(thr)
+        [thr.join() for thr in client_threads]
+
+        log.info('waiting for notifications (broker %d is down)...', leader_id)
+        wait_for_events(receiver, num_after, timeout=30)
+
+        keys_after = [k for k in bucket.list() if k.name.startswith('after-')]
+        assert len(keys_after) == num_after, (
+            'expected {} objects after kill, found {}'.format(num_after, len(keys_after))
+        )
+        receiver.verify_s3_events(keys_after, exact_match=True, deletions=False,
+                                  expected_sizes=objects_size, etags=etags[num_before:])
+
+        log.info('restarting broker %d', leader_id)
+        start_broker(leader_id, wait_secs=10)
+        killed_broker = None
+        wait_for_isr(all_brokers, topic_name, broker_ids, timeout=90)
+
+        client_threads = []
+        all_keys = list(bucket.list())
+        for key in all_keys:
+            thr = threading.Thread(target=key.delete, args=())
+            thr.start()
+            client_threads.append(thr)
+        [thr.join() for thr in client_threads]
+
+        wait_for_events(receiver, len(all_keys), timeout=30)
+        receiver.verify_s3_events(all_keys, exact_match=True, deletions=True,
+                                  expected_sizes=objects_size, etags=etags)
+    finally:
+        _cleanup_kafka_failover(
+            conn,
+            bucket_name,
+            bucket,
+            topic_conf,
+            s3_notification_conf,
+            receiver,
+            task,
+            killed_broker,
+            all_brokers=all_brokers,
+            topic_name=topic_name,
+            broker_ids=broker_ids,
+        )
+
+
+@pytest.mark.kafka_failover
+def test_kafka_broker_failover_and_recovery():
+    """ test notification delivery after a non-leader broker is killed and restarted """
+    broker_ids_str = os.environ.get('KAFKA_BROKER_IDS', '')
+    if not broker_ids_str:
+        pytest.skip('KAFKA_BROKER_IDS not set; need multi-broker kafka cluster')
+    broker_ids = [int(x) for x in broker_ids_str.split(',')]
+    if len(broker_ids) < 2:
+        pytest.skip('need at least 2 brokers for failover test, got {}'.format(len(broker_ids)))
+
+    host = default_kafka_server
+    all_brokers = ','.join(
+        '{h}:{p}'.format(h=host, p=9090 + bid) for bid in broker_ids
+    )
+    replication_factor = min(3, len(broker_ids))
+
+    conn = connection()
+    zonegroup = get_config_zonegroup()
+    bucket_name = gen_bucket_name()
+    topic_name = bucket_name + TOPIC_SUFFIX
+
+    bucket = None
+    task = None
+    receiver = None
+    topic_conf = None
+    s3_notification_conf = None
+    killed_broker = None
+    try:
+        bucket = conn.create_bucket(bucket_name)
+
+        task, receiver = create_kafka_receiver_thread(
+            topic_name, kafka_brokers=all_brokers, replication_factor=replication_factor)
+        task.start()
+        verify_kafka_receiver(receiver)
+
+        endpoint_address = 'kafka://{h}:{p}'.format(h=host, p=9090 + broker_ids[0])
+        endpoint_args = (
+            'push-endpoint=' + endpoint_address
+            + '&kafka-ack-level=broker'
+            + '&kafka-brokers=' + all_brokers
+        )
+        topic_conf = PSTopicS3(conn, topic_name, zonegroup, endpoint_args=endpoint_args)
+        topic_arn = topic_conf.set_config()
+        notification_name = bucket_name + NOTIFICATION_SUFFIX
+        topic_conf_list = [{'Id': notification_name,
+                            'TopicArn': topic_arn,
+                            'Events': []}]
+        s3_notification_conf = PSNotificationS3(conn, bucket_name, topic_conf_list)
+        response, status = s3_notification_conf.set_config()
+        assert 200 <= status < 300
+
+        leader_id = get_partition_leader(all_brokers, topic_name)
+        victim_id = [bid for bid in broker_ids if bid != leader_id][0]
+        log.info('topic %s leader is broker %d – killing non-leader broker %d',
+                 topic_name, leader_id, victim_id)
+        killed_broker = victim_id
+        kill_broker_hard(victim_id)
+        surviving = ','.join(
+            '{h}:{p}'.format(h=host, p=9090 + bid)
+            for bid in broker_ids if bid != victim_id
+        )
+        wait_for_isr_removal(surviving, topic_name, victim_id)
+
+        num_objects = 10
+        client_threads = []
+        objects_size = {}
+        etags = []
+        for i in range(num_objects):
+            content = str(os.urandom(1024))
+            etag = hashlib.md5(content.encode()).hexdigest()
+            etags.append(etag)
+            key = bucket.new_key(str(i))
+            objects_size[key.name] = len(content)
+            thr = threading.Thread(target=set_contents_from_string, args=(key, content,))
+            thr.start()
+            client_threads.append(thr)
+        [thr.join() for thr in client_threads]
+
+        wait_for_events(receiver, num_objects, timeout=30)
+        keys = list(bucket.list())
+        assert len(keys) == num_objects, (
+            'expected {} objects uploaded, found {}'.format(num_objects, len(keys))
+        )
+        receiver.verify_s3_events(keys, exact_match=True, deletions=False,
+                                  expected_sizes=objects_size, etags=etags)
+
+        log.info('restarting broker %d', victim_id)
+        start_broker(victim_id, wait_secs=10)
+        killed_broker = None
+        wait_for_isr(all_brokers, topic_name, broker_ids, timeout=90)
+
+        client_threads = []
+        for key in bucket.list():
+            thr = threading.Thread(target=key.delete, args=())
+            thr.start()
+            client_threads.append(thr)
+        [thr.join() for thr in client_threads]
+
+        wait_for_events(receiver, len(keys), timeout=30)
+        receiver.verify_s3_events(keys, exact_match=True, deletions=True,
+                                  expected_sizes=objects_size, etags=etags)
+    finally:
+        _cleanup_kafka_failover(
+            conn,
+            bucket_name,
+            bucket,
+            topic_conf,
+            s3_notification_conf,
+            receiver,
+            task,
+            killed_broker,
+            all_brokers=all_brokers,
+            topic_name=topic_name,
+            broker_ids=broker_ids,
+        )
+
+
+@pytest.mark.kafka_failover
+def test_kafka_broker_failover_mid_upload():
+    """ test notification delivery when the partition leader is killed mid-upload """
+    broker_ids_str = os.environ.get('KAFKA_BROKER_IDS', '')
+    if not broker_ids_str:
+        pytest.skip('KAFKA_BROKER_IDS not set; need multi-broker kafka cluster')
+    broker_ids = [int(x) for x in broker_ids_str.split(',')]
+    if len(broker_ids) < 2:
+        pytest.skip('need at least 2 brokers for failover test, got {}'.format(len(broker_ids)))
+
+    host = default_kafka_server
+    all_brokers = ','.join(
+        '{h}:{p}'.format(h=host, p=9090 + bid) for bid in broker_ids
+    )
+    replication_factor = min(3, len(broker_ids))
+
+    conn = connection()
+    zonegroup = get_config_zonegroup()
+    bucket_name = gen_bucket_name()
+    topic_name = bucket_name + TOPIC_SUFFIX
+
+    bucket = None
+    task = None
+    receiver = None
+    topic_conf = None
+    s3_notification_conf = None
+    killed_broker = None
+    stop_uploading = threading.Event()
+    uploader = None
+    try:
+        bucket = conn.create_bucket(bucket_name)
+
+        task, receiver = create_kafka_receiver_thread(
+            topic_name, kafka_brokers=all_brokers, replication_factor=replication_factor)
+        task.start()
+        verify_kafka_receiver(receiver)
+
+        endpoint_address = 'kafka://{h}:{p}'.format(h=host, p=9090 + broker_ids[0])
+        endpoint_args = (
+            'push-endpoint=' + endpoint_address
+            + '&kafka-ack-level=broker'
+            + '&persistent=true'
+            + '&kafka-brokers=' + all_brokers
+        )
+        topic_conf = PSTopicS3(conn, topic_name, zonegroup, endpoint_args=endpoint_args)
+        topic_arn = topic_conf.set_config()
+        notification_name = bucket_name + NOTIFICATION_SUFFIX
+        topic_conf_list = [{'Id': notification_name,
+                            'TopicArn': topic_arn,
+                            'Events': []}]
+        s3_notification_conf = PSNotificationS3(conn, bucket_name, topic_conf_list)
+        response, status = s3_notification_conf.set_config()
+        assert 200 <= status < 300
+
+        leader_id = get_partition_leader(all_brokers, topic_name)
+
+        warmup_key = bucket.new_key('warmup')
+        warmup_key.set_contents_from_string('warmup')
+        wait_for_object_events(receiver, ['warmup'], timeout=60)
+        receiver.events = []
+
+        objects_size = {}
+        uploaded_count = 0
+        upload_lock = threading.Lock()
+
+        def upload_worker():
+            nonlocal uploaded_count
+            idx = 0
+            while not stop_uploading.is_set():
+                content = str(os.urandom(1024))
+                key = bucket.new_key(str(idx))
+                key.set_contents_from_string(content)
+                with upload_lock:
+                    objects_size[key.name] = len(content)
+                    uploaded_count += 1
+                idx += 1
+                time.sleep(0.1)
+
+        uploader = threading.Thread(target=upload_worker, daemon=True)
+        uploader.start()
+
+        deadline = time.time() + 30
+        while uploaded_count < 10 and time.time() < deadline:
+            time.sleep(0.1)
+        assert uploaded_count >= 10, 'timed out waiting for initial uploads'
+        assert uploader.is_alive()
+
+        log.info('killing partition leader broker %d mid-upload (uploaded so far: %d)',
+                 leader_id, uploaded_count)
+        killed_broker = leader_id
+        kill_broker_hard(leader_id)
+
+        surviving = ','.join(
+            '{h}:{p}'.format(h=host, p=9090 + bid)
+            for bid in broker_ids if bid != leader_id
+        )
+        wait_for_new_leader(surviving, topic_name, leader_id, timeout=90)
+        receiver.reconnect(surviving, timeout=60)
+
+        target_after_kill = uploaded_count + 15
+        deadline = time.time() + 60
+        while uploaded_count < target_after_kill and time.time() < deadline:
+            time.sleep(0.1)
+        assert uploaded_count >= target_after_kill, (
+            'timed out waiting for post-kill uploads (got {}, expected {})'.format(
+                uploaded_count, target_after_kill
+            )
+        )
+        stop_uploading.set()
+        uploader.join(timeout=30)
+        assert not uploader.is_alive()
+
+        wait_for_object_events(receiver, objects_size, timeout=120)
+
+        log.info('restarting broker %d', leader_id)
+        start_broker(leader_id, wait_secs=10)
+        killed_broker = None
+        wait_for_isr(all_brokers, topic_name, broker_ids, timeout=90)
+    finally:
+        stop_uploading.set()
+        if uploader is not None:
+            uploader.join(timeout=10)
+        _cleanup_kafka_failover(
+            conn,
+            bucket_name,
+            bucket,
+            topic_conf,
+            s3_notification_conf,
+            receiver,
+            task,
+            killed_broker,
+            all_brokers=all_brokers,
+            topic_name=topic_name,
+            broker_ids=broker_ids,
+        )
 
 
 @pytest.mark.manual_test

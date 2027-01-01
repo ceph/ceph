@@ -10,9 +10,29 @@ import urllib.request
 
 from teuthology import misc as teuthology
 from teuthology import contextutil
+from teuthology.exceptions import CommandFailedError
 from teuthology.orchestra import run
 
 log = logging.getLogger(__name__)
+
+KAFKA_IMAGE_REPO = 'docker.io/apache/kafka'
+CONTAINER_BROKER_PREFIX = 'kafka-failover-broker-'
+CONTAINER_ZK_PREFIX = 'kafka-failover-zk-'
+KAFKA_CONTAINER_BIN = '/opt/kafka/bin'
+
+
+def detect_container_engine(remote, preferred=None):
+    """Return 'podman' or 'docker' depending on what is installed on remote."""
+    candidates = [preferred] if preferred else ['podman', 'docker']
+    for engine in candidates:
+        try:
+            remote.run(args=[engine, '--version'])
+            return engine
+        except CommandFailedError:
+            continue
+    raise RuntimeError(
+        'Neither podman nor docker is available on {}'.format(remote.name)
+    )
 
 def get_kafka_version(config):
     for client, client_config in config.items():
@@ -49,7 +69,38 @@ kafka_prefix = 'kafka_2.13-'
 KRAFT_CONTROLLER_PORTS = {
     1: 9097,
     2: 9098,
+    3: 9099,
 }
+
+ZOOKEEPER_BROKER_IDS = (1, 2, 3)
+
+
+def get_broker_ids(kraft):
+    if kraft:
+        return tuple(KRAFT_CONTROLLER_PORTS)
+    return ZOOKEEPER_BROKER_IDS
+
+
+def get_kafka_image(config):
+    return '{repo}:{ver}'.format(
+        repo=KAFKA_IMAGE_REPO,
+        ver=get_kafka_version(config),
+    )
+
+
+def get_container_user_args(cengine, remote):
+    """Return container flags so bind-mounted dirs stay writable by host user."""
+    uid = remote.sh('id -u').strip()
+    gid = remote.sh('id -g').strip()
+    args = ['--user', '{}:{}'.format(uid, gid)]
+    if cengine == 'podman':
+        rootless = remote.sh(
+            "podman info --format '{{.Host.Security.Rootless}}'"
+        ).strip().lower()
+        if rootless == 'true':
+            args.insert(0, '--userns=keep-id')
+    return args
+
 
 def get_kafka_dir(ctx, config):
     kafka_version = get_kafka_version(config)
@@ -124,8 +175,8 @@ def broker_conf(ctx, client, _id, kafka_dir, kraft):
     socket.request.max.bytes=369295617
     num.partitions=1
     num.recovery.threads.per.data.dir=1
-    offsets.topic.replication.factor=2
-    transaction.state.log.replication.factor=2
+    offsets.topic.replication.factor=3
+    transaction.state.log.replication.factor=3
     transaction.state.log.min.isr=2
     log.retention.hours=168
     log.segment.bytes=1073741824
@@ -149,73 +200,68 @@ def broker_conf(ctx, client, _id, kafka_dir, kraft):
 @contextlib.contextmanager
 def install_kafka(ctx, config):
     """
-    Downloading the kafka tar file.
+    Pull Kafka container image and generate broker/controller configs.
     """
     assert isinstance(config, dict)
-    log.info('Installing Kafka...')
-
-    # programmatically find a nearby mirror so as not to hammer archive.apache.org
-    apache_mirror_cmd="curl 'https://www.apache.org/dyn/closer.cgi' 2>/dev/null | " \
-        "grep -o '<strong>[^<]*</strong>' | sed 's/<[^>]*>//g' | head -n 1"
-    log.info("determining apache mirror by running: " + apache_mirror_cmd)
-    apache_mirror_url_front = os.popen(apache_mirror_cmd).read().rstrip() # note: includes trailing slash (/)
-    log.info("chosen apache mirror is " + apache_mirror_url_front)
+    log.info('Setting up containerized Kafka...')
+    
+    cengine = ctx.kafka_container_engine
+    image = get_kafka_image(config)
 
     for (client, _) in config.items():
         (remote,) = ctx.cluster.only(client).remotes.keys()
-        test_dir=teuthology.get_testdir(ctx)
         current_version = get_kafka_version(config)
         kraft = is_kraft_mode(current_version)
+        user_args = get_container_user_args(cengine, remote)
+        user_args_str = ' '.join(user_args)
 
-        kafka_file =  kafka_prefix + current_version + '.tgz'
-
-        link1 = '{apache_mirror_url_front}/kafka/'.format(apache_mirror_url_front=apache_mirror_url_front) + \
-            current_version + '/' + kafka_file
-        archive_link = 'https://archive.apache.org/dist/kafka/' + current_version + '/' + kafka_file
-        log.info('Trying to download Kafka from mirror: %s', link1)
-        log.info('Archive fallback URL: %s', archive_link)
-        ctx.cluster.only(client).run(
-            args=['cd', '{tdir}'.format(tdir=test_dir), run.Raw('&&'),
-                  'wget', link1, run.Raw('||'),
-                  run.Raw('('), 'rm', '-f', kafka_file, run.Raw('&&'), 'wget', archive_link, run.Raw(')')],
-        )
-
-        ctx.cluster.only(client).run(
-            args=['cd', '{tdir}'.format(tdir=test_dir), run.Raw('&&'), 'tar', '-xvzf', kafka_file],
-        )
+        log.info('Pulling Kafka container image: %s', image)
+        ctx.cluster.only(client).run(args=[cengine, 'pull', image])
 
         kafka_dir = get_kafka_dir(ctx, config)
+        ctx.cluster.only(client).run(
+            args=['mkdir', '-p', '{tdir}/config'.format(tdir=kafka_dir),
+                  '{tdir}/data'.format(tdir=kafka_dir),
+                  '{tdir}/logs'.format(tdir=kafka_dir)],
+        )
+
         if not kraft:
-            # create config for 2 zookeepers
             zookeeper_conf(ctx, client, 1, kafka_dir)
             zookeeper_conf(ctx, client, 2, kafka_dir)
-        # create config for 2 brokers
-        broker_conf(ctx, client, 1, kafka_dir, kraft)
-        broker_conf(ctx, client, 2, kafka_dir, kraft)
+        for broker_id in get_broker_ids(kraft):
+            broker_conf(ctx, client, broker_id, kafka_dir, kraft)
 
         if kraft:
             cluster_id = remote.sh(
-                'cd {tdir}/bin && ./kafka-storage.sh random-uuid'.format(
-                    tdir=kafka_dir)
+                '{eng} run --rm {uargs} {img} {kbin}/kafka-storage.sh random-uuid'.format(
+                    eng=cengine, uargs=user_args_str, img=image, kbin=KAFKA_CONTAINER_BIN)
             ).strip()
             controller_dirs = {
-                1: remote.sh(
-                    'cd {tdir}/bin && ./kafka-storage.sh random-uuid'.format(
-                        tdir=kafka_dir)
-                ).strip(),
-                2: remote.sh(
-                    'cd {tdir}/bin && ./kafka-storage.sh random-uuid'.format(
-                        tdir=kafka_dir)
-                ).strip(),
+                broker_id: remote.sh(
+                    '{eng} run --rm {uargs} {img} {kbin}/kafka-storage.sh random-uuid'.format(
+                        eng=cengine, uargs=user_args_str, img=image, kbin=KAFKA_CONTAINER_BIN)
+                ).strip()
+                for broker_id in get_broker_ids(kraft)
             }
-            initial_controllers = (
-                '1@localhost:9097:{dir1},2@localhost:9098:{dir2}'
-            ).format(dir1=controller_dirs[1], dir2=controller_dirs[2])
-            for broker_id in [1, 2]:
+            initial_controllers = ','.join(
+                '{node_id}@localhost:{port}:{directory}'.format(
+                    node_id=broker_id,
+                    port=KRAFT_CONTROLLER_PORTS[broker_id],
+                    directory=controller_dirs[broker_id],
+                )
+                for broker_id in get_broker_ids(kraft)
+            )
+            for broker_id in get_broker_ids(kraft):
                 ctx.cluster.only(client).run(
                     args=[
-                        'cd', '{tdir}/bin'.format(tdir=kafka_dir), run.Raw('&&'),
-                        './kafka-storage.sh', 'format',
+                        cengine, 'run', '--rm',
+                        *user_args,
+                        '--security-opt', 'label=disable',
+                        '-e', 'LOG_DIR={tdir}/logs'.format(tdir=kafka_dir),
+                        '-v', '{tdir}:{tdir}'.format(tdir=kafka_dir),
+                        image,
+                        '{kbin}/kafka-storage.sh'.format(kbin=KAFKA_CONTAINER_BIN),
+                        'format',
                         '-t', cluster_id,
                         '--initial-controllers', initial_controllers,
                         '-c', '{tdir}/config/kafka{_id}.properties'.format(
@@ -226,154 +272,138 @@ def install_kafka(ctx, config):
     try:
         yield
     finally:
-        log.info('Removing packaged dependencies of Kafka...')
-        kafka_dir=get_kafka_dir(ctx, config)
-        for (client,_) in config.items():
+        log.info('Removing Kafka config/data directory...')
+        kafka_dir = get_kafka_dir(ctx, config)
+        for (client, _) in config.items():
             ctx.cluster.only(client).run(
                 args=['rm', '-rf', '{tdir}'.format(tdir=kafka_dir)],
-            )
-            ctx.cluster.only(client).run(
-                args=['rm', '-rf', '{tdir}/{doc}'.format(tdir=teuthology.get_testdir(ctx),doc=kafka_file)],
             )
 
 
 @contextlib.contextmanager
-def run_kafka(ctx,config):
+def run_kafka(ctx, config):
     """
-    Starts two Kafka brokers. In Zookeeper mode (3.x), it also starts two
-    Zookeeper services. In KRaft mode (4.x), each Kafka process is a combined
-    broker/controller.
+    Starts three containerized Kafka brokers in Zookeeper mode (3.x), together
+    with two Zookeeper containers. In KRaft mode (4.x), it starts three
+    combined broker/controller containers.
     """
     assert isinstance(config, dict)
     kraft = is_kraft_mode(get_kafka_version(config))
-    log.info('Bringing up Kafka%s services...',
+    cengine = ctx.kafka_container_engine
+    image = get_kafka_image(config)
+    log.info('Bringing up Kafka%s containers...',
              '' if kraft else ' and Zookeeper')
-    for (client,_) in config.items():
-        (remote,) = ctx.cluster.only(client).remotes.keys()
-        kafka_dir = get_kafka_dir(ctx, config)
-
-        if not kraft:
-            ctx.cluster.only(client).run(
-                args=['cd', '{tdir}/bin'.format(tdir=kafka_dir), run.Raw('&&'),
-                 './zookeeper-server-start.sh', '-daemon',
-                 '{tdir}/config/zookeeper1.properties'.format(tdir=kafka_dir)
-                ],
-            )
-            ctx.cluster.only(client).run(
-                args=['cd', '{tdir}/bin'.format(tdir=kafka_dir), run.Raw('&&'),
-                 './zookeeper-server-start.sh', '-daemon',
-                 '{tdir}/config/zookeeper2.properties'.format(tdir=kafka_dir)
-                ],
-            )
-            # wait for zookeepers to start
-            time.sleep(5)
-            for zk_id in [1, 2]:
-                ctx.cluster.only(client).run(
-                    args=['cd', '{tdir}/bin'.format(tdir=kafka_dir), run.Raw('&&'),
-                     './zookeeper-shell.sh', 'localhost:218{_id}'.format(_id=zk_id), 'ls', '/'],
-                )
-                zk_started = False
-                while not zk_started:
-                    result = ctx.cluster.only(client).run(
-                            args=['cd', '{tdir}/bin'.format(tdir=kafka_dir), run.Raw('&&'),
-                            './zookeeper-shell.sh', 'localhost:218{_id}'.format(_id=zk_id), 'ls', '/'],
-                            )
-                    log.info("Checking if Zookeeper %d is started. Result: %s", zk_id, str(result))
-                    zk_started = True
-
-        ctx.cluster.only(client).run(
-            args=['cd', '{tdir}/bin'.format(tdir=kafka_dir), run.Raw('&&'),
-             './kafka-server-start.sh', '-daemon',
-             '{tdir}/config/kafka1.properties'.format(tdir=get_kafka_dir(ctx, config))
-            ],
-        )
-        ctx.cluster.only(client).run(
-            args=['cd', '{tdir}/bin'.format(tdir=kafka_dir), run.Raw('&&'),
-             './kafka-server-start.sh', '-daemon',
-             '{tdir}/config/kafka2.properties'.format(tdir=get_kafka_dir(ctx, config))
-            ],
-        )
-        # wait for kafka to start
-        time.sleep(5)
-
     try:
-        yield
-    finally:
-        log.info('Stopping Kafka%s Services...',
-                 '' if kraft else ' and Zookeeper')
-
         for (client, _) in config.items():
             (remote,) = ctx.cluster.only(client).remotes.keys()
-
-            ctx.cluster.only(client).run(
-                args=['cd', '{tdir}/bin'.format(tdir=get_kafka_dir(ctx, config)), run.Raw('&&'),
-                 './kafka-server-stop.sh',
-                 '{tdir}/config/kafka1.properties'.format(tdir=get_kafka_dir(ctx, config)),
-                ],
-            )
-
-            ctx.cluster.only(client).run(
-                args=['cd', '{tdir}/bin'.format(tdir=get_kafka_dir(ctx, config)), run.Raw('&&'),
-                 './kafka-server-stop.sh',
-                 '{tdir}/config/kafka2.properties'.format(tdir=get_kafka_dir(ctx, config)),
-                ],
-            )
-
-            # wait for kafka to stop
-            time.sleep(5)
+            kafka_dir = get_kafka_dir(ctx, config)
+            user_args = get_container_user_args(cengine, remote)
 
             if not kraft:
-                ctx.cluster.only(client).run(
-                    args=['cd', '{tdir}/bin'.format(tdir=get_kafka_dir(ctx, config)), run.Raw('&&'),
-                     './zookeeper-server-stop.sh',
-                     '{tir}/config/zookeeper1.properties'.format(tir=get_kafka_dir(ctx, config)),
-                    ],
-                )
-                ctx.cluster.only(client).run(
-                    args=['cd', '{tdir}/bin'.format(tdir=get_kafka_dir(ctx, config)), run.Raw('&&'),
-                     './zookeeper-server-stop.sh',
-                     '{tir}/config/zookeeper2.properties'.format(tir=get_kafka_dir(ctx, config)),
-                    ],
-                )
-
-                # wait for zookeeper to stop
+                for zk_id in [1, 2]:
+                    cname = '{pfx}{id}'.format(pfx=CONTAINER_ZK_PREFIX, id=zk_id)
+                    ctx.cluster.only(client).run(args=[cengine, 'rm', '-f', cname], check_status=False)
+                    ctx.cluster.only(client).run(
+                        args=[
+                            cengine, 'run', '-d',
+                            '--name', cname,
+                            '--network', 'host',
+                            *user_args,
+                            '--security-opt', 'label=disable',
+                            '-e', 'LOG_DIR={tdir}/logs'.format(tdir=kafka_dir),
+                            '-v', '{tdir}:{tdir}'.format(tdir=kafka_dir),
+                            image,
+                            '{kbin}/zookeeper-server-start.sh'.format(kbin=KAFKA_CONTAINER_BIN),
+                            '{tdir}/config/zookeeper{id}.properties'.format(
+                                tdir=kafka_dir, id=zk_id),
+                        ],
+                    )
                 time.sleep(5)
-            ctx.cluster.only(client).run(args=['killall', '-9', 'java'])
+                for zk_id in [1, 2]:
+                    cname = '{pfx}{id}'.format(pfx=CONTAINER_ZK_PREFIX, id=zk_id)
+                    result = ctx.cluster.only(client).run(
+                        args=[
+                            cengine, 'exec', cname,
+                            '{kbin}/zookeeper-shell.sh'.format(kbin=KAFKA_CONTAINER_BIN),
+                            'localhost:218{id}'.format(id=zk_id), 'ls', '/',
+                        ],
+                    )
+                    log.info("Checking if Zookeeper %d is started. Result: %s", zk_id, str(result))
+
+            for broker_id in get_broker_ids(kraft):
+                cname = '{pfx}{id}'.format(pfx=CONTAINER_BROKER_PREFIX, id=broker_id)
+                ctx.cluster.only(client).run(args=[cengine, 'rm', '-f', cname], check_status=False)
+                ctx.cluster.only(client).run(
+                    args=[
+                        cengine, 'run', '-d',
+                        '--name', cname,
+                        '--network', 'host',
+                        *user_args,
+                        '--security-opt', 'label=disable',
+                        '-e', 'LOG_DIR={tdir}/logs'.format(tdir=kafka_dir),
+                        '-v', '{tdir}:{tdir}'.format(tdir=kafka_dir),
+                        image,
+                        '{kbin}/kafka-server-start.sh'.format(kbin=KAFKA_CONTAINER_BIN),
+                        '{tdir}/config/kafka{id}.properties'.format(
+                            tdir=kafka_dir, id=broker_id),
+                    ],
+                )
+            time.sleep(5)
+
+        yield
+    finally:
+        log.info('Stopping Kafka%s containers...',
+                 '' if kraft else ' and Zookeeper')
+        for (client, _) in config.items():
+            for broker_id in get_broker_ids(kraft):
+                cname = '{pfx}{id}'.format(pfx=CONTAINER_BROKER_PREFIX, id=broker_id)
+                ctx.cluster.only(client).run(args=[cengine, 'rm', '-f', cname], check_status=False)
+
+            if not kraft:
+                for zk_id in [1, 2]:
+                    cname = '{pfx}{id}'.format(pfx=CONTAINER_ZK_PREFIX, id=zk_id)
+                    ctx.cluster.only(client).run(args=[cengine, 'rm', '-f', cname], check_status=False)
 
 
 @contextlib.contextmanager
 def run_admin_cmds(ctx, config):
     """
-    Running Kafka Admin commands in order to check the working of producer anf consumer and creation of topic.
+    Running Kafka Admin commands in order to check the working of producer and consumer and creation of topic.
     """
     assert isinstance(config, dict)
+    kraft = is_kraft_mode(get_kafka_version(config))
+    bootstrap_servers = ','.join(
+        'localhost:909{id}'.format(id=bid) for bid in get_broker_ids(kraft)
+    )
+    cengine = ctx.kafka_container_engine
+    cname = '{pfx}1'.format(pfx=CONTAINER_BROKER_PREFIX)
     log.info('Checking kafka server through producer/consumer commands...')
-    for (client,_) in config.items():
-        (remote,) = ctx.cluster.only(client).remotes.keys()
-
+    for (client, _) in config.items():
         ctx.cluster.only(client).run(
             args=[
-                'cd', '{tdir}/bin'.format(tdir=get_kafka_dir(ctx, config)), run.Raw('&&'),
-                './kafka-topics.sh', '--create', '--topic', 'quickstart-events',
-                '--bootstrap-server', 'localhost:9091,localhost:9092',
+                cengine, 'exec', cname,
+                '{kbin}/kafka-topics.sh'.format(kbin=KAFKA_CONTAINER_BIN),
+                '--create', '--topic', 'quickstart-events',
+                '--bootstrap-server', bootstrap_servers,
             ],
         )
 
         ctx.cluster.only(client).run(
             args=[
-                'cd', '{tdir}/bin'.format(tdir=get_kafka_dir(ctx, config)), run.Raw('&&'),
-                'echo', "First", run.Raw('|'),
-                './kafka-console-producer.sh', '--topic', 'quickstart-events',
-                '--bootstrap-server', 'localhost:9091,localhost:9092',
+                cengine, 'exec', '-i', cname,
+                'bash', '-c',
+                'echo First | {kbin}/kafka-console-producer.sh --topic quickstart-events --bootstrap-server {bs}'.format(
+                    kbin=KAFKA_CONTAINER_BIN, bs=bootstrap_servers),
             ],
         )
 
         ctx.cluster.only(client).run(
             args=[
-                'cd', '{tdir}/bin'.format(tdir=get_kafka_dir(ctx, config)), run.Raw('&&'),
-                './kafka-console-consumer.sh', '--topic', 'quickstart-events',
+                cengine, 'exec', cname,
+                '{kbin}/kafka-console-consumer.sh'.format(kbin=KAFKA_CONTAINER_BIN),
+                '--topic', 'quickstart-events',
                 '--from-beginning',
-                '--bootstrap-server', 'localhost:9091,localhost:9092', '--max-messages', '1',
+                '--bootstrap-server', bootstrap_servers, '--max-messages', '1',
             ],
         )
 
@@ -384,7 +414,7 @@ def run_admin_cmds(ctx, config):
 
 
 @contextlib.contextmanager
-def task(ctx,config):
+def task(ctx, config):
     """
     Following is the way how to run kafka::
     tasks:
@@ -408,6 +438,7 @@ def task(ctx,config):
     if isinstance(config, list):
         config = dict.fromkeys(config)
 
+    preferred_engine = None
     for client_config in config.values():
         if client_config and 'kafka_version' in client_config:
             raw = client_config['kafka_version']
@@ -415,10 +446,21 @@ def task(ctx,config):
             if resolved != raw:
                 log.info("Kafka version resolved: %s -> %s", raw, resolved)
             client_config['kafka_version'] = resolved
-
-    ctx.kafka_dir = get_kafka_dir(ctx, config)
+        if client_config and 'container_engine' in client_config:
+            preferred_engine = client_config['container_engine']
 
     log.debug('Kafka config is %s', config)
+
+    first_client = next(iter(config))
+    (remote,) = ctx.cluster.only(first_client).remotes.keys()
+    cengine = detect_container_engine(remote, preferred=preferred_engine)
+
+    kafka_dir = get_kafka_dir(ctx, config)
+    kraft = is_kraft_mode(get_kafka_version(config))
+    ctx.kafka_dir = kafka_dir
+    ctx.kafka_broker_ids = ','.join(str(bid) for bid in get_broker_ids(kraft))
+    ctx.kafka_container_engine = cengine
+    ctx.kafka_container_prefix = CONTAINER_BROKER_PREFIX
 
     with contextutil.nested(
         lambda: install_kafka(ctx=ctx, config=config),

@@ -233,6 +233,18 @@ def run_tests(ctx, config):
         if kafka_dir:
             args.append('KAFKA_DIR={kafka_dir}'.format(kafka_dir=kafka_dir))
 
+        kafka_broker_ids = getattr(ctx, 'kafka_broker_ids', None)
+        if kafka_broker_ids:
+            args.append('KAFKA_BROKER_IDS={ids}'.format(ids=kafka_broker_ids))
+
+        kafka_container_engine = getattr(ctx, 'kafka_container_engine', None)
+        if kafka_container_engine:
+            args.append('KAFKA_CONTAINER_ENGINE={eng}'.format(eng=kafka_container_engine))
+
+        kafka_container_prefix = getattr(ctx, 'kafka_container_prefix', None)
+        if kafka_container_prefix:
+            args.append('KAFKA_CONTAINER_PREFIX={pfx}'.format(pfx=kafka_container_prefix))
+
         # when a KDC has been set up, point the GSSAPI client (the kafka-python
         # consumer used by the tests) at the rgw keytab so it can auto-acquire
         # and auto-renew its kerberos credentials without a separate kinit.

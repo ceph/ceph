@@ -10,9 +10,9 @@ overrides:
     ceph:
       extra_system_packages:
         rpm:
-        - java-21-openjdk-headless
+        - podman
         deb:
-        - openjdk-21-jre-headless
+        - podman
   ceph:
     conf:
       global:
