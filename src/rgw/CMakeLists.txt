@@ -1093,6 +1093,7 @@ target_link_libraries(rgw
   ${EXPAT_LIBRARIES}
   OpenSSL::SSL
   PUBLIC
+  jwt-cpp
   RapidJSON::RapidJSON
   dmclock::dmclock)
 
