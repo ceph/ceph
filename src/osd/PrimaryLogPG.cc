@@ -12952,14 +12952,27 @@ ObjectContextRef PrimaryLogPG::get_object_context(
 
     ceph_assert(oi.soid.pool == (int64_t)info.pgid.pool());
 
+    // get the snapset context before creating the object context: if the
+    // snapset cannot be decoded, no object context should be left in the
+    // cache. Such a context would be kept alive by its watchers (if any),
+    // and would hide the object from later calls, even those providing
+    // good attributes (i.e. recovery).
+    SnapSetContext *ssc = get_snapset_context(
+      soid, true,
+      soid.has_snapset() ? attrs : nullptr);
+    if (!ssc) {
+      dout(0) << fmt::format(
+                   "{}: {}: no snapset context, not creating an object context",
+                   __func__, soid)
+              << dendl;
+      return ObjectContextRef();   // -ENOENT!
+    }
+
     obc = object_contexts.lookup_or_create(oi.soid);
     obc->destructor_callback = new C_PG_ObjectContext(this, obc.get());
     obc->obs.oi = oi;
     obc->obs.exists = true;
-
-    obc->ssc = get_snapset_context(
-      soid, true,
-      soid.has_snapset() ? attrs : 0);
+    obc->ssc = ssc;
 
     if (is_primary() && is_active())
       populate_obc_watchers(obc);
