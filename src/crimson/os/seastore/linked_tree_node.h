@@ -1135,6 +1135,19 @@ public:
 
 protected:
   void on_invalidated() {
+    // A rewritten parent may have inherited a pointer to this child
+    // before it is retired during PG split. Unlink it only if the
+    // parent still points to this instance.
+    // TODO: Avoid the linear scan on the invalidation path if possible
+    if (this->is_parent_valid()) {
+      auto parent = this->parent_tracker->get_parent();
+      for (auto &child : parent->children) {
+        if (child == this) {
+          child = nullptr;
+          break;
+        }
+      }
+    }
     this->reset_parent_tracker();
   }
   void take_parent_from_prior() {
