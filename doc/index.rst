@@ -89,7 +89,7 @@ Additional Resources
    Glossary <glossary>
    Tracing <jaegertracing/index>
 
-.. Need to be external links because doc/releases/general.rst is not in
-   stable branches and we want to always use the main branch version
-.. _Releases: https://docs.ceph.com/en/latest/releases/general/
-.. _Ceph Releases: https://docs.ceph.com/en/latest/releases/general/
+.. Need to be external links so the homepage always uses the main branch
+   releases page.
+.. _Releases: https://docs.ceph.com/en/latest/releases/
+.. _Ceph Releases: https://docs.ceph.com/en/latest/releases/
