@@ -12,6 +12,7 @@
 #include "rgw_bucket.h"
 #include "driver/rados/rgw_notify.h"
 #include "common/errno.h"
+#include "common/escape.h"
 #include "include/function2.hpp"
 #include <regex>
 #include <algorithm>
@@ -708,7 +709,8 @@ int RGWPubSub::Bucket::create_notification(const DoutPrefixProvider *dpp, const 
 
   int ret = ps.get_topic(dpp, topic_name, topic_info, y, nullptr);
   if (ret < 0) {
-    ldpp_dout(dpp, 1) << "ERROR: failed to read topic '" << topic_name << "' info: ret=" << ret << dendl;
+    ldpp_dout(dpp, 1) << "ERROR: failed to read topic '" << json_stream_escaper(topic_name)
+                      << "' info: ret=" << ret << dendl;
     return ret;
   }
   ldpp_dout(dpp, 20) << "successfully read topic '" << topic_name << "' info" << dendl;

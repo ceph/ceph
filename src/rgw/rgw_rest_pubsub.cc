@@ -17,6 +17,7 @@
 #include "rgw_auth_s3.h"
 #include "services/svc_zone.h"
 #include "common/dout.h"
+#include "common/escape.h"
 #include "rgw_url.h"
 #include "rgw_process_env.h"
 
@@ -156,8 +157,8 @@ auto get_policy_from_text(req_state* const s, const std::string& policy_text)
         s->cct, nullptr, policy_text,
         s->cct->_conf.get_val<bool>("rgw_policy_reject_invalid_principals"));
   } catch (rgw::IAM::PolicyParseException& e) {
-    ldout(s->cct, 1) << "failed to parse policy: '" << policy_text
-                     << "' with error: " << e.what() << dendl;
+    ldout(s->cct, 1) << "failed to parse policy: '" << json_stream_escaper(policy_text)
+                     << "' with error: " << json_stream_escaper(e.what()) << dendl;
     s->err.message = e.what();
     return boost::none;
   }
@@ -1137,11 +1138,13 @@ int RGWHandler_REST_PSTopic_AWS::authorize(const DoutPrefixProvider* dpp, option
 int remove_notification_by_topic(const DoutPrefixProvider *dpp, const std::string& topic_name, const RGWPubSub::Bucket& b, optional_yield y, const RGWPubSub& ps) {
   int op_ret = b.remove_notification(dpp, topic_name, y);
   if (op_ret < 0) {
-    ldpp_dout(dpp, 1) << "failed to remove notification of topic '" << topic_name << "', ret=" << op_ret << dendl;
+    ldpp_dout(dpp, 1) << "failed to remove notification of topic '"
+                      << json_stream_escaper(topic_name) << "', ret=" << op_ret << dendl;
   }
   op_ret = ps.remove_topic(dpp, topic_name, y);
   if (op_ret < 0) {
-    ldpp_dout(dpp, 1) << "failed to remove auto-generated topic '" << topic_name << "', ret=" << op_ret << dendl;
+    ldpp_dout(dpp, 1) << "failed to remove auto-generated topic '"
+                      << json_stream_escaper(topic_name) << "', ret=" << op_ret << dendl;
   }
   return op_ret;
 }
@@ -1364,7 +1367,7 @@ void RGWPSCreateNotifOp::execute(optional_yield y) {
                              topic_info.arn, topic_info.opaque_data,
                              s->owner.id, topic_info.policy_text, y);
     if (op_ret < 0) {
-      ldpp_dout(this, 1) << "failed to auto-generate unique topic '" << unique_topic_name << 
+      ldpp_dout(this, 1) << "failed to auto-generate unique topic '" << json_stream_escaper(unique_topic_name) <<
         "', ret=" << op_ret << dendl;
       return;
     }
@@ -1373,7 +1376,8 @@ void RGWPSCreateNotifOp::execute(optional_yield y) {
     rgw::notify::EventTypeList events;
     op_ret = b.create_notification(this, unique_topic_name, c.events, std::make_optional(c.filter), notif_name, y);
     if (op_ret < 0) {
-      ldpp_dout(this, 1) << "failed to auto-generate notification for unique topic '" << unique_topic_name <<
+      ldpp_dout(this, 1) << "failed to auto-generate notification for unique topic '"
+                         << json_stream_escaper(unique_topic_name) <<
         "', ret=" << op_ret << dendl;
       // rollback generated topic (ignore return value)
       ps.remove_topic(this, unique_topic_name, y);
