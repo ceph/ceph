@@ -56,14 +56,16 @@ Aio::OpFunc aio_abstract(librados::IoCtx ctx, Op&& op, jspan_context* trace_ctx 
       constexpr bool read = std::is_same_v<std::decay_t<Op>, librados::ObjectReadOperation>;
       // use placement new to construct the rados state inside of user_data
       auto s = new (&r.user_data) state(aio, ctx, r);
+      int ret = 0;
       if constexpr (read) {
         (void)trace_ctx; // suppress unused trace_ctx warning. until we will support the read op trace
-        r.result = ctx.aio_operate(r.obj.oid, s->c, &op, &r.data);
+        ret = ctx.aio_operate(r.obj.oid, s->c, &op, &r.data);
       } else {
-        r.result = ctx.aio_operate(r.obj.oid, s->c, &op, 0, trace_ctx);
+        ret = ctx.aio_operate(r.obj.oid, s->c, &op, 0, trace_ctx);
       }
-      if (r.result < 0) {
+      if (ret < 0) {
         // cb() won't be called, so release everything here
+        r.result = ret;
         s->c->release();
         aio->put(r);
         s->~state();
