@@ -283,14 +283,23 @@
           'for': '5m',
           expr: |||
             abs(
-              ((ceph_osd_numpg > 0) - on (%(cluster)sjob) group_left avg(ceph_osd_numpg > 0) by (%(cluster)sjob)) /
-              on (job) group_left avg(ceph_osd_numpg > 0) by (job)
-            ) * on (%(cluster)sceph_daemon) group_left(hostname) ceph_osd_metadata > 0.30
-          ||| % [$.MultiClusterQuery(), $.MultiClusterQuery(), $.MultiClusterQuery()],
+              (
+                (ceph_osd_numpg > 0)
+                / on (%(cluster)sceph_daemon) group_left() max by (%(cluster)sceph_daemon) (ceph_osd_stat_bytes > 0)
+                * on (%(cluster)sceph_daemon) group_left(hostname, device_class) max by (%(cluster)sceph_daemon, hostname, device_class) (ceph_osd_metadata)
+              )
+              / on (%(cluster)sdevice_class) group_left avg(
+                  (ceph_osd_numpg > 0)
+                  / on (%(cluster)sceph_daemon) group_left() max by (%(cluster)sceph_daemon) (ceph_osd_stat_bytes > 0)
+                  * on (%(cluster)sceph_daemon) group_left(device_class) max by (%(cluster)sceph_daemon, device_class) (ceph_osd_metadata)
+                ) by (%(cluster)sdevice_class)
+              - 1
+            ) > 0.30
+          ||| % { cluster: $.MultiClusterQuery() },
           labels: { severity: 'warning', type: 'ceph_default', oid: '1.3.6.1.4.1.50495.1.2.1.4.5' },
           annotations: {
             summary: 'PGs are not balanced across OSDs%(cluster)s' % $.MultiClusterSummary(),
-            description: 'OSD {{ $labels.ceph_daemon }} on {{ $labels.hostname }} deviates by more than 30% from average PG count.',
+            description: 'OSD {{ $labels.ceph_daemon }} on {{ $labels.hostname }} deviates by more than 30% from the average PG count per byte of OSD capacity in the device class {{ $labels.device_class }}.',
           },
         },
       ],
