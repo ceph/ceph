@@ -285,12 +285,10 @@ function TEST_truncated_sna_record() {
         crimson_corrupt_snapmapper_sna $dir $sdn $pgid || return 1
     done
 
-    local orig_osd_args=" ${cluster_conf['osd_args']}"
-    orig_osd_args=" $(echo $orig_osd_args)"
-    (( extr_dbg >= 2 )) && echo "Copied OSD args: /$orig_osd_args/ /${orig_osd_args:1}/"
+    # the OSDs are restarted with the arguments they were created with
     for sdn in $(seq 0 $(expr $osdn - 1))
     do
-      CEPH_ARGS="$CEPH_ARGS $orig_osd_args" activate_osd $dir $sdn
+      activate_osd $dir $sdn
     done
     sleep 1
 
