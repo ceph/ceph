@@ -984,9 +984,12 @@ static int get_actual_key_from_barbican(const DoutPrefixProvider *dpp,
   int res = 0;
   std::string token;
 
-  if (rgw::keystone::Service::get_keystone_barbican_token(dpp, y, token) < 0) {
+  if (int ret = rgw::keystone::Service::get_keystone_barbican_token(dpp, y, token);
+      ret < 0) {
     ldpp_dout(dpp, 5) << "Failed to retrieve token for Barbican" << dendl;
-    return -EINVAL;
+    /* A Keystone 429 is retryable. Other token failures stay EINVAL so
+     * existing callers keep the same error. */
+    return ret == -ERR_TOO_MANY_REQUESTS ? ret : -EINVAL;
   }
 
   res = request_key_from_barbican(dpp, key_id, token, y, actual_key);
