@@ -805,10 +805,42 @@ int File::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y, std::s
   }
 
   ret = renameat(parent->get_fd(), temp_fname.c_str(), parent->get_fd(), get_name().c_str());
+  if (ret < 0 && errno == EISDIR) {
+    /* The name is held by a directory-backed object.  A completed multipart
+     * upload is stored as a directory of part files, and rename(2) will not
+     * replace a directory with a file.  Only a multipart object may be
+     * replaced here -- a plain (prefix) directory can hold other live keys,
+     * so removing it would lose data; refuse that case. (issue #21903) */
+    ObjectType type{ObjectType::MULTIPART};
+    int tmpfd = openat(parent->get_fd(), get_name().c_str(),
+                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (tmpfd >= 0) {
+      Attrs dattrs;
+      if (get_x_attrs(y, dpp, tmpfd, dattrs, get_name()) >= 0) {
+        decode_attr(dattrs, RGW_POSIX_ATTR_OBJECT_TYPE, type);
+      }
+      ::close(tmpfd);
+    }
+    if (type.type != ObjectType::MULTIPART) {
+      ldpp_dout(dpp, 0) << "ERROR: refusing to overwrite non-multipart "
+                        << "directory object " << get_name() << dendl;
+      unlinkat(parent->get_fd(), temp_fname.c_str(), 0);
+      return -EISDIR;
+    }
+    int dret = delete_directory(parent->get_fd(), get_name().c_str(),
+                                /*delete_children=*/true, dpp);
+    if (dret < 0) {
+      unlinkat(parent->get_fd(), temp_fname.c_str(), 0);
+      return dret;
+    }
+    ret = renameat(parent->get_fd(), temp_fname.c_str(),
+                   parent->get_fd(), get_name().c_str());
+  }
   if(ret < 0) {
     ret = errno;
     ldpp_dout(dpp, 0) << "ERROR: renameat for object could not finish: "
 	<< cpp_strerror(ret) << dendl;
+    unlinkat(parent->get_fd(), temp_fname.c_str(), 0);
     return -ret;
   }
 
