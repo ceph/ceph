@@ -30,6 +30,7 @@
 #include <boost/asio/deadline_timer.hpp>
 
 #include "common/armor.h"
+#include "common/async/async_cond.h"
 #include "common/mime.h"
 #include "common/utf8.h"
 #include "common/ceph_json.h"
@@ -1678,17 +1679,6 @@ protected:
   RGWObjectRetention *obj_retention;
   RGWObjectLegalHold *obj_legal_hold;
 
-  // remote copy progress helper
-  struct ProgressTracker {
-    std::mutex mtx;
-    std::condition_variable cv;
-    std::queue<off_t> ofs_queue;
-    std::atomic<bool> done{false};
-
-    ProgressTracker() {}
-  };
-  std::optional<ProgressTracker> progress_tracker;
-
   int init_common();
 
 public:
@@ -1728,14 +1718,18 @@ public:
   int verify_permission(optional_yield y) override;
   void pre_exec() override;
   void execute(optional_yield y) override;
+
+  // remote copy progress helper
+  struct ProgressTracker {
+    std::mutex mtx;
+    ceph::async::async_cond<> cond;
+    std::queue<off_t> ofs_queue;
+    bool done = false;
+  };
+  ProgressTracker* progress_tracker = nullptr; // only valid during copy_obj()
+
   void progress_cb(off_t ofs);
-  void progress_cb_handler();
-  ProgressTracker& get_progress_tracker() {
-    if (!progress_tracker) {
-      progress_tracker.emplace();
-    }
-    return *progress_tracker;
-  }
+  void progress_cb_handler(boost::asio::yield_context yield);
 
   virtual int check_storage_class(const rgw_placement_rule& src_placement) {
     return 0;

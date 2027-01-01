@@ -5333,10 +5333,15 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
 
   if (remote_src || !source_zone.empty()) {
     RGWCopyObj *op = static_cast<RGWCopyObj *>(progress_data);
-    auto& progress_tracker = op->get_progress_tracker();
+
+    boost::asio::io_context local_context; // if we're not already running in a coroutine
+    auto& context = y ? driver->get_io_context() : local_context;
+    RGWCopyObj::ProgressTracker tracker{.cond{context.get_executor()}};
+    op->progress_tracker = &tracker;
 
     int ret = 0;
-    boost::asio::spawn(driver->get_io_context(),
+    std::exception_ptr eptr;
+    boost::asio::spawn(context,
       [&](boost::asio::yield_context yield) {
         const req_context rctx{dpp, yield, nullptr};
         const rgw_owner remote_user_owner(remote_user);
@@ -5348,15 +5353,26 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
                    attrs_mod, copy_if_newer, attrs, category,
                    olh_epoch, delete_at, ptag, petag, progress_cb, progress_data, rctx,
                    nullptr /* filter */, stat_follow_olh, stat_dest_obj, std::nullopt);
-
-        progress_tracker.done = true;
-        progress_tracker.cv.notify_one();
-      }, [] (std::exception_ptr eptr) {
-        if (eptr) std::rethrow_exception(eptr);
+      }, [&] (std::exception_ptr e) {
+        std::unique_lock<std::mutex> l(tracker.mtx);
+        eptr = e;
+        tracker.done = true;
+        tracker.cond.notify(l);
       });
 
-    op->progress_cb_handler();
+    if (y) {
+      op->progress_cb_handler(y.get_yield_context());
+    } else {
+      boost::asio::spawn(context,
+        [&](boost::asio::yield_context yield) {
+          op->progress_cb_handler(yield);
+        }, [] (std::exception_ptr e) {
+          if (e) std::rethrow_exception(e);
+        });
+      context.run();
+    }
 
+    if (eptr) std::rethrow_exception(eptr);
     return ret;
   }
 

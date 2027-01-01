@@ -6823,20 +6823,21 @@ void RGWCopyObj::progress_cb(off_t ofs)
     return;
   }
 
-  std::lock_guard<std::mutex> l(progress_tracker->mtx);
+  std::unique_lock<std::mutex> l(progress_tracker->mtx);
   progress_tracker->ofs_queue.push(ofs);
-  progress_tracker->cv.notify_one();
+  progress_tracker->cond.notify(l);
 
   last_ofs = ofs;
 }
 
-void RGWCopyObj::progress_cb_handler()
+void RGWCopyObj::progress_cb_handler(boost::asio::yield_context yield)
 {
   std::unique_lock<std::mutex> l(progress_tracker->mtx);
   while(!progress_tracker->done || !progress_tracker->ofs_queue.empty()) {
-    progress_tracker->cv.wait(l, [&]() {
-      return progress_tracker->done || !progress_tracker->ofs_queue.empty();
-    });
+    if (progress_tracker->ofs_queue.empty()) {
+      boost::system::error_code ec_ignored;
+      progress_tracker->cond.async_wait(l, yield[ec_ignored]);
+    }
 
     while (!progress_tracker->ofs_queue.empty()) {
       auto ofs = progress_tracker->ofs_queue.front();

@@ -75,6 +75,9 @@ class BlockingAioThrottle final : public Aio, private Throttle {
   AioResultList wait() override final;
 
   AioResultList drain() override final;
+
+  // a blocked thread can't resume a coroutine
+  optional_yield get_yield() override final { return null_yield; }
 };
 
 // a throttle that yields the coroutine instead of blocking. all public
@@ -109,6 +112,8 @@ class YieldingAioThrottle final : public Aio, private Throttle {
   AioResultList wait() override final;
 
   AioResultList drain() override final;
+
+  optional_yield get_yield() override final { return yield; }
 };
 
 // return a smart pointer to Aio
