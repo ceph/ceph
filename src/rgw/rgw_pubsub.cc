@@ -12,6 +12,7 @@
 #include "rgw_bucket.h"
 #include "driver/rados/rgw_notify.h"
 #include "common/errno.h"
+#include "common/ceph_context.h"
 #include "include/function2.hpp"
 #include <regex>
 #include <algorithm>
@@ -126,6 +127,25 @@ rgw_pubsub_s3_notification::rgw_pubsub_s3_notification(const rgw_pubsub_topic_fi
 
 void rgw_pubsub_s3_notifications::dump_xml(Formatter *f) const {
   do_encode_xml("NotificationConfiguration", list, "TopicConfiguration", f);
+}
+
+void redact_pubsub_event_for_delivery(CephContext* cct,
+				     rgw_pubsub_s3_event& event)
+{
+  if (!cct) {
+    return;
+  }
+  if (cct->_conf.get_val<bool>("rgw_notification_redact_cluster_metadata")) {
+    event.x_amz_id_2.clear();
+    event.bucket_id.clear();
+    event.sourceIPAddress.clear();
+    return;
+  }
+  const auto host_id =
+    cct->_conf.get_val<std::string>("rgw_notification_host_id");
+  if (!host_id.empty()) {
+    event.x_amz_id_2 = host_id;
+  }
 }
 
 void rgw_pubsub_s3_event::dump(Formatter *f) const {

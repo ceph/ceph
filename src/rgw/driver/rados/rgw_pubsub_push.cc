@@ -94,8 +94,10 @@ public:
     }
   }
 
-  int send(const DoutPrefixProvider* dpp, const rgw_pubsub_s3_event& event,
+  int send(const DoutPrefixProvider* dpp, const rgw_pubsub_s3_event& event_in,
            optional_yield y) override {
+    rgw_pubsub_s3_event event = event_in;
+    redact_pubsub_event_for_delivery(cct, event);
     std::shared_lock lock(s_http_manager_mutex);
     if (!s_http_manager) {
       ldout(cct, 1) << "ERROR: send failed. http endpoint manager not running" << dendl;
@@ -216,7 +218,10 @@ public:
     }
   }
 
-  int send(const DoutPrefixProvider* dpp, const rgw_pubsub_s3_event& event, optional_yield y) override {
+  int send(const DoutPrefixProvider* dpp, const rgw_pubsub_s3_event& event_in,
+           optional_yield y) override {
+    rgw_pubsub_s3_event event = event_in;
+    redact_pubsub_event_for_delivery(dpp->get_cct(), event);
     if (ack_level == ack_level_t::None) {
       if (perfcounter) perfcounter->inc(l_rgw_pubsub_push_pending);
       const auto rc = amqp::publish(conn_id, topic, json_format_pubsub_event(event));
@@ -324,8 +329,10 @@ public:
    }
  }
 
-  int send(const DoutPrefixProvider* dpp, const rgw_pubsub_s3_event& event,
+  int send(const DoutPrefixProvider* dpp, const rgw_pubsub_s3_event& event_in,
            optional_yield y) override {
+    rgw_pubsub_s3_event event = event_in;
+    redact_pubsub_event_for_delivery(dpp->get_cct(), event);
     if (ack_level == ack_level_t::None) {
       if (perfcounter) perfcounter->inc(l_rgw_pubsub_push_pending);
       const auto rc = kafka::publish(conn_id, topic, json_format_pubsub_event(event));

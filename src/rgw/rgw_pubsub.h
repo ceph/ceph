@@ -10,6 +10,7 @@
 #include <boost/container/flat_map.hpp>
 #include "rgw_s3_filter.h"
 #include <ranges>
+#include "include/common_fwd.h"
 
 class XMLObj;
 
@@ -248,6 +249,9 @@ struct rgw_pubsub_s3_event {
   void dump(Formatter *f) const;
 };
 WRITE_CLASS_ENCODER(rgw_pubsub_s3_event)
+
+void redact_pubsub_event_for_delivery(CephContext* cct,
+				      rgw_pubsub_s3_event& event);
 
 // setting a unique ID for an event based on object hash and timestamp
 void set_event_id(std::string& id, const std::string& hash, const utime_t& ts);

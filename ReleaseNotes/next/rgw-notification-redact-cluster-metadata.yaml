@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Bucket notification event payloads support privacy-oriented
+          controls. ``rgw_notification_redact_cluster_metadata`` omits the
+          RGW host id (``x-amz-id-2``), bucket instance id, and client source
+          IP from records sent to HTTP, Kafka, and AMQP endpoints.
+          ``rgw_notification_host_id`` can publish a fixed replacement host id
+          instead of the default ``instance_id-zone-zonegroup`` value.
