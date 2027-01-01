@@ -30,6 +30,7 @@
 #include "common/ceph_time.h"
 #include "common/Clock.h"
 #include "common/errno.h"
+#include "common/escape.h"
 #include "common/async/blocked_completion.h"
 
 #include "librados/AioCompletionImpl.h"
@@ -4670,7 +4671,7 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
       string part_etag = rgw_string_unquote(etags_iter->second);
       if (part_etag.compare(part->get_etag()) != 0) {
         ldpp_dout(dpp, 0) << "NOTICE: etag mismatch: part: " << etags_iter->first
-			 << " etag: " << etags_iter->second << dendl;
+			 << " etag: " << json_stream_escaper(etags_iter->second) << dendl;
         ret = -ERR_INVALID_PART;
         return ret;
       }

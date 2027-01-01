@@ -10,6 +10,7 @@
 #include "ceph_ver.h"
 
 #include "common/Formatter.h"
+#include "common/escape.h"
 #include "common/utf8.h"
 #include "common/ceph_json.h"
 
@@ -962,7 +963,7 @@ int RGWPutObj_ObjStore_SWIFT::update_slo_segment_size(rgw_slo_entry& entry) {
                             &bucket, s->yield);
     if (r < 0) {
       ldpp_dout(this, 0) << "could not get bucket info for bucket="
-			 << bucket_name << dendl;
+			 << json_stream_escaper(bucket_name) << dendl;
       return r;
     }
   } else {

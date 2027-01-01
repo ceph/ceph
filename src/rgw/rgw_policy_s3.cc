@@ -6,6 +6,7 @@
 #include <errno.h>
 
 #include "common/ceph_json.h"
+#include "common/escape.h"
 #include "common/Clock.h" // for ceph_clock_now()
 #include "include/timegm.h"
 #include "rgw_common.h"
@@ -36,9 +37,9 @@ public:
      string first, second;
      env->get_value(v1, first, checked_vars);
      env->get_value(v2, second, checked_vars);
-     dout(1) << "policy condition check " << v1 << " ["
+     dout(1) << "policy condition check " << json_stream_escaper(v1) << " ["
          << rgw::crypt_sanitize::s3_policy{v1, first}
-         << "] " << v2 << " ["
+         << "] " << json_stream_escaper(v2) << " ["
          << rgw::crypt_sanitize::s3_policy{v2, second}
          << "]" << dendl;
      bool ret = check(first, second, err_msg);
@@ -122,7 +123,7 @@ bool RGWPolicyEnv::match_policy_vars(
     if (policy_vars.count(var) == 0) {
       err_msg = "Policy missing condition: ";
       err_msg.append(iter->first);
-      dout(1) << "env var missing in policy: " << iter->first << dendl;
+      dout(1) << "env var missing in policy: " << json_stream_escaper(iter->first) << dendl;
       return false;
     }
   }
@@ -161,14 +162,14 @@ int RGWPolicy::add_condition(const string& op, const string& first, const string
     int r = stringtoll(first, &min);
     if (r < 0) {
       err_msg = "Bad content-length-range param";
-      dout(0) << "bad content-length-range param: " << first << dendl;
+      dout(0) << "bad content-length-range param: " << json_stream_escaper(first) << dendl;
       return r;
     }
 
     r = stringtoll(second, &max);
     if (r < 0) {
       err_msg = "Bad content-length-range param";
-      dout(0) << "bad content-length-range param: " << second << dendl;
+      dout(0) << "bad content-length-range param: " << json_stream_escaper(second) << dendl;
       return r;
     }
 
@@ -184,7 +185,7 @@ int RGWPolicy::add_condition(const string& op, const string& first, const string
   if (!cond) {
     err_msg = "Invalid condition: ";
     err_msg.append(op);
-    dout(0) << "invalid condition: " << op << dendl;
+    dout(0) << "invalid condition: " << json_stream_escaper(op) << dendl;
     return -EINVAL;
   }
 
@@ -199,7 +200,8 @@ int RGWPolicy::check(RGWPolicyEnv *env, string& err_msg)
 {
   uint64_t now = ceph_clock_now().sec();
   if (expires <= now) {
-    dout(0) << "NOTICE: policy calculated as expired: " << expiration_str << dendl;
+    dout(0) << "NOTICE: policy calculated as expired: "
+            << json_stream_escaper(expiration_str) << dendl;
     err_msg = "Policy expired";
     return -EACCES; // change to condition about expired policy following S3
   }
@@ -223,7 +225,8 @@ int RGWPolicy::check(RGWPolicyEnv *env, string& err_msg)
     if (val.compare(check_val) != 0) {
       err_msg = "Policy check failed, variable not met condition: ";
       err_msg.append(name);
-      dout(1) << "policy check failed, val=" << val << " != " << check_val << dendl;
+      dout(1) << "policy check failed, val=" << json_stream_escaper(val) << " != "
+          << json_stream_escaper(check_val) << dendl;
       return -EACCES;
     }
   }

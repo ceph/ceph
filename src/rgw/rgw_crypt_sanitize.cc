@@ -10,6 +10,7 @@
 
 #include "rgw_common.h"
 #include "rgw_crypt_sanitize.h"
+#include "common/escape.h"
 #include "boost/algorithm/string/predicate.hpp"
 
 namespace rgw {
@@ -70,7 +71,7 @@ std::ostream& operator<<(std::ostream& out, const s3_policy& x) {
     out << suppression_message;
     return out;
   }
-  out << x.value;
+  out << json_stream_escaper(x.value);
   return out;
 }
 

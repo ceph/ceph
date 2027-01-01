@@ -21,6 +21,7 @@
 
 #include "common/XMLFormatter.h"
 #include "include/types.h"
+#include "common/escape.h"
 
 #include "rgw_cors_s3.h"
 #include "driver/rados/rgw_user.h"
@@ -132,7 +133,8 @@ bool RGWCORSRule_S3::xml_end(const char *el) {
 
     unsigned long long ull = strtoull(obj->get_data().c_str(), &end, 10);
     if (*end != '\0') {
-      ldpp_dout(dpp, 0) << "RGWCORSRule's MaxAgeSeconds " << obj->get_data() << " is an invalid integer" << dendl;
+      ldpp_dout(dpp, 0) << "RGWCORSRule's MaxAgeSeconds "
+          << json_stream_escaper(obj->get_data()) << " is an invalid integer" << dendl;
       return false;
     }
     if (ull >= 0x100000000ull) {

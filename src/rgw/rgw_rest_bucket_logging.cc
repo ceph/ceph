@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include "common/dout.h"
+#include "common/escape.h"
 #include "rgw_op.h"
 #include "rgw_rest.h"
 #include "rgw_rest_s3.h"
@@ -170,7 +171,8 @@ class RGWPutBucketLoggingOp : public RGWDefaultResponseOp {
     try {
       RGWXMLDecoder::decode_xml("BucketLoggingStatus", configuration, &parser, true);
     } catch (RGWXMLDecoder::err& err) {
-      ldpp_dout(this, 1) << "ERROR: failed to parse XML logging payload. error: " << err << dendl;
+      ldpp_dout(this, 1) << "ERROR: failed to parse XML logging payload. error: "
+          << json_stream_escaper(err.what()) << dendl;
       return -ERR_MALFORMED_XML;
     }
 
@@ -181,13 +183,15 @@ class RGWPutBucketLoggingOp : public RGWDefaultResponseOp {
 
     rgw_bucket target_bucket_id;
     if (const auto ret = rgw::bucketlogging::get_bucket_id(configuration.target_bucket, s->bucket_tenant, target_bucket_id); ret < 0) {
-      ldpp_dout(this, 1) << "ERROR: failed to parse logging bucket '" << configuration.target_bucket << "', ret = " << ret << dendl;
+      ldpp_dout(this, 1) << "ERROR: failed to parse logging bucket '"
+          << json_stream_escaper(configuration.target_bucket) << "', ret = " << ret << dendl;
       return ret;
     }
 
     if (const auto ret = driver->load_bucket(this, target_bucket_id,
                                  &target_bucket, y); ret < 0) {
-      ldpp_dout(this, 1) << "ERROR: failed to get logging bucket '" << target_bucket_id << "', ret = " << ret << dendl;
+      ldpp_dout(this, 1) << "ERROR: failed to get logging bucket '"
+          << json_stream_escaper(target_bucket_id.get_key()) << "', ret = " << ret << dendl;
       return ret;
     }
 
