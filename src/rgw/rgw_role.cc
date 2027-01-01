@@ -7,6 +7,7 @@
 #include <boost/algorithm/string/replace.hpp>
 
 #include "common/errno.h"
+#include "common/escape.h"
 #include "common/Formatter.h"
 #include "common/ceph_json.h"
 #include "common/ceph_time.h"
@@ -268,7 +269,8 @@ int RGWRole::get_role_policy(const DoutPrefixProvider* dpp, const string& policy
 {
   const auto it = info.perm_policy_map.find(policy_name);
   if (it == info.perm_policy_map.end()) {
-    ldpp_dout(dpp, 0) << "ERROR: Policy name: " << policy_name << " not found" << dendl;
+    ldpp_dout(dpp, 0) << "ERROR: Policy name: " << json_stream_escaper(policy_name)
+        << " not found" << dendl;
     return -ENOENT;
   } else {
     perm_policy = it->second;
@@ -280,7 +282,8 @@ int RGWRole::delete_policy(const DoutPrefixProvider* dpp, const string& policy_n
 {
   const auto& it = info.perm_policy_map.find(policy_name);
   if (it == info.perm_policy_map.end()) {
-    ldpp_dout(dpp, 0) << "ERROR: Policy name: " << policy_name << " not found" << dendl;
+    ldpp_dout(dpp, 0) << "ERROR: Policy name: " << json_stream_escaper(policy_name)
+        << " not found" << dendl;
     return -ENOENT;
   } else {
     info.perm_policy_map.erase(it);

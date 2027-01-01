@@ -27,6 +27,7 @@
 #include "ceph_ver.h"
 #include "common/errno.h"
 #include "common/Formatter.h"
+#include "common/escape.h"
 #include "common/utf8.h"
 #include "common/ceph_json.h"
 
@@ -277,7 +278,8 @@ WebTokenEngine::get_from_jwt(const DoutPrefixProvider* dpp, const std::string& t
     RGWOIDCProviderInfo provider;
     int r = load_provider(dpp, y, role_arn, iss, provider, is_global_oidc);
     if (r < 0) {
-      ldpp_dout(dpp, 0) << "Couldn't get oidc provider info using input iss" << iss << dendl;
+      ldpp_dout(dpp, 0) << "Couldn't get oidc provider info using input iss "
+          << json_stream_escaper(iss) << dendl;
       throw std::system_error(EACCES, std::system_category());
     }
     if (decoded.has_payload_claim(string(princTagsNamespace))) {
@@ -285,10 +287,12 @@ WebTokenEngine::get_from_jwt(const DoutPrefixProvider* dpp, const std::string& t
       if (cl.get_type() == jwt::claim::type::object || cl.get_type() == jwt::claim::type::array) {
         recurse_and_insert("dummy", cl, principal_tags);
         for (auto it : principal_tags) {
-          ldpp_dout(dpp, 5) << "Key: " << it.first << " Value: " << it.second << dendl;
+          ldpp_dout(dpp, 5) << "Key: " << json_stream_escaper(it.first)
+              << " Value: " << json_stream_escaper(it.second) << dendl;
         }
       } else {
-        ldpp_dout(dpp, 0) << "Malformed principal tags" << cl.as_string() << dendl;
+        ldpp_dout(dpp, 0) << "Malformed principal tags "
+            << json_stream_escaper(cl.as_string()) << dendl;
         throw std::system_error(EINVAL, std::system_category());
       }
     }
@@ -804,7 +808,8 @@ WebTokenEngine::authenticate( const DoutPrefixProvider* dpp,
       std::unique_ptr<rgw::sal::RGWRole> role = driver->get_role(role_name, role_tenant, role_account);
       int ret = role->load_by_name(dpp, y);
       if (ret < 0) {
-        ldpp_dout(dpp, 0) << "Role not found: name:" << role_name << " tenant: " << role_tenant << dendl;
+        ldpp_dout(dpp, 0) << "Role not found: name:" << json_stream_escaper(role_name)
+            << " tenant: " << json_stream_escaper(role_tenant) << dendl;
         return result_t::deny(-EACCES);
       }
 
@@ -870,7 +875,8 @@ int RGWSTSGetSessionToken::get_params()
     string err;
     uint64_t duration_in_secs = strict_strtoll(duration.c_str(), 10, &err);
     if (!err.empty()) {
-      ldpp_dout(this, 0) << "Invalid value of input duration: " << duration << dendl;
+      ldpp_dout(this, 0) << "Invalid value of input duration: "
+          << json_stream_escaper(duration) << dendl;
       return -EINVAL;
     }
 
@@ -966,7 +972,8 @@ int RGWSTSAssumeRoleWithWebIdentity::verify_permission(optional_yield y)
   string rArn = s->info.args.get("RoleArn");
   const auto& [ret, role] = sts.getRoleInfo(s, rArn, y);
   if (ret < 0) {
-    ldpp_dout(this, 0) << "failed to get role info using role arn: " << rArn << dendl;
+    ldpp_dout(this, 0) << "failed to get role info using role arn: "
+        << json_stream_escaper(rArn) << dendl;
     return ret;
   }
   auto arn = rgw::ARN::parse(rArn);
@@ -1067,7 +1074,8 @@ int RGWSTSAssumeRole::get_params()
 	s->cct->_conf.get_val<bool>("rgw_policy_reject_invalid_principals"));
     }
     catch (rgw::IAM::PolicyParseException& e) {
-      ldpp_dout(this, 0) << "failed to parse policy: " << e.what() << "policy" << policy << dendl;
+      ldpp_dout(this, 0) << "failed to parse policy: " << json_stream_escaper(e.what())
+          << "policy" << json_stream_escaper(policy) << dendl;
       s->err.message = e.what();
       return -ERR_MALFORMED_DOC;
     }
@@ -1103,7 +1111,8 @@ int RGWSTSAssumeRole::verify_permission(optional_yield y)
   string rArn = s->info.args.get("RoleArn");
   const auto& [ret, role] = sts.getRoleInfo(s, rArn, y);
   if (ret < 0) {
-    ldpp_dout(this, 0) << "failed to get role info using role arn: " << rArn << dendl;
+    ldpp_dout(this, 0) << "failed to get role info using role arn: "
+        << json_stream_escaper(rArn) << dendl;
     return ret;
   }
   auto arn = rgw::ARN::parse(rArn);

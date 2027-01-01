@@ -8,6 +8,7 @@
 #include <boost/algorithm/string/replace.hpp>
 
 #include "common/errno.h"
+#include "common/escape.h"
 #include "common/Formatter.h"
 #include "common/ceph_json.h"
 #include "common/ceph_time.h"
@@ -221,7 +222,8 @@ int AssumeRoleRequestBase::validate_input(const DoutPrefixProvider *dpp) const
 
     std::regex regex_roleSession("[A-Za-z0-9_=,.@-]+");
     if (! std::regex_match(roleSessionName, regex_roleSession)) {
-      ldpp_dout(dpp, 0) << "ERROR: Role session name is incorrect: " << roleSessionName << dendl;
+      ldpp_dout(dpp, 0) << "ERROR: Role session name is incorrect: "
+          << json_stream_escaper(roleSessionName) << dendl;
       return -EINVAL;
     }
   }
@@ -252,7 +254,8 @@ int AssumeRoleRequest::validate_input(const DoutPrefixProvider *dpp) const
 
     std::regex regex_externalId("[A-Za-z0-9_=,.@:/-]+");
     if (! std::regex_match(externalId, regex_externalId)) {
-      ldpp_dout(dpp, 0) << "ERROR: Invalid external Id: " << externalId << dendl;
+      ldpp_dout(dpp, 0) << "ERROR: Invalid external Id: "
+          << json_stream_escaper(externalId) << dendl;
       return -EINVAL;
     }
   }
@@ -264,7 +267,8 @@ int AssumeRoleRequest::validate_input(const DoutPrefixProvider *dpp) const
 
     std::regex regex_serialNumber("[A-Za-z0-9_=/:,.@-]+");
     if (! std::regex_match(serialNumber, regex_serialNumber)) {
-      ldpp_dout(dpp, 0) << "Incorrect serial number: " << serialNumber << dendl;
+      ldpp_dout(dpp, 0) << "Incorrect serial number: "
+          << json_stream_escaper(serialNumber) << dendl;
       return -EINVAL;
     }
   }
@@ -294,7 +298,7 @@ std::tuple<int, rgw::sal::RGWRole*> STSService::getRoleInfo(const DoutPrefixProv
     std::unique_ptr<rgw::sal::RGWRole> role = driver->get_role(roleName, tenant, account);
     if (int ret = role->load_by_name(dpp, y); ret < 0) {
       if (ret == -ENOENT) {
-        ldpp_dout(dpp, 0) << "Role doesn't exist: " << roleName << dendl;
+        ldpp_dout(dpp, 0) << "Role doesn't exist: " << json_stream_escaper(roleName) << dendl;
         ret = -ERR_NO_ROLE_FOUND;
       }
       return make_tuple(ret, nullptr);
@@ -308,14 +312,15 @@ std::tuple<int, rgw::sal::RGWRole*> STSService::getRoleInfo(const DoutPrefixProv
       }
       string r_path = role->get_path();
       if (path != r_path) {
-        ldpp_dout(dpp, 0) << "Invalid Role ARN: Path in ARN does not match with the role path: " << path << " " << r_path << dendl;
+        ldpp_dout(dpp, 0) << "Invalid Role ARN: Path in ARN does not match with the role path: "
+            << json_stream_escaper(path) << " " << r_path << dendl;
         return make_tuple(-EACCES, nullptr);
       }
       this->role = std::move(role);
       return make_tuple(0, this->role.get());
     }
   } else {
-    ldpp_dout(dpp, 0) << "Invalid role arn: " << arn << dendl;
+    ldpp_dout(dpp, 0) << "Invalid role arn: " << json_stream_escaper(arn) << dendl;
     return make_tuple(-EINVAL, nullptr);
   }
 }
