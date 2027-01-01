@@ -3712,7 +3712,7 @@ int RGWPostObj_ObjStore_S3::get_policy(optional_yield y)
       if (err_msg.empty()) {
 	err_msg = "Failed to parse policy";
       }
-      ldpp_dout(this, 0) << err_msg << dendl;
+      ldpp_dout(this, 0) << json_stream_escaper(err_msg) << dendl;
       return -EINVAL;
     }
 

@@ -251,7 +251,7 @@ int RGWPolicy::from_json(std::string_view json_in, string& err_msg)
   JSONParser parser;
   if (!parser.parse(json_in)) {
     err_msg = fmt::format("malformed JSON (RGWPolicy) length = {}:\n{}\n----\n", json_in.length(), json_in);
-    dout(0) << err_msg << dendl;
+    dout(0) << json_stream_escaper(err_msg) << dendl;
     return -EINVAL;
   }
 
