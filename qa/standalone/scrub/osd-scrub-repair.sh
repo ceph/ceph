@@ -6426,15 +6426,20 @@ EOF
 
 # Create an object having one snapshot, then corrupt its snapset on the Primary.
 # The original data is kept in $dir/ORIG_SNAP and $dir/ORIG_HEAD.
+# If the (optional) 4th parameter is 'watched', the object is left with a
+# registered watcher: the watching client is killed, and the watch does not
+# time out before the test ends.
 function create_with_corrupt_snapset() {
     local dir=$1
     local poolname=$2
     local objname=$3
+    local watched=${4:-}
 
     run_mon $dir a --osd_pool_default_size=3 || return 1
     run_mgr $dir x --mgr_stats_period=1 || return 1
     for osd in $(seq 0 2) ; do
-        run_osd $dir $osd || return 1
+        # the watch timeout only matters to the 'watched' variant
+        run_osd $dir $osd --osd_client_watch_timeout=900 || return 1
     done
     create_pool $poolname 1 1 || return 1
     wait_for_clean || return 1
@@ -6444,6 +6449,26 @@ function create_with_corrupt_snapset() {
     rados --pool $poolname put $objname $dir/ORIG_SNAP || return 1
     rados --pool $poolname mksnap snap1 || return 1
     rados --pool $poolname put $objname $dir/ORIG_HEAD || return 1
+
+    if [ "$watched" = "watched" ]; then
+        # 'rados watch' waits for input. Opening the fifo for both reading and
+        # writing keeps it waiting.
+        mkfifo $dir/watch_fifo || return 1
+        rados --pool $poolname watch $objname <> $dir/watch_fifo > $dir/watch_out 2>&1 &
+        local watcher_pid=$!
+        local registered=false
+        for i in $(seq 1 30) ; do
+            if rados --pool $poolname listwatchers $objname | grep -q watcher= ; then
+                registered=true
+                break
+            fi
+            sleep 1
+        done
+        # no 'unwatch' is sent: the watcher stays registered in the object info
+        kill -9 $watcher_pid
+        wait $watcher_pid 2>/dev/null
+        $registered || return 1
+    fi
 
     local primary=$(get_primary $poolname $objname)
     echo -n garbage > $dir/bad_snapset
@@ -6476,6 +6501,33 @@ function TEST_repair_corrupt_snapset_after_read() {
     diff $dir/ORIG_HEAD $dir/COPY || return 1
     rados --pool $poolname --snap snap1 get $objname $dir/COPY || return 1
     diff $dir/ORIG_SNAP $dir/COPY || return 1
+
+    pg_deep_scrub $pg || return 1
+    test "$(rados list-inconsistent-obj $pg | jq '.inconsistents | length')" = "0" || return 1
+}
+
+# As TEST_repair_corrupt_snapset_after_read, but the object has a watcher. The
+# failed read used to leave an object context with no snapset context, kept
+# alive by its watchers. The repair then crashed the Primary.
+function TEST_repair_corrupt_snapset_watched_after_read() {
+    local dir=$1
+    local poolname=csr_pool
+    local objname=ROBJ1
+
+    create_with_corrupt_snapset $dir $poolname $objname watched || return 1
+    local pg=$(get_pg $poolname $objname)
+
+    ! rados --pool $poolname get $objname $dir/COPY || return 1
+
+    repair $pg || return 1
+    wait_for_clean || return 1
+
+    rados --pool $poolname get $objname $dir/COPY || return 1
+    diff $dir/ORIG_HEAD $dir/COPY || return 1
+    rados --pool $poolname --snap snap1 get $objname $dir/COPY || return 1
+    diff $dir/ORIG_SNAP $dir/COPY || return 1
+    # the watcher is still registered
+    test "$(rados --pool $poolname listwatchers $objname | grep -c watcher=)" = "1" || return 1
 
     pg_deep_scrub $pg || return 1
     test "$(rados list-inconsistent-obj $pg | jq '.inconsistents | length')" = "0" || return 1
