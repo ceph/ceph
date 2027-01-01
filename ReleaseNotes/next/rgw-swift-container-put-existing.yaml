@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Swift container PUT on an existing container is now idempotent and updates
+          its metadata, including ACLs, instead of failing with `409` when the ACL or
+          object lock setting differs. Changing the zonegroup or storage policy of an
+          existing container is still rejected.
