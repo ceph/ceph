@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          CopyObject now rejects the `x-amz-object-lock-mode`,
+          `x-amz-object-lock-retain-until-date` and `x-amz-object-lock-legal-hold`
+          headers with `400 InvalidRequest` when the destination bucket does not
+          have object lock enabled, as PutObject and CreateMultipartUpload already
+          did. Previously the copy succeeded and the headers were silently ignored.
