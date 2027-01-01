@@ -30,6 +30,8 @@ On systemd-based deployments, inspect the unit status for more detail::
   systemctl status ceph-radosgw@rgw.`hostname -s`
   journalctl -u ceph-radosgw@rgw.`hostname -s`
 
+.. _rgw_troubleshooting_http_errors:
+
 HTTP Request Errors
 ===================
 
@@ -45,6 +47,10 @@ is running (see :ref:`rados-operating-daemons`) and that clients are connecting
 to the Beast port configured in ``rgw_frontends``. While the daemon is up,
 ``ceph --admin-daemon <socket> help`` lists in-process diagnostics (see below).
 
+When ops logging is enabled, compare the RGW ops log ``error_code`` and
+``error_ret`` fields with the ``radosgw`` daemon line ``op status=`` for the
+same ``trans_id``. See :doc:`ops-log` for field meanings and RGW-specific error
+codes (e.g. ``ConnectionReset`` vs ``UnknownError`` behind a proxy 502).
 
 Crashed ``radosgw`` process
 ===========================
