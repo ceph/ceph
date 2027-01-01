@@ -6435,14 +6435,14 @@ function create_with_corrupt_snapset() {
     local objname=$3
     local watched=${4:-}
 
-    run_mon $dir a --osd_pool_default_size=3 || return 1
-    run_mgr $dir x --mgr_stats_period=1 || return 1
-    for osd in $(seq 0 2) ; do
+    local -A cluster_conf=(
+        ['osds_num']="3"
+        ['pgs_in_pool']="1"
+        ['pool_name']="$poolname"
         # the watch timeout only matters to the 'watched' variant
-        run_osd $dir $osd --osd_client_watch_timeout=900 || return 1
-    done
-    create_pool $poolname 1 1 || return 1
-    wait_for_clean || return 1
+        ['extras']="--osd_client_watch_timeout=900"
+    )
+    standard_scrub_cluster $dir cluster_conf || return 1
 
     echo "before the snapshot" > $dir/ORIG_SNAP
     echo "after the snapshot" > $dir/ORIG_HEAD
