@@ -98,7 +98,9 @@ class StoreDriver : public Driver {
     StoreDriver() {}
     virtual ~StoreDriver() = default;
 
-    virtual uint64_t get_new_req_id() override {
+    // if inlined into a coroutine, it may use the random engine of the thread
+    // the coroutine ran on before
+    [[gnu::noinline]] virtual uint64_t get_new_req_id() override {
       return ceph::util::generate_random_number<uint64_t>();
     }
 
