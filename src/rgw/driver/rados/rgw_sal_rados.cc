@@ -3510,7 +3510,8 @@ int RadosObject::restore_obj_from_cloud(Bucket* bucket,
       decode(m, attr_iter->second);
       m.get_tier_config(&tier_config);
     } catch (const std::exception& e) {
-      ldpp_dout(dpp, -1) << "Error reading manifest of object:" << get_key() << dendl;
+      ldpp_dout(dpp, -1) << "Error reading manifest of object:"
+          << json_stream_escaper(fmt::format("{}", get_key())) << dendl;
       return -EIO;
     }
   }
@@ -3547,8 +3548,10 @@ int RadosObject::restore_obj_from_cloud(Bucket* bucket,
 
   ldpp_dout(dpp, 20) << "Restoring object(" << get_key() << ") from the cloud endpoint(" << endpoint << ")" << dendl;
 
+  const std::string obj_name = fmt::format("{}", get_key());
   if (days && days == 0) {
-    ldpp_dout(dpp, 0) << "Days = 0 not valid; Not restoring object (" << get_key() << ") from the cloud endpoint(" << endpoint << ")" << dendl;
+    ldpp_dout(dpp, 0) << "Days = 0 not valid; Not restoring object ("
+        << json_stream_escaper(obj_name) << ") from the cloud endpoint(" << endpoint << ")" << dendl;
     return 0;
   }
 
@@ -3560,7 +3563,8 @@ int RadosObject::restore_obj_from_cloud(Bucket* bucket,
                                 tier_config, days, in_progress, size, dpp, y);
 
   if (ret < 0) { //failed to restore
-    ldpp_dout(dpp, 0) << "Restoring object(" << get_key() << ") from the cloud endpoint(" << endpoint << ") failed, ret=" << ret << dendl;
+    ldpp_dout(dpp, 0) << "Restoring object(" << json_stream_escaper(obj_name)
+        << ") from the cloud endpoint(" << endpoint << ") failed, ret=" << ret << dendl;
 
     rgw_placement_rule target_placement;
     target_placement.inherit_from(tier_ctx.bucket_info.placement_rule);
@@ -3578,7 +3582,8 @@ int RadosObject::restore_obj_from_cloud(Bucket* bucket,
 			   target_placement, tier_ctx.obj);
 
     if (reset_ret < 0) {
-      ldpp_dout(dpp, 0) << " Reset to cloud_tier of object(" << get_key() << ") from the cloud endpoint(" << endpoint << ") failed, ret=" << reset_ret << dendl;
+      ldpp_dout(dpp, 0) << " Reset to cloud_tier of object(" << json_stream_escaper(obj_name)
+          << ") from the cloud endpoint(" << endpoint << ") failed, ret=" << reset_ret << dendl;
     }
     return ret;
   }
@@ -3631,13 +3636,16 @@ int RadosObject::transition_to_cloud(Bucket* bucket,
   tier_ctx.location_constraint = rtier->get_rt().t.s3.location_constraint;
   tier_ctx.retain_current_version = rtier->get_rt().retain_current_version;
 
-  ldpp_dout(dpp, 0) << "Transitioning object(" << o.key << ") to the cloud endpoint(" << endpoint << ")" << dendl;
+  const std::string obj_name = fmt::format("{}", rgw_obj_key(o.key));
+  ldpp_dout(dpp, 0) << "Transitioning object(" << json_stream_escaper(obj_name)
+      << ") to the cloud endpoint(" << endpoint << ")" << dendl;
 
   /* Transition object to cloud end point */
   int ret = rgw_cloud_tier_transfer_object(tier_ctx, cloud_targets);
 
   if (ret < 0) {
-    ldpp_dout(dpp, 0) << "ERROR: failed to transfer object(" << o.key << ") to the cloud endpoint(" << endpoint << ") ret=" << ret << dendl;
+    ldpp_dout(dpp, 0) << "ERROR: failed to transfer object(" << json_stream_escaper(obj_name)
+        << ") to the cloud endpoint(" << endpoint << ") ret=" << ret << dendl;
     return ret;
   }
 
@@ -3649,13 +3657,15 @@ int RadosObject::transition_to_cloud(Bucket* bucket,
 
     ret = read_op->prepare(y, dpp);
     if (ret < 0) {
-      ldpp_dout(dpp, 0) << "ERROR: Updating tier object(" << o.key << ") failed ret=" << ret << dendl;
+      ldpp_dout(dpp, 0) << "ERROR: Updating tier object(" << json_stream_escaper(obj_name)
+          << ") failed ret=" << ret << dendl;
       return ret;
     }
 
     if (read_mtime != tier_ctx.o.meta.mtime) {
       /* raced */
-      ldpp_dout(dpp, 0) << "ERROR: Updating tier object(" << o.key << ") failed ret=" << -ECANCELED << dendl;
+      ldpp_dout(dpp, 0) << "ERROR: Updating tier object(" << json_stream_escaper(obj_name)
+          << ") failed ret=" << -ECANCELED << dendl;
       return -ECANCELED;
     }
 

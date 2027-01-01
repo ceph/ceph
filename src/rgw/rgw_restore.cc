@@ -19,6 +19,7 @@
 #include "common/Clock.h" // for ceph_clock_now()
 #include "common/Formatter.h"
 #include "common/containers.h"
+#include "common/escape.h"
 #include "common/split.h"
 #include <common/errno.h>
 #include "include/random.h"
@@ -203,7 +204,7 @@ static inline std::ostream& operator<<(std::ostream &os, RestoreEntry& ent) {
   os << "<ent: bucket=";
   os << ent.bucket;
   os << "; obj_key=";
-  os << ent.obj_key;
+  os << json_stream_escaper(fmt::format("{}", ent.obj_key));
   os << "; days=";
   os << ent.days;
   os << "; zone_id=";
@@ -481,7 +482,7 @@ int Restore::process_restore_entry(RestoreEntry& entry, optional_yield y)
 
   if (ret < 0) {
     ldpp_dout(this, -1) << __PRETTY_FUNCTION__ << ": ERROR: get_object for "
-	   	       << entry.obj_key	  
+		       << json_stream_escaper(fmt::format("{}", entry.obj_key))
 		       << " failed" << dendl;
     return ret;
   }
