@@ -413,7 +413,7 @@ the log level is checked; the memory level is not, because in-memory logs are
 not written to the output log during normal operation.
 
 After a subsystem has stayed at or above the threshold for
-:confval:`high_debug_level_reset_timeout` (300 seconds by default), the daemon
+:confval:`high_debug_level_reset_timeout`, the daemon
 reverts it to the last log and memory levels it had below the threshold, and
 logs a message similar to the following::
 

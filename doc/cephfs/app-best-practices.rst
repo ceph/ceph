@@ -135,8 +135,9 @@ throughput (10--15 kops/s), low latency, and resource efficiency for
 workloads similar to the SWBUILD benchmark.
 
 ``mds_cache_memory_limit`` is not a hard cap.  The MDS may grow well past the
-configured limit before it raises ``MDS_CACHE_OVERSIZED``, because
-:confval:`mds_health_cache_threshold` defaults to ``1.5`` (150% of the limit;
+configured limit before it raises ``MDS_CACHE_OVERSIZED``, because the MDS
+raises that health warning only once the cache reaches
+:confval:`mds_health_cache_threshold` times the limit (1.5 by default;
 see :doc:`cache-configuration`).  Plan host RAM for that headroom plus the
 daemon's non-cache footprint: a 128 GiB cache setting typically wants on the
 order of 200+ GiB of free RAM on the MDS host before other services are

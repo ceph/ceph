@@ -313,7 +313,8 @@ currently not supported.
 
 When adding objects and buckets outside of NFS, those objects will
 appear in the NFS namespace in the time set by
-``rgw_nfs_namespace_expire_secs``, which defaults to 300 seconds (5 minutes).
+:confval:`rgw_nfs_namespace_expire_secs`.
+
 Override the default value for ``rgw_nfs_namespace_expire_secs`` in the
 Ceph configuration file to change the refresh rate.
 
@@ -376,7 +377,9 @@ starts a new upload when the first write is sent to a file at offset
 0, and finalizes the upload when no new writes to the file have been
 seen for a period of time, by default, 10 seconds. To change this
 timeout, set an alternate value for ``rgw_nfs_write_completion_interval_s``
-in the RGW section(s) of the Ceph configuration file. 
+in the RGW section(s) of the Ceph configuration file.
+
+.. confval:: rgw_nfs_namespace_expire_secs
 
 References
 ==========

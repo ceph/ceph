@@ -105,3 +105,5 @@ each failure domain for a PG, exactly for up to 16 failure domains and by
 sampling for more.
 
 See :ref:`pgcalc` to choose the number of PGs for each pool.
+
+.. confval:: mon_osd_backfillfull_ratio
