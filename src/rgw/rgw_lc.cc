@@ -21,6 +21,7 @@
 #include "common/async/spawn_throttle.h"
 #include "common/Formatter.h"
 #include "common/containers.h"
+#include "common/escape.h"
 #include "common/split.h"
 #include <common/errno.h>
 #include "include/random.h"
@@ -1281,7 +1282,7 @@ public:
            rgw::notify::LifecycleExpirationDeleteMarkerCreated});
       if (r < 0) {
 	ldpp_dout(oc.dpp, 0) << "ERROR: current is-dm remove_expired_obj "
-			 << oc.bucket << ":" << o.key
+			 << oc.bucket << ":" << json_stream_escaper(fmt::format("{}", rgw_obj_key(o.key)))
 			 << " " << cpp_strerror(r) << dendl;
       return r;
       }
@@ -1298,7 +1299,7 @@ public:
                              lifecycle_delete_object_op);
       if (r < 0) {
 	ldpp_dout(oc.dpp, 0) << "ERROR: remove_expired_obj "
-			 << oc.bucket << ":" << o.key
+			 << oc.bucket << ":" << json_stream_escaper(fmt::format("{}", rgw_obj_key(o.key)))
 			 << " " << cpp_strerror(r) << dendl;
 	return r;
       }
@@ -1356,7 +1357,7 @@ public:
                                lifecycle_delete_object_op);
     if (r < 0) {
       ldpp_dout(oc.dpp, 0) << "ERROR: remove_expired_obj (non-current expiration) " 
-			   << oc.bucket << ":" << o.key
+			   << oc.bucket << ":" << json_stream_escaper(fmt::format("{}", rgw_obj_key(o.key)))
 			   << " " << cpp_strerror(r) << dendl;
       return r;
     }
@@ -1405,7 +1406,7 @@ public:
          rgw::notify::LifecycleExpirationDeleteMarkerCreated});
     if (r < 0) {
       ldpp_dout(oc.dpp, 0) << "ERROR: remove_expired_obj (delete marker expiration) "
-		       << oc.bucket << ":" << o.key
+		       << oc.bucket << ":" << json_stream_escaper(fmt::format("{}", rgw_obj_key(o.key)))
 		       << " " << cpp_strerror(r)
 		       << dendl;
       return r;
@@ -1566,7 +1567,8 @@ public:
     if (delete_object) {
       ret = delete_tier_obj(oc, y);
       if (ret < 0) {
-        ldpp_dout(oc.dpp, 0) << "ERROR: Deleting tier object(" << oc.o.key << ") failed ret=" << ret << dendl;
+        ldpp_dout(oc.dpp, 0) << "ERROR: Deleting tier object("
+                             << json_stream_escaper(fmt::format("{}", rgw_obj_key(oc.o.key))) << ") failed ret=" << ret << dendl;
         return ret;
       }
     }
@@ -1641,7 +1643,7 @@ public:
     if (r < 0) {
       ldpp_dout(oc.dpp, 1)
 	<< "WARNING: notify reservation failed for transition of object k="
-	<< oc.o.key
+	<< json_stream_escaper(fmt::format("{}", rgw_obj_key(oc.o.key)))
 	<< dendl;
     }
 
@@ -1667,7 +1669,8 @@ public:
 
       r = transition_obj_to_cloud(oc, y);
       if (r < 0) {
-        ldpp_dout(oc.dpp, 0) << "ERROR: failed to transition obj(key:" << oc.o.key << ") to cloud (r=" << r << ")"
+        ldpp_dout(oc.dpp, 0) << "ERROR: failed to transition obj(key:"
+                             << json_stream_escaper(fmt::format("{}", rgw_obj_key(oc.o.key))) << ") to cloud (r=" << r << ")"
                              << dendl;
         return r;
       }
@@ -1676,7 +1679,7 @@ public:
         ldpp_dout(oc.dpp, 0) << "ERROR: non existent dest placement: "
 	  		     << target_placement
                              << " bucket="<< oc.bucket
-                             << " rule_id=" << oc.op.id << dendl;
+                             << " rule_id=" << json_stream_escaper(oc.op.id) << dendl;
         return -EINVAL;
       }
 
@@ -1686,7 +1689,7 @@ public:
                                  o.versioned_epoch, oc.dpp, y, flags);
       if (r < 0) {
         ldpp_dout(oc.dpp, 0) << "ERROR: failed to transition obj " 
-			     << oc.bucket << ":" << o.key 
+			     << oc.bucket << ":" << json_stream_escaper(fmt::format("{}", rgw_obj_key(o.key)))
 			     << " -> " << transition.storage_class 
 			     << " " << cpp_strerror(r)
 			     << (r == -ECANCELED ? " (object changed concurrently)" : "")
@@ -1858,9 +1861,10 @@ int LCOpRule::execute(LCOpAction& action,
 
   int r = action.process(ctx, y);
   if (r < 0) {
+    const std::string obj_name = fmt::format("{}", rgw_obj_key(o.key));
     ldpp_dout(dpp, 0) << "ERROR: lifecycle action failed on "
-		      << env.bucket << ":" << o.key
-		      << " rule_id=" << env.op.id
+		      << env.bucket << ":" << json_stream_escaper(obj_name)
+		      << " rule_id=" << json_stream_escaper(env.op.id)
 		      << " " << cpp_strerror(r) << dendl;
     return r;
   }
