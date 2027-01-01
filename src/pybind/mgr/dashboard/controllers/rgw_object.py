@@ -20,6 +20,8 @@ OBJECT_LIST_SCHEMA = {
     'key_count': (int, 'Number of entries (objects and common prefixes) returned'),
     'prefix': (str, 'Prefix used for the request'),
     'next_continuation_token': (str, 'Token to pass as continuation_token to get the next page'),
+    'bucket_num_objects': (int, 'Number of objects of the whole bucket (bucket statistics, '
+                                'independent of prefix and delimiter)'),
 }
 
 

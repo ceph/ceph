@@ -111,6 +111,8 @@ import ToolsIcon from '@carbon/icons/es/tools/32';
 import UserAccessLocked from '@carbon/icons/es/user--access-locked/16';
 import UserAdmin from '@carbon/icons/es/user--admin/16';
 import TrashCanIcon from '@carbon/icons/es/trash-can/16';
+import FolderIcon from '@carbon/icons/es/folder/16';
+import DocumentIcon from '@carbon/icons/es/document/16';
 
 import { ProductiveCardComponent } from '~/app/shared/components/productive-card/productive-card.component';
 import { TimePickerComponent } from '~/app/shared/components/time-picker/time-picker.component';
@@ -151,6 +153,7 @@ import { RgwBucketResourcePageComponent } from './rgw-bucket-resource-page/rgw-b
 import { RgwBucketResourceBreadcrumbResolver } from './rgw-bucket-resource-page/rgw-bucket-resource-breadcrumb.resolver';
 import { RgwBucketTagsTableComponent } from './rgw-bucket-tags-table/rgw-bucket-tags-table.component';
 import { RgwObjectListComponent } from './rgw-object-list/rgw-object-list.component';
+import { RgwObjectListBreadcrumbResolver } from './rgw-object-list/rgw-object-list-breadcrumb.resolver';
 
 @NgModule({
   imports: [
@@ -300,7 +303,9 @@ export class RgwModule {
       ToolsIcon,
       UserAccessLocked,
       UserAdmin,
-      TrashCanIcon
+      TrashCanIcon,
+      FolderIcon,
+      DocumentIcon
     ]);
   }
 }
@@ -425,7 +430,7 @@ const routes: Routes = [
           {
             path: 'objects',
             component: RgwObjectListComponent,
-            data: { breadcrumbs: 'Objects' }
+            data: { breadcrumbs: RgwObjectListBreadcrumbResolver }
           },
           {
             path: 'configuration',

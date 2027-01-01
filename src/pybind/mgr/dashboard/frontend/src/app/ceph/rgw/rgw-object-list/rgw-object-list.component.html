@@ -1,12 +1,49 @@
 <cd-table
   #table
+  [headerTitle]="bucketName"
+  headerDescription="View and manage objects in this bucket."
+  i18n-headerDescription
   [data]="objects"
   [columns]="columns"
   columnMode="flex"
   [sorts]="sorts"
   [autoReload]="false"
+  [serverSide]="true"
+  [count]="count"
+  [maxLimit]="maxPageSize"
+  [pageSelectThreshold]="pageSelectThreshold"
   identifier="key"
   (fetchData)="getObjectsList($event)"
   [status]="tableStatus"
 >
 </cd-table>
+
+<ng-template
+  #nameTpl
+  let-row="data.row"
+>
+  <div
+    cdsStack="horizontal"
+    [gap]="4"
+  >
+    @if (row.type === rowType.folder) {
+      <svg
+        [cdsIcon]="icons.folder"
+        [size]="icons.size16"
+      ></svg>
+      <a
+        cdsLink
+        [routerLink]="[]"
+        [queryParams]="folderQueryParams(row.key)"
+        queryParamsHandling="merge"
+        >{{ row.name }}</a
+      >
+    } @else {
+      <svg
+        [cdsIcon]="icons.document"
+        [size]="icons.size16"
+      ></svg>
+      <span>{{ row.name }}</span>
+    }
+  </div>
+</ng-template>

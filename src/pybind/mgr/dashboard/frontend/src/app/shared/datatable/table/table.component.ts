@@ -163,6 +163,10 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
   limit? = TABLE_LIST_LIMIT;
   @Input()
   maxLimit? = 9999;
+  // Max number of pages for which the pagination shows a page dropdown
+  // instead of a number input.
+  @Input()
+  pageSelectThreshold = 1000;
   // Has the row details?
   @Input()
   hasDetails = false;

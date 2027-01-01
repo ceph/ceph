@@ -23321,6 +23321,10 @@ paths:
             application/json:
               schema:
                 properties:
+                  bucket_num_objects:
+                    description: Number of objects of the whole bucket (bucket statistics,
+                      independent of prefix and delimiter)
+                    type: integer
                   common_prefixes:
                     description: Keys grouped by the delimiter ("folders")
                     items:
@@ -23373,10 +23377,15 @@ paths:
                 - key_count
                 - prefix
                 - next_continuation_token
+                - bucket_num_objects
                 type: object
             application/vnd.ceph.api.v1.0+json:
               schema:
                 properties:
+                  bucket_num_objects:
+                    description: Number of objects of the whole bucket (bucket statistics,
+                      independent of prefix and delimiter)
+                    type: integer
                   common_prefixes:
                     description: Keys grouped by the delimiter ("folders")
                     items:

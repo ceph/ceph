@@ -58,4 +58,7 @@ export interface IBreadcrumb {
   text: string;
   path: string;
   disableSplit?: boolean;
+  // Tells crumbs apart when they have the same text, which are otherwise
+  // dropped as duplicates (e.g. folders named like the bucket).
+  id?: string;
 }

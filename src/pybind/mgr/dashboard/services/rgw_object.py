@@ -53,6 +53,19 @@ class RgwObjects:
         accounts = RgwAccounts.get_accounts(daemon_name)
         return owner if owner not in accounts else RgwServiceManager.user
 
+    @staticmethod
+    def _get_num_objects(bucket_info: Dict[str, Any]) -> int:
+        """
+        >>> RgwObjects._get_num_objects({'usage': {'rgw.main': {'num_objects': 7}}})
+        7
+        >>> RgwObjects._get_num_objects({'usage': {}})
+        0
+        >>> RgwObjects._get_num_objects({})
+        0
+        """
+        usage = bucket_info.get('usage') or {}
+        return (usage.get('rgw.main') or {}).get('num_objects') or 0
+
     @classmethod
     def _validate_max_keys(cls, max_keys: Union[int, str]) -> int:
         try:
@@ -73,7 +86,10 @@ class RgwObjects:
                      continuation_token: Optional[str] = None,
                      daemon_name: Optional[str] = None) -> Dict[str, Any]:
         """
-        List one page of the objects of a bucket.
+        List one page of the objects of a bucket. The result also contains
+        'bucket_num_objects', the number of objects of the whole bucket as
+        reported by the bucket statistics. S3 can't tell the total of a
+        listing, this lets clients size a paginator without listing everything.
         :param bucket: Bucket name, [<tenant>/]<bucket>.
         :param prefix: Only return keys starting with this prefix.
         :param delimiter: Group keys sharing the prefix up to the delimiter.
@@ -86,6 +102,7 @@ class RgwObjects:
         s3_bucket_name = cls.get_s3_bucket_name(bucket_info['bucket'], bucket_info['tenant'])
         owner = cls._get_owner(bucket_info['owner'], daemon_name)
         rgw_client = RgwClient.instance(owner, daemon_name)
-        return rgw_client.list_objects(s3_bucket_name, prefix=prefix, delimiter=delimiter,
-                                       max_keys=max_keys,
-                                       continuation_token=continuation_token)
+        result = rgw_client.list_objects(s3_bucket_name, prefix=prefix, delimiter=delimiter,
+                                         max_keys=max_keys,
+                                         continuation_token=continuation_token)
+        return {**result, 'bucket_num_objects': cls._get_num_objects(bucket_info)}

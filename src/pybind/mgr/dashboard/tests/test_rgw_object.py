@@ -66,6 +66,8 @@ class RgwObjectControllerTestCase(ControllerTestCase):
 @patch('dashboard.services.rgw_object.RgwClient')
 class RgwObjectsServiceTest(TestCase):
     BUCKET_INFO = '{"bucket": "b1", "tenant": "", "owner": "testuser"}'
+    BUCKET_INFO_WITH_USAGE = ('{"bucket": "b1", "tenant": "", "owner": "testuser", '
+                              '"usage": {"rgw.main": {"num_objects": 42}}}')
 
     def test_get_s3_bucket_name(self, _mock_client, _mock_accounts):
         self.assertEqual(RgwObjects.get_s3_bucket_name('b1'), 'b1')
@@ -79,13 +81,24 @@ class RgwObjectsServiceTest(TestCase):
 
         result = RgwObjects.list_objects('b1')
 
-        self.assertEqual(result, LIST_RESULT)
+        self.assertEqual(result, {**LIST_RESULT, 'bucket_num_objects': 0})
         mock_client.admin_instance.assert_called_once_with(daemon_name=None)
         mock_client.admin_instance.return_value.proxy.assert_called_once_with(
             'GET', 'bucket', {'bucket': 'b1'}, None)
         mock_client.instance.assert_called_once_with('testuser', None)
         mock_client.instance.return_value.list_objects.assert_called_once_with(
             'b1', prefix=None, delimiter=None, max_keys=1000, continuation_token=None)
+
+    def test_list_objects_bucket_num_objects(self, mock_client, mock_accounts):
+        mock_client.admin_instance.return_value.proxy.return_value = self.BUCKET_INFO_WITH_USAGE
+        mock_accounts.get_accounts.return_value = []
+        mock_client.instance.return_value.list_objects.return_value = LIST_RESULT
+
+        result = RgwObjects.list_objects('b1', prefix='logs/')
+
+        self.assertEqual(result['bucket_num_objects'], 42)
+        # the result of the client must not be modified
+        self.assertNotIn('bucket_num_objects', LIST_RESULT)
 
     def test_list_objects_prefix_and_pagination(self, mock_client, mock_accounts):
         mock_client.admin_instance.return_value.proxy.return_value = self.BUCKET_INFO
