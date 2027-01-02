@@ -1113,6 +1113,59 @@ protected:
     }
   }
 
+  // Helper - make osd the primary in a new epoch without granting any up_thru
+  void move_primary(int osd)
+  {
+    dout(0) << "= move_primary to osd." << osd << " =" << dendl;
+    acting_primary = osd;
+    up_primary = osd;
+    OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+    pending_inc.fsid = osdmap->get_fsid();
+    apply_incremental(pending_inc);
+  }
+
+  // Helper for https://tracker.ceph.com/issues/82691
+  // Writes 1 and 2 complete on all shards. Write 3 reaches only osd, which
+  // cannot roll it back. osd becomes the primary, rewinds write 3 (so the
+  // object becomes missing) and waits for up_thru. Before up_thru arrives
+  // OSD 0 becomes the primary again and must still learn that osd is missing
+  // the object.
+  void test_peering_interrupted_after_rewind(int osd)
+  {
+    test_create_peering_state();
+    test_init();
+    test_event_initialize();
+    test_peering();
+    verify_all_active_clean();
+    eversion_t v1 = test_append_log_entry();
+    eversion_t v2 = test_append_log_entry();
+    test_append_log_entry(ss_all, ss({osd}));
+
+    move_primary(osd);
+    test_event_advance_map();
+    test_event_activate_map();
+    dispatch_all();
+    PeeringState *ps = get_ps(osd);
+    EXPECT_TRUE(ps->get_need_up_thru());
+    EXPECT_EQ(1u, ps->get_num_missing());
+    EXPECT_EQ(v2, ps->get_info().last_update);
+    // The missing object needs v2, so last_complete must be below it
+    EXPECT_EQ(v1, ps->get_info().last_complete);
+
+    move_primary(0);
+    test_peering();
+    pg_shard_t shard = get_listener(osd)->pg_whoami;
+    EXPECT_EQ(1u, ps->get_num_missing());
+    ASSERT_EQ(1u, get_ps(0)->get_peer_missing(shard).num_missing());
+    verify_primary_active_recovering(0);
+    test_begin_peer_recover(osd, osd);
+    test_on_peer_recover(osd, osd, v2);
+    test_recover_got(osd, v2);
+    test_object_recovered();
+    test_event_all_replicas_recovered();
+    verify_all_active_clean(v2);
+  }
+
   // ============================================================================
   // Verification Helper Functions
   // ============================================================================
@@ -2626,6 +2679,21 @@ TEST_F(PeeringStateTest, Issue73891) {
   osd_up(1, 1);
   test_peering();
   verify_logs(); // Without fix will fail
+}
+
+// https://tracker.ceph.com/issues/82691 with a classic EC pool, as seen in
+// teuthology. Shard 1 is the interim primary.
+TEST_F(PeeringStateTest, Issue82691_classic_ec) {
+  dout(0) << "== Issue82691_classic_ec ==" << dendl;
+  create_ec_pool(2, 2, false);
+  test_peering_interrupted_after_rewind(1);
+}
+
+// https://tracker.ceph.com/issues/82691 with an optimized EC pool. Shard 1
+// cannot be a primary, so shard 2 is the interim primary.
+TEST_F(PeeringStateTest, Issue82691_optimized_ec) {
+  dout(0) << "== Issue82691_optimized_ec ==" << dendl;
+  test_peering_interrupted_after_rewind(2);
 }
 
 // Multi-OSD test of peering for fix for https://tracker.ceph.com/issues/74218

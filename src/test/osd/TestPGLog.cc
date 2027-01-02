@@ -475,7 +475,8 @@ TEST_F(PGLogTest, rewind_divergent_log) {
     EXPECT_EQ(2U, log.log.size());
     EXPECT_TRUE(remove_snap.empty());
     EXPECT_EQ(newhead, info.last_update);
-    EXPECT_EQ(newhead, info.last_complete);
+    // The divergent object is missing at (1,4), so last_complete is (1,1)
+    EXPECT_EQ(eversion_t(1, 1), info.last_complete);
     EXPECT_TRUE(is_dirty());
     EXPECT_TRUE(dirty_info);
     EXPECT_TRUE(dirty_big_info);
@@ -4302,6 +4303,103 @@ TEST_F(PGLogTest, reset_complete_to_empty_log_and_need_beyond_head) {
     ASSERT_TRUE(log.complete_to != log.log.end());
     EXPECT_EQ(eversion_t(1, 3), log.complete_to->version);
     EXPECT_EQ(eversion_t(1, 2), info.last_complete);
+  }
+}
+
+// rewind_divergent_log and merge_log can leave nothing missing while
+// last_complete is behind last_update. last_complete must then move up to
+// last_update, as it does on activation. last_complete and the missing set
+// both cover only the objects up to last_backfill, so a shard that is being
+// backfilled is no different.
+TEST_F(PGLogTest, merge_leaves_nothing_missing) {
+  hobject_t a = mk_obj(1);
+  hobject_t b = mk_obj(2);
+  if (b < a) {
+    std::swap(a, b);
+  }
+  const pg_shard_t shard(0, shard_id_t::NO_SHARD);
+  for (bool ec_optimizations : {false, true}) {
+    for (const hobject_t &last_backfill : {hobject_t(hobject_t::get_max()), a}) {
+      SCOPED_TRACE(testing::Message() << "ec_optimizations " << ec_optimizations
+                   << " last_backfill " << last_backfill);
+      pg_info_t info;
+      LogHandler h;
+      bool dirty_info = false;
+      bool dirty_big_info = false;
+      auto start = [&](std::list<pg_log_entry_t> entries) {
+        clear();
+        missing.may_include_deletes = true;
+        info = pg_info_t();
+        info.last_backfill = last_backfill;
+        info.log_tail = log.tail = eversion_t(1, 0);
+        for (auto &e : entries) {
+          log.add(e);
+        }
+        info.last_update = info.last_complete = log.head;
+        dirty_info = dirty_big_info = false;
+      };
+      auto merge = [&](std::list<pg_log_entry_t> entries) {
+        pg_log_t olog;
+        olog.tail = eversion_t(1, 0);
+        olog.log.insert(olog.log.end(), entries.begin(), entries.end());
+        olog.head = entries.back().version;
+        pg_info_t oinfo;
+        oinfo.last_update = oinfo.last_complete = olog.head;
+        merge_log(oinfo, std::move(olog), pg_shard_t(1, shard_id_t::NO_SHARD),
+                  info, test_pool, shard, &h, dirty_info, dirty_big_info,
+                  ec_optimizations);
+      };
+      auto check = [&](eversion_t head) {
+        EXPECT_FALSE(missing.have_missing());
+        EXPECT_EQ(head, info.last_update);
+        EXPECT_EQ(head, info.last_complete);
+        EXPECT_EQ(last_backfill, info.last_backfill);
+        EXPECT_TRUE(log.complete_to == log.log.end());
+        EXPECT_TRUE(dirty_info);
+      };
+      const auto a1 = mk_ple_mod(a, eversion_t(1, 1), eversion_t(1, 0));
+      const auto a2 = mk_ple_mod(a, eversion_t(1, 2), eversion_t(1, 1));
+      {
+        SCOPED_TRACE("rewind to an entry in our log");
+        start({a1, a2});
+        missing.add(a, eversion_t(1, 2), eversion_t(1, 1), false);
+        reset_complete_to(&info, ec_optimizations);
+        rewind_divergent_log(eversion_t(1, 1), info, &h, dirty_info,
+                             dirty_big_info, ec_optimizations, shard,
+                             test_pool);
+        check(eversion_t(1, 1));
+      }
+      {
+        SCOPED_TRACE("rewind our whole log");
+        start({a1});
+        missing.add(a, eversion_t(1, 1), eversion_t(1, 0), false);
+        reset_complete_to(&info, ec_optimizations);
+        rewind_divergent_log(eversion_t(1, 0), info, &h, dirty_info,
+                             dirty_big_info, ec_optimizations, shard,
+                             test_pool);
+        check(eversion_t(1, 0));
+      }
+      {
+        SCOPED_TRACE("divergent entry replaced by an error entry");
+        start({a1, a2});
+        missing.add(a, eversion_t(1, 2), eversion_t(1, 1), false);
+        reset_complete_to(&info, ec_optimizations);
+        merge({a1, mk_ple_err(a, eversion_t(2, 2))});
+        check(eversion_t(2, 2));
+      }
+      {
+        SCOPED_TRACE("nothing missing, only an error entry to add");
+        start({a1});
+        merge({a1, mk_ple_err(a, eversion_t(1, 2))});
+        check(eversion_t(1, 2));
+      }
+      if (!last_backfill.is_max()) {
+        SCOPED_TRACE("only an entry beyond last_backfill to add");
+        start({a1});
+        merge({a1, mk_ple_mod(b, eversion_t(1, 2), eversion_t(1, 0))});
+        check(eversion_t(1, 2));
+      }
+    }
   }
 }
 
