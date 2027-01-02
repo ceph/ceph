@@ -960,7 +960,8 @@ MDSCacheObject *MDCache::get_object(const MDSCacheObjectInfo &info)
 */
 mds_rank_t MDCache::hash_into_rank_bucket(inodeno_t ino, frag_t fg)
 {
-  const mds_rank_t max_mds = mds->mdsmap->get_max_mds();
+  const mds_rank_t max_mds = std::min<int>(mds->mdsmap->get_max_mds(),
+					   mds->mdsmap->get_num_in_mds());
   if (max_mds == 0)
     return MDS_RANK_NONE;
   uint64_t hash = rjhash64(ino);
@@ -15011,8 +15012,14 @@ void MDCache::handle_mdsmap(const MDSMap &mdsmap, const MDSMap &oldmap) {
     in->queue_export_pin(export_pin);
   }
 
-  if (mdsmap.get_max_mds() != oldmap.get_max_mds()) {
-    dout(10) << "Checking ephemerally pinned directories for redistribute due to max_mds change." << dendl;
+  // a rank usually gets in only after max_mds was raised, see
+  // hash_into_rank_bucket()
+  const auto num_ranks = std::min<int>(max_mds, mdsmap.get_num_in_mds());
+  const auto old_num_ranks = std::min<int>(oldmap.get_max_mds(),
+					   oldmap.get_num_in_mds());
+  if (max_mds != oldmap.get_max_mds() || num_ranks != old_num_ranks) {
+    dout(10) << "Checking ephemerally pinned directories for redistribute due to max_mds"
+	     << " or in ranks change." << dendl;
     /* copy to vector to avoid removals during iteration */
     std::vector<CInode*> migrate;
     migrate.assign(export_ephemeral_pins.begin(), export_ephemeral_pins.end());
