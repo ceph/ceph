@@ -291,6 +291,8 @@ class DataProcessorFactory {
   virtual bool need_copy_data() = 0;
   // true when the data is decrypted or encrypted
   virtual bool need_crypt() { return need_copy_data(); }
+  // true when the data must be rewritten to recompute its checksum
+  virtual bool need_cksum() { return false; }
   virtual void finalize_attrs(Attrs& attrs) { /* default implementation does nothing */ }
 
   /*

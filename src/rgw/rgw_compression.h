@@ -13,6 +13,8 @@
 #include "rgw_op.h"
 #include "rgw_compression_types.h"
 #include "rgw_crypt.h"
+#include "rgw_cksum_pipe.h"
+#include "driver/rados/rgw_obj_manifest.h"
 
 int rgw_compression_info_from_attr(const bufferlist& attr,
                                    bool& need_decompress,
@@ -92,6 +94,7 @@ protected:
   std::unique_ptr<RGWPutObj_BlockEncrypt> encrypt_filter;
   CompressorRef compressor_plugin;
   std::optional<RGWPutObj_Compress> compressor;
+  std::unique_ptr<rgw::putobj::RGWPutObj_Cksum> cksum_filter;
 
   virtual int get_decrypt_crypt(const DoutPrefixProvider* dpp,
                                 optional_yield y,
@@ -112,6 +115,28 @@ protected:
 
   virtual void mark_compressed() = 0;
   virtual void on_obj_size_changed(uint64_t new_size) {}
+
+  /* a checksum to compute over the S3-visible data of the copy */
+  virtual rgw::cksum::Type get_cksum_type() const {
+    return rgw::cksum::Type::none;
+  }
+
+  /* true if the source manifest describes a multipart object */
+  static bool src_is_multipart(const rgw::sal::Attrs& attrs,
+                               const DoutPrefixProvider* dpp) {
+    auto iter = attrs.find(RGW_ATTR_MANIFEST);
+    if (iter == attrs.end()) {
+      return false;
+    }
+    RGWObjManifest manifest;
+    auto p = iter->second.cbegin();
+    try {
+      decode(manifest, p);
+    } catch (const buffer::error&) {
+      return false;
+    }
+    return manifest.obj_end(dpp).get_cur_part_id() != 0;
+  }
 
 public:
   RGWRecompressDPF(CephContext* cct_,
@@ -148,6 +173,29 @@ public:
     std::unique_ptr<BlockCrypt> decrypt_crypt;
     ret = get_decrypt_crypt(dpp, y, src_attrs, &decrypt_crypt);
     if (ret < 0) return ret;
+
+    /*
+     * The data is rewritten as a single stream on this path. A composite
+     * checksum covers the source's part digests, so it cannot describe the
+     * flattened destination and must be recomputed over the visible data.
+     */
+    rgw::cksum::Type cksum_type = get_cksum_type();
+    if (cksum_type == rgw::cksum::Type::none) {
+      auto iter = src_attrs.find(RGW_ATTR_CKSUM);
+      if (iter != src_attrs.end()) {
+        try {
+          rgw::cksum::Cksum src_cksum;
+          decode(src_cksum, iter->second);
+          if ((src_cksum.composite() ||
+               (!src_cksum.v2() && src_is_multipart(src_attrs, dpp))) &&
+              (!src_encrypted || decrypt_crypt)) {
+            cksum_type = src_cksum.type;
+          }
+        } catch (const buffer::error&) {
+          ldpp_dout(dpp, 4) << "failed to decode source checksum" << dendl;
+        }
+      }
+    }
 
     /*
      * Read multipart part lengths (shared logic — both DPFs need this).
@@ -211,6 +259,15 @@ public:
         dest_comp != "random" &&
         ((!src_compressed && dest_comp == "none") ||
          (src_compressed && src_comp_type == dest_comp));
+
+    /*
+     * A checksum covers the S3-visible data, so it can only be computed
+     * after decompression. Force the decompress/recompress path even when
+     * the codec is unchanged.
+     */
+    if (src_compressed && cksum_type != rgw::cksum::Type::none) {
+      compression_matches = false;
+    }
 
     /*
      * Decompress decision — must happen after decrypt and
@@ -339,6 +396,15 @@ public:
       attrs.erase(RGW_ATTR_COMPRESSION);
     }
 
+    if (cksum_type != rgw::cksum::Type::none) {
+      /* outermost filter: sees the S3-visible data before compression */
+      cksum_filter = std::make_unique<rgw::putobj::RGWPutObj_Cksum>(
+          processor, cksum_type,
+          rgw::cksum::Cksum::FLAG_V2 | rgw::cksum::Cksum::FLAG_FULL_OBJECT,
+          rgw::putobj::cksum_hdr_t{nullptr, nullptr});
+      processor = cksum_filter.get();
+    }
+
     cb.set_processor(processor);
 
     // skip fixup for empty objects — size-1 underflows to max uint
@@ -398,6 +464,12 @@ public:
       attrs[RGW_ATTR_CRYPT_ORIGINAL_SIZE] = std::move(sz_bl);
       attrs.erase(RGW_ATTR_CRYPT_PART_NUMS);
     }
+    if (cksum_filter) {
+      const auto& cksum = cksum_filter->finalize();
+      bufferlist bl;
+      cksum.encode(bl);
+      attrs[RGW_ATTR_CKSUM] = std::move(bl);
+    }
   }
 
   uint64_t get_accounted_size(uint64_t default_size) override {
@@ -409,6 +481,10 @@ public:
   // LC only constructs DPF when transformation is decided
   bool need_copy_data() override {
     return true;
+  }
+
+  bool need_cksum() override {
+    return get_cksum_type() != rgw::cksum::Type::none;
   }
 
   RGWGetObj_Filter* get_filter() override { return filter; }
