@@ -726,6 +726,70 @@ class TestSnapshots(CephFSTestCase):
         self.delete_dir_and_snaps("accounts", new_limit + 1)
 
 
+class TestSnapflushFailover(CephFSTestCase):
+    CLIENTS_REQUIRED = 2
+    MDSS_REQUIRED = 2
+
+    def test_resent_snapflush_after_failover(self):
+        """
+        Check that a snapshot keeps the file size when the client's snapflush
+        is re-sent to a new MDS after the client gave up its write caps.
+        """
+        self.fs.set_allow_new_snaps(True)
+        size = 7012
+        path = "d1/file"
+
+        # Snapshots elsewhere raise the seq of the global snaprealm, which
+        # the "first" of a new inode comes from, but not the seq of the realm
+        # that the client knows for d1.
+        self.mount_a.run_shell(["mkdir", "d0", "d1"])
+        for i in range(3):
+            self.mount_a.run_shell(["mkdir", f"d0/.snap/s{i}"])
+        self.mount_a.run_shell(["touch", path])
+        ino = self.mount_a.path_to_ino(path)
+        # let mount_b look up d1 without the help of mount_a later
+        self.mount_b.run_shell(["ls", "d1/.snap"])
+        self.fs.rank_asok(["flush", "journal"])
+
+        def dump_inode():
+            return self.fs.rank_asok(["dump", "inode", str(ino)])
+
+        def issued():
+            client_id = self.mount_a.get_global_id()
+            return [c["issued"] for c in dump_inode()["client_caps"]
+                    if c["client_id"] == client_id]
+
+        # Leave mount_a with a new size that the MDS does not know, and keep
+        # it from learning of the snapshot until the MDS log is paused.
+        self.mount_a.run_shell(
+            ["dd", "if=/dev/urandom", f"of={path}", f"bs={size}", "count=1"])
+        self.mount_a.suspend_netns()
+        try:
+            self.assertEqual(dump_inode()["size"], 0)
+            self.mount_b.run_shell(["mkdir", "d1/.snap/s1"])
+            self.fs.rank_asok(["config", "set", "mds_log_pause", "true"])
+        finally:
+            self.mount_a.resume_netns()
+
+        # Make mount_a give up its write caps. Nothing that it flushes now
+        # gets into the journal.
+        proc = self.mount_b.run_shell(["stat", "-c", "%s", path], wait=False)
+        self.wait_until_true(
+            lambda: issued() and "w" not in issued()[0], timeout=60)
+
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        proc.wait()
+
+        self.assertEqual(proc.stdout.getvalue().strip(), str(size))
+        snap_path = "d1/.snap/s1/file"
+        self.assertEqual(
+            self.mount_b.run_shell(
+                ["stat", "-c", "%s", snap_path]).stdout.getvalue().strip(),
+            str(size))
+        self.mount_b.run_shell(["cmp", path, snap_path])
+
+
 class TestSnapUpdateSessionOpenRace(CephFSTestCase):
     MDSS_REQUIRED = 2
     CLIENTS_REQUIRED = 2
