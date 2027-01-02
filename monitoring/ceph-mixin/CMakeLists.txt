@@ -48,6 +48,8 @@ if(WITH_GRAFANA)
           ${PROMTOOL_EXECUTABLE} test rules ${CMAKE_SOURCE_DIR}/monitoring/ceph-mixin/tests_alerts/test_alerts.yml)
         add_ceph_test(run-promtool-nvmeof-cpu
           ${PROMTOOL_EXECUTABLE} test rules ${CMAKE_SOURCE_DIR}/monitoring/ceph-mixin/tests_alerts/test_nvmeof_cpu.yml)
+        add_ceph_test(run-promtool-nfs
+          ${PROMTOOL_EXECUTABLE} test rules ${CMAKE_SOURCE_DIR}/monitoring/ceph-mixin/tests_alerts/test_nfs.yml)
       elseif(NOT promtool_executable_checked)
         message(WARNING "'${PROMTOOL_EXECUTABLE} test rules' does not work, "
           "please use a newer prometheus")
