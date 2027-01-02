@@ -14,8 +14,9 @@ from ..context import CephadmContext
 from ..data_utils import dict_get, is_fsid
 from ..deployment_utils import to_deployment_container
 from ..exceptions import Error
-from ..file_utils import makedirs, populate_files
+from ..file_utils import makedirs, populate_files, write_new
 from ..call_wrappers import call
+from ..tls_policy import normalize_tls_policy, openssl_wrapper_script
 from ceph.cephadm.constants import (
     NVMEOF_ENCRYPTION_KEY_CONTAINER_PATH,
     NVMEOF_ENCRYPTION_KEY_PATH_FILE,
@@ -32,6 +33,8 @@ class CephNvmeof(ContainerDaemonForm):
     daemon_type = 'nvmeof'
     required_files = ['ceph-nvmeof.conf']
     default_image = DefaultImages.NVMEOF.image_ref
+    entrypoint_script_name = 'nvmeof-entrypoint.sh'
+    tls_entrypoint = '/usr/local/scripts/nvmeof-entrypoint.sh'
 
     @classmethod
     def for_daemon_type(cls, daemon_type: str) -> bool:
@@ -52,6 +55,9 @@ class CephNvmeof(ContainerDaemonForm):
 
         # config-json options
         self.files = dict_get(config_json, 'files', {})
+        self.tls_policy = normalize_tls_policy(
+            dict_get(config_json, 'tls_policy', None)
+        )
 
         # validate the supplied args
         self.validate()
@@ -143,6 +149,10 @@ class CephNvmeof(ContainerDaemonForm):
         mounts.update(self._get_dsa_mounts(self.files))
         mounts.update(self._get_tls_cert_key_mounts(data_dir, self.files))
         mounts.update(self._get_external_encryption_key_mounts(self.files))
+        if self.tls_policy:
+            mounts[
+                os.path.join(data_dir, self.entrypoint_script_name)
+            ] = f'{self.tls_entrypoint}:z'
 
     def customize_container_binds(
         self, ctx: CephadmContext, binds: List[List[str]]
@@ -215,6 +225,20 @@ class CephNvmeof(ContainerDaemonForm):
 
         # populate files from the config-json
         populate_files(data_dir, self.files, uid, gid)
+
+        entrypoint_path = Path(data_dir) / self.entrypoint_script_name
+        if self.tls_policy:
+            with write_new(str(entrypoint_path), owner=(uid, gid)) as f:
+                f.write(
+                    openssl_wrapper_script(
+                        self.tls_policy,
+                        ['python3', '-m', 'control'],
+                        default_args=['-c', '/src/ceph-nvmeof.conf'],
+                    )
+                )
+            os.chmod(str(entrypoint_path), 0o700)
+        else:
+            entrypoint_path.unlink(missing_ok=True)
 
         # create /dev/dsa if DSA acceleration is enabled and the device doesn't exist
         if (
@@ -305,6 +329,9 @@ class CephNvmeof(ContainerDaemonForm):
                     pass
                 except ValueError:
                     pass
+
+    def default_entrypoint(self) -> str:
+        return self.tls_entrypoint if self.tls_policy else ''
 
     def _get_external_encryption_key_mounts(
         self, files: Dict[str, str]

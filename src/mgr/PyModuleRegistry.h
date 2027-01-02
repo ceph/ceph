@@ -70,6 +70,7 @@ private:
 public:
   void handle_config(const std::string &k, const std::string &v);
   void handle_config_notify();
+  void reload_ssl_contexts();
 
   void update_kv_data(
     const std::string prefix,
