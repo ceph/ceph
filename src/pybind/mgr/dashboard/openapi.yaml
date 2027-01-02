@@ -26852,28 +26852,39 @@ paths:
     get:
       parameters:
       - allowEmptyValue: true
+        description: Filter by service name
         in: query
         name: service_name
         schema:
           type: string
       - default: 0
+        description: Pagination offset
         in: query
         name: offset
         schema:
           type: integer
       - default: 5
+        description: Number of services per page
         in: query
         name: limit
         schema:
           type: integer
       - default: ''
+        description: Filter services by search term
         in: query
         name: search
         schema:
           type: string
       - default: +service_name
+        description: Sort specifier, e.g. '+service_name'
         in: query
         name: sort
+        schema:
+          type: string
+      - allowEmptyValue: true
+        description: Service types to exclude (e.g. mon,mgr,crash,agent)
+        in: query
+        name: exclude_service_types
         schema:
           type: string
       responses:
@@ -26897,6 +26908,7 @@ paths:
             trace.
       security:
       - jwt: []
+      summary: List services known to the orchestrator
       tags:
       - Service
     post:
