@@ -868,6 +868,21 @@ void librados::RadosClient::mon_command_async(vector<string>&& cmd,
 			      });
 }
 
+int librados::RadosClient::wait_for_mgr_command(C_SaferCond& cond,
+						ceph_tid_t tid)
+{
+  if (rados_mon_op_timeout.count() <= 0) {
+    return cond.wait();
+  }
+  int r = cond.wait_for(rados_mon_op_timeout);
+  if (r == ETIMEDOUT && !mgrclient.cancel_command(tid)) {
+    // The command completed between the timeout and the cancel, so its
+    // result is already there.
+    r = cond.wait();
+  }
+  return r;
+}
+
 int librados::RadosClient::mgr_command(vector<string>&& cmd,
 				       bufferlist &&inbl,
 				       bufferlist *outbl, string *outs)
@@ -875,16 +890,14 @@ int librados::RadosClient::mgr_command(vector<string>&& cmd,
   std::lock_guard l(lock);
 
   C_SaferCond cond;
-  int r = mgrclient.start_command(std::move(cmd), std::move(inbl), outbl, outs, &cond);
+  ceph_tid_t tid = 0;
+  int r = mgrclient.start_command(std::move(cmd), std::move(inbl), outbl, outs,
+				  &cond, &tid);
   if (r < 0)
     return r;
 
   lock.unlock();
-  if (rados_mon_op_timeout.count() > 0) {
-    r = cond.wait_for(rados_mon_op_timeout);
-  } else {
-    r = cond.wait();
-  }
+  r = wait_for_mgr_command(cond, tid);
   lock.lock();
 
   return r;
@@ -899,16 +912,14 @@ int librados::RadosClient::mgr_command(
   std::lock_guard l(lock);
 
   C_SaferCond cond;
-  int r = mgrclient.start_tell_command(std::move(name), std::move(cmd), std::move(inbl), outbl, outs, &cond);
+  ceph_tid_t tid = 0;
+  int r = mgrclient.start_tell_command(std::move(name), std::move(cmd), std::move(inbl), outbl, outs,
+				  &cond, &tid);
   if (r < 0)
     return r;
 
   lock.unlock();
-  if (rados_mon_op_timeout.count() > 0) {
-    r = cond.wait_for(rados_mon_op_timeout);
-  } else {
-    r = cond.wait();
-  }
+  r = wait_for_mgr_command(cond, tid);
   lock.lock();
 
   return r;
