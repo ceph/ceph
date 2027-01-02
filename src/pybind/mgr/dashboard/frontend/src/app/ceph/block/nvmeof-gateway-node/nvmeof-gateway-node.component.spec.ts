@@ -26,6 +26,7 @@ import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
 import { SharedModule } from '~/app/shared/shared.module';
 import { configureTestBed } from '~/testing/unit-test-helper';
 import { TagModule } from 'carbon-components-angular';
+import { TableComponent } from '~/app/shared/datatable/table/table.component';
 import { NvmeofGatewayNodeComponent } from './nvmeof-gateway-node.component';
 
 describe('NvmeofGatewayNodeComponent', () => {
@@ -248,6 +249,188 @@ describe('NvmeofGatewayNodeComponent', () => {
 
     tick(100);
     expect(nvmeofService.getAvailableHosts).not.toHaveBeenCalled();
+  }));
+
+  it('should load edit-mode hosts on the first fetch when the group is already known', fakeAsync(() => {
+    spyOn(nvmeofService, 'getAvailableHosts');
+    spyOn(nvmeofService, 'fetchHostsAndGroups').and.returnValue(
+      of({
+        groups: [
+          [
+            {
+              service_id: 'group1',
+              spec: { group: 'group1' },
+              placement: { hosts: ['gateway-node-1', 'gateway-node-2'] }
+            }
+          ]
+        ],
+        hosts: mockGatewayNodes
+      })
+    );
+
+    component.mode = 'selector';
+    component.groupName = 'group1';
+    component.preSelectedHostnames = ['gateway-node-1', 'gateway-node-2'];
+
+    component.getHosts(new CdTableFetchDataContext(() => undefined));
+
+    expect(nvmeofService.getAvailableHosts).not.toHaveBeenCalled();
+    expect(nvmeofService.fetchHostsAndGroups).toHaveBeenCalledTimes(1);
+    expect(component.hosts.map((host) => host.hostname)).toEqual([
+      'gateway-node-1',
+      'gateway-node-2',
+      'gateway-node-3'
+    ]);
+    expect(component.getSelectedHostnames()).toEqual(['gateway-node-1', 'gateway-node-2']);
+
+    component.table.selection.selected = mockGatewayNodes.slice();
+    expect(component.getSelectedHostnames()).toEqual([
+      'gateway-node-1',
+      'gateway-node-2',
+      'gateway-node-3'
+    ]);
+    tick();
+  }));
+
+  it('should leave a preselected gateway unselected when it is absent from the inventory', fakeAsync(() => {
+    spyOn(nvmeofService, 'fetchHostsAndGroups').and.returnValue(
+      of({
+        groups: [
+          [
+            {
+              spec: { group: 'group1' },
+              placement: { hosts: ['gateway-node-1', 'gateway-node-offline'] }
+            }
+          ]
+        ],
+        hosts: mockGatewayNodes
+      })
+    );
+
+    component.mode = 'selector';
+    component.groupName = 'group1';
+    component.preSelectedHostnames = ['gateway-node-1', 'gateway-node-offline'];
+
+    component.getHosts(new CdTableFetchDataContext(() => undefined));
+
+    expect(component.hosts.map((host) => host.hostname)).toEqual([
+      'gateway-node-1',
+      'gateway-node-2',
+      'gateway-node-3'
+    ]);
+    expect(component.getSelectedHostnames()).toEqual(['gateway-node-1']);
+    tick();
+  }));
+
+  it('should keep hosts of a same-named group in another pool unavailable', fakeAsync(() => {
+    spyOn(nvmeofService, 'fetchHostsAndGroups').and.returnValue(
+      of({
+        groups: [
+          [
+            {
+              spec: { group: 'group1', pool: 'rbd' },
+              placement: { hosts: ['gateway-node-1'] }
+            },
+            {
+              spec: { group: 'group1', pool: 'other-pool' },
+              placement: { hosts: ['gateway-node-2'] }
+            }
+          ]
+        ],
+        hosts: mockGatewayNodes
+      })
+    );
+
+    component.mode = 'selector';
+    component.groupName = 'group1';
+    component.pool = 'rbd';
+    component.preSelectedHostnames = ['gateway-node-1'];
+
+    component.getHosts(new CdTableFetchDataContext(() => undefined));
+
+    expect(component.hosts.map((host) => host.hostname)).toEqual([
+      'gateway-node-1',
+      'gateway-node-3'
+    ]);
+    expect(component.getSelectedHostnames()).toEqual(['gateway-node-1']);
+    tick();
+  }));
+
+  it('should render preselected gateway checkboxes as checked', fakeAsync(() => {
+    spyOn(nvmeofService, 'fetchHostsAndGroups').and.returnValue(
+      of({
+        groups: [
+          [
+            {
+              service_id: 'group1',
+              spec: { group: 'group1' },
+              placement: { hosts: ['gateway-node-1', 'gateway-node-2'] }
+            }
+          ]
+        ],
+        hosts: mockGatewayNodes
+      })
+    );
+
+    const tableFixture = TestBed.createComponent(TableComponent);
+    const table = tableFixture.componentInstance;
+    // Negative interval skips the refresh timer and lets this test apply the rows.
+    table.autoReload = -1;
+    table.identifier = 'hostname';
+    table.forceIdentifier = true;
+    table.selectionType = 'multiClick';
+    table.columns = [{ name: 'Hostname', prop: 'hostname' }];
+    component.mode = 'selector';
+    component.groupName = 'group1';
+    component.preSelectedHostnames = ['gateway-node-1', 'gateway-node-2'];
+    component.table = table;
+
+    component.getHosts(new CdTableFetchDataContext(() => undefined));
+    table.data = component.hosts;
+    table.ngOnInit();
+    table.ngAfterViewInit();
+    table.useData();
+    tableFixture.detectChanges();
+
+    const rowCheckbox = (hostname: string): HTMLInputElement | undefined =>
+      Array.from(
+        (tableFixture.nativeElement as HTMLElement).querySelectorAll<HTMLInputElement>('input')
+      ).find(
+        (input) => input.type === 'checkbox' && input.closest('tr')?.textContent?.includes(hostname)
+      );
+
+    expect(component.getSelectedHostnames()).toEqual(['gateway-node-1', 'gateway-node-2']);
+    expect(rowCheckbox('gateway-node-1')?.checked).toBe(true);
+    expect(rowCheckbox('gateway-node-2')?.checked).toBe(true);
+    expect(rowCheckbox('gateway-node-3')?.checked).toBe(false);
+    tick();
+  }));
+
+  it('should follow updateSelection, including a later clear', fakeAsync(() => {
+    spyOn(nvmeofService, 'fetchHostsAndGroups').and.returnValue(
+      of({
+        groups: [
+          [
+            {
+              spec: { group: 'group1' },
+              placement: { hosts: ['gateway-node-1', 'gateway-node-2'] }
+            }
+          ]
+        ],
+        hosts: mockGatewayNodes
+      })
+    );
+
+    component.mode = 'selector';
+    component.groupName = 'group1';
+    component.preSelectedHostnames = ['gateway-node-1', 'gateway-node-2'];
+
+    component.getHosts(new CdTableFetchDataContext(() => undefined));
+    expect(component.getSelectedHostnames()).toEqual(['gateway-node-1', 'gateway-node-2']);
+
+    component.updateSelection(new CdTableSelection());
+    expect(component.getSelectedHostnames()).toEqual([]);
+    tick();
   }));
 
   it('should unsubscribe on component destroy', fakeAsync(() => {

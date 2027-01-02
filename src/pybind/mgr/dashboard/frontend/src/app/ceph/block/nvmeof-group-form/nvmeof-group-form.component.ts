@@ -45,6 +45,7 @@ export class NvmeofGroupFormComponent extends CdForm implements OnInit {
   pageURL = '';
   hasAvailableNodes = true;
   editing = false;
+  groupLoaded = false;
   gatewayGroupName = '';
   existingServiceData: CephServiceSpec | null = null;
   preSelectedHostnames: string[] = [];
@@ -73,6 +74,7 @@ export class NvmeofGroupFormComponent extends CdForm implements OnInit {
     this.route.params.subscribe((params) => {
       if (params['name']) {
         this.editing = true;
+        this.groupLoaded = false;
         this.gatewayGroupName = params['name'];
         this.action = this.actionLabels.EDIT;
         this.createForm();
@@ -211,11 +213,20 @@ export class NvmeofGroupFormComponent extends CdForm implements OnInit {
             );
         })
       )
-      .subscribe((group: CephServiceSpec | null) => {
-        if (!group) {
-          return;
-        }
-        this.populateFormFromService(group, groupName);
+      .subscribe({
+        next: (group: CephServiceSpec | null) => {
+          if (!group) {
+            this.notificationService.show(
+              NotificationType.error,
+              $localize`Gateway group '${groupName}' not found.`
+            );
+            this.goToListView();
+            return;
+          }
+          this.populateFormFromService(group, groupName);
+        },
+        // The HTTP interceptor already reports the error; leave the page that cannot be shown.
+        error: () => this.goToListView()
       });
   }
 
@@ -267,6 +278,9 @@ export class NvmeofGroupFormComponent extends CdForm implements OnInit {
 
     this.updateExternalCertValidity();
     this.groupForm.get('enableEncryption')?.setValue(!!encryptionKey, { emitEvent: true });
+    // Create the node table only after the group and its hosts are known,
+    // so its first fetch already runs in edit mode.
+    this.groupLoaded = true;
   }
 
   onHostsLoaded(count: number): void {
@@ -290,20 +304,15 @@ export class NvmeofGroupFormComponent extends CdForm implements OnInit {
     if (errors && errors.cdSubmitButton) {
       return true;
     }
-    if (this.getSelectedOrPreselectedHosts().length === 0) {
+    if (this.getSelectedHostnames().length === 0) {
       return true;
     }
 
     return false;
   }
 
-  private getSelectedOrPreselectedHosts(): string[] {
-    const selected = this.gatewayNodeComponent?.getSelectedHostnames?.() || [];
-    if (selected.length > 0) {
-      return selected;
-    }
-    // Edit: fall back to loaded placement while table selection syncs
-    return this.editing ? this.preSelectedHostnames : [];
+  private getSelectedHostnames(): string[] {
+    return this.gatewayNodeComponent?.getSelectedHostnames() ?? [];
   }
 
   onSubmit() {
@@ -317,7 +326,7 @@ export class NvmeofGroupFormComponent extends CdForm implements OnInit {
     }
 
     const formValues = this.groupForm.getRawValue();
-    const selectedHostnames = this.getSelectedOrPreselectedHosts();
+    const selectedHostnames = this.getSelectedHostnames();
     if (selectedHostnames.length === 0) {
       this.groupForm.setErrors({ cdSubmitButton: true });
       return;

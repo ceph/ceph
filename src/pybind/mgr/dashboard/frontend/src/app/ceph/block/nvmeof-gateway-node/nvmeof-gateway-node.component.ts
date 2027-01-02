@@ -2,17 +2,15 @@ import {
   Component,
   EventEmitter,
   Input,
-  OnChanges,
   OnDestroy,
   OnInit,
   Output,
-  SimpleChanges,
   TemplateRef,
   ViewChild,
   ChangeDetectionStrategy
 } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
-import { Observable, Subject, Subscription, of } from 'rxjs';
+import { Observable, Subscription, of } from 'rxjs';
 import { catchError, finalize, tap } from 'rxjs/operators';
 
 import _ from 'lodash';
@@ -50,7 +48,7 @@ import { DetailItem } from '~/app/shared/components/details-card/details-card.co
   changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
-export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges {
+export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy {
   @ViewChild(TableComponent, { static: true })
   table!: TableComponent;
 
@@ -70,6 +68,7 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
   @Output() hostsLoaded = new EventEmitter<number>();
 
   @Input() groupName: string | undefined;
+  @Input() pool: string | undefined;
   @Input() mode: 'selector' | 'details' = NvmeofGatewayNodeMode.SELECTOR;
   @Input() preSelectedHostnames: string[] = [];
 
@@ -92,7 +91,6 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
   private selectionInitialized = false;
   count = 0;
   orchStatus: OrchestratorStatus | undefined;
-  private destroy$ = new Subject<void>();
   private sub: Subscription | undefined;
 
   constructor(
@@ -150,49 +148,20 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
     ];
   }
 
-  ngOnChanges(changes: SimpleChanges): void {
-    if (
-      changes['preSelectedHostnames'] &&
-      !changes['preSelectedHostnames'].firstChange &&
-      changes['preSelectedHostnames'].currentValue?.length > 0
-    ) {
-      this.selectionInitialized = false;
-      this.table.refreshBtn();
-    }
-  }
-
   private applyPreSelection(): void {
-    if (!this.preSelectedHostnames?.length || !this.table) {
+    if (!this.preSelectedHostnames.length || this.selectionInitialized) {
       return;
     }
 
-    if (this.selectionInitialized) {
-      return;
-    }
-
-    const hostsToSelect = this.hosts.filter((host) =>
-      this.preSelectedHostnames.includes(host.hostname)
-    );
+    const preselected = new Set(this.preSelectedHostnames);
+    const hostsToSelect = this.hosts.filter((host) => preselected.has(host.hostname));
 
     if (hostsToSelect.length > 0) {
       this.selectionInitialized = true;
-      this.selection.selected = hostsToSelect;
+      // cd-table checks these rows in updateSelected() when [data] is applied.
+      this.table.selection.selected = hostsToSelect;
+      this.selection = this.table.selection;
       this.selectionChange.emit(this.selection);
-
-      setTimeout(() => {
-        hostsToSelect.forEach((host) => {
-          const rowIndex = this.table.model?.data?.findIndex(
-            (row: any) => _.get(row, [0, 'selected', 'hostname']) === host.hostname
-          );
-          if (rowIndex > -1) {
-            this.table.model.selectRow(rowIndex, true);
-          }
-        });
-        // Sync the table's internal selection so toggling a pre-selected row
-        // filters from the correct list instead of an empty one.
-        this.table.selection.selected = hostsToSelect;
-        this.table.updateSelection.emit(this.selection);
-      });
     }
   }
 
@@ -295,8 +264,6 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
   }
 
   ngOnDestroy(): void {
-    this.destroy$.next();
-    this.destroy$.complete();
     if (this.sub) {
       this.sub.unsubscribe();
     }
@@ -324,7 +291,7 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
     }
 
     const useEditMode =
-      this.mode === NvmeofGatewayNodeMode.SELECTOR && this.preSelectedHostnames?.length > 0;
+      this.mode === NvmeofGatewayNodeMode.SELECTOR && this.preSelectedHostnames.length > 0;
 
     const fetchData$: Observable<any> =
       this.mode === NvmeofGatewayNodeMode.DETAILS || useEditMode
@@ -359,9 +326,11 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
 
     const usedByOtherGroups = new Set<string>();
     groupList.forEach((group: CephServiceSpec) => {
-      const hosts = group.placement?.hosts || [];
+      const hosts = group.placement?.hosts ?? [];
+      // Cephadm identifies a gateway group by (pool, group), so the same
+      // group name in another pool is a different service.
       const isCurrentGroup =
-        hosts.every((h: string) => preSelectedSet.has(h)) && hosts.length === preSelectedSet.size;
+        group.spec?.group === this.groupName && (!this.pool || group.spec?.pool === this.pool);
 
       if (!isCurrentGroup) {
         hosts.forEach((hostname: string) => usedByOtherGroups.add(hostname));
@@ -407,7 +376,6 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
     });
     this.usedHostnames = allUsedHostnames;
 
-    // Check if there are any available hosts globally (not used by any group)
     this.hasAvailableHosts = (hostList || []).some(
       (host: Host) => !this.usedHostnames.has(host.hostname)
     );
