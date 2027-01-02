@@ -57,6 +57,7 @@
 
 using namespace std;
 
+
 namespace rgw::auth::sts {
 
 bool
@@ -178,61 +179,73 @@ WebTokenEngine::is_cert_valid(const vector<string>& thumbprints, const string& c
 
 template <typename T>
 void
-WebTokenEngine::recurse_and_insert(const string& key, const jwt::claim& c, T& t) const
+WebTokenEngine::recurse_and_insert(std::optional<std::string_view> key,
+                                   const jwt::claim& c, T& t) const
 {
-  string s_val;
-  jwt::claim::type c_type = c.get_type();
-  switch(c_type) {
-    case jwt::claim::type::null:
-      break;
-    case jwt::claim::type::boolean:
-    case jwt::claim::type::number:
-    case jwt::claim::type::int64:
-    {
-      s_val = c.to_json().serialize();
-      t.emplace(std::make_pair(key, s_val));
-      break;
-    }
-    case jwt::claim::type::string:
-    {
-      s_val = c.to_json().to_str();
-      t.emplace(std::make_pair(key, s_val));
-      break;
-    }
-    case jwt::claim::type::array:
-    {
-      const picojson::array& arr = c.as_array();
-      for (auto& a : arr) {
-        recurse_and_insert(key, jwt::claim(a), t);
-      }
-      break;
-    }
-    case jwt::claim::type::object:
-    {
-      const picojson::object& obj = c.as_object();
-      for (auto& m : obj) {
-        recurse_and_insert(m.first, jwt::claim(m.second), t);
-      }
-      break;
-    }
+  const picojson::value v = c.to_json();
+  if (v.is<picojson::null>()) {
+    return;
   }
-  return;
+
+  switch (c.get_type()) {
+  case jwt::json::type::boolean:
+  case jwt::json::type::number:
+  case jwt::json::type::integer:
+    if (key) {
+      t.emplace(std::string(*key), v.serialize());
+    }
+    break;
+  case jwt::json::type::string:
+    if (key) {
+      t.emplace(std::string(*key), c.as_string());
+    }
+    break;
+  case jwt::json::type::array:
+    // Elements inherit the current key (std::nullopt at the tags root)
+    for (const auto& elem : c.as_array()) {
+      recurse_and_insert(key, jwt::claim(elem), t);
+    }
+    break;
+  case jwt::json::type::object:
+    // Members are keyed by their own name, including ""
+    for (const auto& [k, val] : v.get<picojson::object>()) {
+      recurse_and_insert(std::string_view(k), jwt::claim(val), t);
+    }
+    break;
+  }
 }
 
 //Extract all token claims so that they can be later used in the Condition element of Role's trust policy
 WebTokenEngine::token_t
-WebTokenEngine::get_token_claims(const jwt::decoded_jwt& decoded) const
+WebTokenEngine::get_token_claims(const rgw_decoded_jwt& decoded) const
 {
   WebTokenEngine::token_t token;
-  const auto& claims = decoded.get_payload_claims();
+  const auto& claims = decoded.get_payload_json();
 
   for (auto& c : claims) {
     if (c.first == string(princTagsNamespace)) {
       continue;
     }
-    recurse_and_insert(c.first, c.second, token);
+    recurse_and_insert(c.first, jwt::claim(c.second), token);
   }
   return token;
+}
+
+WebTokenEngine::principal_tags_t
+WebTokenEngine::get_principal_tags(const DoutPrefixProvider* dpp,
+                                 const rgw_decoded_jwt& decoded) const
+{
+  principal_tags_t tags;
+  if (decoded.has_payload_claim(string(princTagsNamespace))) {
+    const auto cl = decoded.get_payload_claim(string(princTagsNamespace));
+    if (cl.get_type() == jwt::json::type::object || cl.get_type() == jwt::json::type::array) {
+      recurse_and_insert(std::nullopt, cl, tags);
+    } else {
+      ldpp_dout(dpp, 0) << "Malformed principal tags" << cl.as_string() << dendl;
+      throw std::system_error(EINVAL, std::system_category());
+    }
+  }
+  return tags;
 }
 
 //Offline validation of incoming Web Token which is a signed JWT (JSON Web Token)
@@ -280,17 +293,9 @@ WebTokenEngine::get_from_jwt(const DoutPrefixProvider* dpp, const std::string& t
       ldpp_dout(dpp, 0) << "Couldn't get oidc provider info using input iss" << iss << dendl;
       throw std::system_error(EACCES, std::system_category());
     }
-    if (decoded.has_payload_claim(string(princTagsNamespace))) {
-      auto& cl = decoded.get_payload_claim(string(princTagsNamespace));
-      if (cl.get_type() == jwt::claim::type::object || cl.get_type() == jwt::claim::type::array) {
-        recurse_and_insert("dummy", cl, principal_tags);
-        for (auto it : principal_tags) {
-          ldpp_dout(dpp, 5) << "Key: " << it.first << " Value: " << it.second << dendl;
-        }
-      } else {
-        ldpp_dout(dpp, 0) << "Malformed principal tags" << cl.as_string() << dendl;
-        throw std::system_error(EINVAL, std::system_category());
-      }
+    principal_tags = get_principal_tags(dpp, decoded);
+    for (const auto& it : principal_tags) {
+      ldpp_dout(dpp, 5) << "Key: " << it.first << " Value: " << it.second << dendl;
     }
     if (! provider.client_ids.empty()) {
       bool found = false;
@@ -307,7 +312,7 @@ WebTokenEngine::get_from_jwt(const DoutPrefixProvider* dpp, const std::string& t
     }
     //Validate signature
     if (decoded.has_algorithm()) {
-      auto& algorithm = decoded.get_algorithm();
+      auto algorithm = decoded.get_algorithm();
       try {
         validate_signature(dpp, decoded, algorithm, iss, provider.thumbprints, y);
       } catch (const std::exception& e) {
@@ -549,27 +554,68 @@ WebTokenEngine::connect_to_host_get_cert_chain(const DoutPrefixProvider* dpp, co
 }
 
 bool
-WebTokenEngine::validate_signature_using_n_e(const DoutPrefixProvider* dpp, const jwt::decoded_jwt& decoded, const std::string &algorithm, const std::string& n, const std::string& e) const
+WebTokenEngine::validate_signature_using_n_e(const DoutPrefixProvider* dpp, const rgw_decoded_jwt& decoded, const std::string &algorithm, const std::string& n, const std::string& e) const
 {
   try {
+    std::string pem_key = jwt::helper::create_public_key_from_rsa_components(n, e);
+    auto verifier = jwt::verify();
+
     if (algorithm == "RS256") {
-      auto verifier = jwt::verify()
-                  .allow_algorithm(jwt::algorithm::rs256().setModulusAndExponent(n,e));
-      verifier.verify(decoded);
+      verifier.allow_algorithm(jwt::algorithm::rs256(pem_key));
     } else if (algorithm == "RS384") {
-      auto verifier = jwt::verify()
-                  .allow_algorithm(jwt::algorithm::rs384().setModulusAndExponent(n,e));
-      verifier.verify(decoded);
+      verifier.allow_algorithm(jwt::algorithm::rs384(pem_key));
     } else if (algorithm == "RS512") {
-      auto verifier = jwt::verify()
-                  .allow_algorithm(jwt::algorithm::rs512().setModulusAndExponent(n,e));
-      verifier.verify(decoded);
+      verifier.allow_algorithm(jwt::algorithm::rs512(pem_key));
+    } else {
+      ldpp_dout(dpp, 5) << "Unsupported algorithm for bare key validation: " << algorithm << dendl;
+      return false;
     }
-  } catch (const std::exception& e) {
-    ldpp_dout(dpp, 10) << std::string("Signature validation using n, e failed: ") + e.what() << dendl;
+
+    verifier.verify(decoded);
+  } catch (const std::exception& err) {
+    ldpp_dout(dpp, 10) << "Signature validation using n, e failed: " << err.what() << dendl;
     return false;
   }
-  ldpp_dout(dpp, 10) << "Verified signature using n and e"<< dendl;
+  ldpp_dout(dpp, 10) << "Verified signature using n and e" << dendl;
+  return true;
+}
+
+bool
+WebTokenEngine::validate_signature_using_ec(const DoutPrefixProvider* dpp, const rgw_decoded_jwt& decoded, const std::string& algorithm, const std::string& crv, const std::string& x, const std::string& y) const
+{
+  try {
+    std::string pem_key = jwt::helper::create_public_key_from_ec_components(crv, x, y);
+    auto verifier = jwt::verify();
+    // The signature is R || S, each as long as the curve's order (RFC 7518
+    // section 3.4). jwt-cpp (as of v0.7.3) splits it in half without checking
+    // its length.
+    size_t signature_length;
+
+    if (algorithm == "ES256") {
+      verifier.allow_algorithm(jwt::algorithm::es256(pem_key));
+      signature_length = 64;
+    } else if (algorithm == "ES384") {
+      verifier.allow_algorithm(jwt::algorithm::es384(pem_key));
+      signature_length = 96;
+    } else if (algorithm == "ES512") {
+      verifier.allow_algorithm(jwt::algorithm::es512(pem_key));
+      signature_length = 132;
+    } else {
+      ldpp_dout(dpp, 5) << "Unsupported algorithm for bare EC key validation: " << algorithm << dendl;
+      return false;
+    }
+
+    if (decoded.get_signature().size() != signature_length) {
+      ldpp_dout(dpp, 10) << "Signature of " << decoded.get_signature().size()
+                         << " bytes is the wrong length for " << algorithm << dendl;
+      return false;
+    }
+    verifier.verify(decoded);
+  } catch (const std::exception& err) {
+    ldpp_dout(dpp, 10) << "Signature validation using EC crv, x and y failed: " << err.what() << dendl;
+    return false;
+  }
+  ldpp_dout(dpp, 10) << "Verified signature using EC crv, x and y" << dendl;
   return true;
 }
 
@@ -616,7 +662,7 @@ bool WebTokenEngine::verify_oidc_thumbprint(const DoutPrefixProvider* dpp, const
 void
 WebTokenEngine::validate_signature(
     const DoutPrefixProvider *dpp,
-    const jwt::decoded_jwt& decoded,
+    const rgw_decoded_jwt& decoded,
     const string& algorithm,
     const string& iss,
     const vector<string>& thumbprints,
@@ -648,8 +694,19 @@ WebTokenEngine::validate_signature(
   ldpp_dout(dpp, 20) << "HTTP status: " << cert_req.get_http_status() << dendl;
   ldpp_dout(dpp, 20) << "JSON Response is: " << cert_resp.c_str() << dendl;
 
+  validate_signature_using_jwks(dpp, decoded, algorithm, thumbprints, cert_resp);
+}
+
+void
+WebTokenEngine::validate_signature_using_jwks(
+    const DoutPrefixProvider *dpp,
+    const rgw_decoded_jwt& decoded,
+    const string& algorithm,
+    const vector<string>& thumbprints,
+    bufferlist& jwks) const
+{
   ceph_json::value cert_json;
-  if (!ceph_json::parse(cert_resp, cert_json)) {
+  if (!ceph_json::parse(jwks, cert_json)) {
     ldpp_dout(dpp, 0) << "Malformed json returned while fetching cert" << dendl;
     throw std::system_error(EINVAL, std::system_category());
   }
@@ -746,10 +803,35 @@ WebTokenEngine::validate_signature(
 
       // Try bare key validation
       ldpp_dout(dpp, 20) << "Trying bare key validation" << dendl;
-      if (const auto kty = ceph_json::field<std::string>(key, "kty");
-          kty && "RSA" != *kty) {
+      const auto kty = ceph_json::field<std::string>(key, "kty");
+      if (kty && "EC" == *kty) {
+        if ("ES256" != algorithm && "ES384" != algorithm && "ES512" != algorithm) {
+          ldpp_dout(dpp, 10) << "EC key can't verify a token signed with "
+                             << algorithm << dendl;
+          continue;
+        }
+        if (const auto alg = ceph_json::field<std::string>(key, "alg");
+            alg && algorithm != *alg) {
+          ldpp_dout(dpp, 10) << "EC key alg " << *alg
+                             << " doesn't match token alg " << algorithm << dendl;
+          continue;
+        }
+        const auto crv = ceph_json::field<std::string>(key, "crv");
+        const auto x = ceph_json::field<std::string>(key, "x");
+        const auto y = ceph_json::field<std::string>(key, "y");
+        if (!crv || !x || !y) {
+          ldpp_dout(dpp, 10)
+              << "Bare key parameters (crv, x&y) are not present for key" << dendl;
+          continue;
+        }
+        if (validate_signature_using_ec(dpp, decoded, algorithm, *crv, *x, *y)) {
+          return;
+        }
+        continue;
+      }
+      if (kty && "RSA" != *kty) {
         ldpp_dout(dpp, 10)
-            << "Only RSA bare key validation is currently supported" << dendl;
+            << "Only RSA and EC bare key validation is currently supported" << dendl;
         continue;
       }
 

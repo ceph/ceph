@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `AssumeRoleWithWebIdentity` now accepts tokens signed with ES256, ES384
+          or ES512 when the OIDC provider's JWKS publishes the key as a bare EC key
+          (`crv`, `x` and `y`, with no `x5c` certificate), as SPIRE's OIDC
+          discovery provider does, and as Kubernetes and Vault do with an EC
+          signing key.
