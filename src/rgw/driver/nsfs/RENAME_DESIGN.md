@@ -61,7 +61,8 @@ The property that matters is stronger than "we have directories":
 anywhere.**  `fill_cache()` composes it — `decode_obj_key(path_prefix +
 get_name())` (`:1325`) — and no on-disk attribute contains a path.  The
 nsfs xattr set is `bucket_info`, `mp_upload`, `object_type`,
-`multipart_part_count`, `multipart_part_sizes`, `version_id`,
+`multipart_part_count`, `multipart_part_sizes`, `multipart_part_runs`,
+`version_id`,
 `delete_marker`, `non_current_timestamp`; the RGW attrs beside them
 (etag, ACL, content-type) are equally position-independent.
 

@@ -38,7 +38,8 @@ template <typename CephTime>
 const char* pushtime(lua_State* L, const CephTime& tp)
 {
   const auto tt = CephTime::clock::to_time_t(tp);
-  const auto tm = *std::localtime(&tt);
+  std::tm tm;
+  localtime_r(&tt, &tm);
   char buff[64];
   const auto len = std::strftime(buff, sizeof(buff), "%Y-%m-%d %H:%M:%S", &tm);
   return lua_pushlstring(L, buff, len+1);

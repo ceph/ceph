@@ -17,6 +17,7 @@
 
 #include <list>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -48,6 +49,7 @@ class UserCache {
   std::unordered_map<std::string, lru_iter_t> uid_to_lru_it; // user id -> LRU iterator
   std::unordered_map<std::string, std::string> ak_to_uid; // access key -> user id
   uint64_t lru_max_size;
+  uint64_t generation = 0;
 
 
   void lru_insert(const DoutPrefixProvider* dpp, const std::string& uid, const UserCacheEntry& entry) {
@@ -91,14 +93,26 @@ public:
     lru_evict(dpp);
   }
 
-  void insert_user(const DoutPrefixProvider* dpp, const UserCacheEntry& entry) {
+  uint64_t get_generation() {
     std::lock_guard l{mtx};
+    return generation;
+  }
+
+  void insert_user(const DoutPrefixProvider* dpp, const UserCacheEntry& entry,
+                   std::optional<uint64_t> read_generation = std::nullopt) {
+    std::lock_guard l{mtx};
+    if (read_generation && *read_generation != generation) {
+      return;
+    }
     const auto& uid = entry.info.user_id.id;
 
     // if user already exists, replace entry and promote to front of LRU otherwise insert new entry into front of LRU
     auto it = uid_to_lru_it.find(uid);
     if (it != uid_to_lru_it.end()) {
       // update existing: replace entry and promote
+      for (const auto& [ak, _] : it->second->entry.info.access_keys) {
+        ak_to_uid.erase(ak);
+      }
       it->second->entry = entry;
       lru_touch(dpp, it->second);
     } else {
@@ -153,6 +167,7 @@ public:
   void invalidate_all(const DoutPrefixProvider* dpp) {
     ldpp_dout(dpp, 10) << "UserCache: invalidating all cached users" << dendl;
     std::lock_guard l{mtx};
+    ++generation;
     ak_to_uid.clear();
     uid_to_lru_it.clear();
     lru.clear();
@@ -161,6 +176,7 @@ public:
   void invalidate_user(const DoutPrefixProvider* dpp, const std::string& user_id) {
     ldpp_dout(dpp, 30) << "UserCache: invalidating cached user uid=" << user_id << dendl;
     std::lock_guard l{mtx};
+    ++generation;
     auto it = uid_to_lru_it.find(user_id);
     // if user exists, remove from cache and erase all access key mappings for that user
     if (it != uid_to_lru_it.end()) {

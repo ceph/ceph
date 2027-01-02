@@ -70,6 +70,9 @@ protected:
   {
     std::string name;
   public:
+    /* a fill ends with this error, after this many entries */
+    int fail{0};
+    int fail_after{0};
     MockSalBucket(const std::string& name)
       : name(name)
       {}
@@ -87,7 +90,11 @@ protected:
 		  << std::endl;
 	exit(1);
       }
+      int n = 0;
       for (const auto& dir_entry : sf::directory_iterator{bp}) {
+	if (fail && (n++ == fail_after)) {
+	  return fail;
+	}
 	rgw_bucket_dir_entry bde{};
 	auto fname = dir_entry.path().filename().string();
 	bde.key.name = fname;
@@ -207,6 +214,34 @@ TEST_F(BucketCacheFixtureDefault, ListEmpty)
   MockSalBucket sb{tdir2};
   std::string marker{bucket1_marker};
   (void) bucket_cache->list_bucket(dpp, null_yield, &sb, marker, func);
+}
+
+/* A fill that fails fails the listing:  what it had read is not listed, by
+ * this listing or by the next, which fills the cache. */
+TEST_F(BucketCacheFixtureDefault, AFailedFillIsNoListing)
+{
+  const std::string name{"failing"};
+  const sf::path tp{sf::path{bucket_root} / name};
+  sf::remove_all(tp);
+  sf::create_directory(tp);
+  for (int i = 0; i < 10; ++i) {
+    std::ofstream{tp / fmt::format("f{}", i)} << "x";
+  }
+  MockSalBucket sb{name};
+  std::string marker;
+  int listed = 0;
+  const auto count = [&](const rgw_bucket_dir_entry&) -> bool {
+    ++listed;
+    return true;
+  };
+  sb.fail = -EMFILE;
+  sb.fail_after = 4;
+  EXPECT_EQ(bucket_cache->list_bucket(dpp, null_yield, &sb, marker, count),
+	    -EMFILE);
+  EXPECT_EQ(listed, 0);
+  sb.fail = 0;
+  EXPECT_EQ(bucket_cache->list_bucket(dpp, null_yield, &sb, marker, count), 0);
+  EXPECT_EQ(listed, 10);
 }
 
 TEST_F(BucketCacheFixtureDefault, ListThreads) /* clocked at 21ms on lemon, and yes,
@@ -1050,7 +1085,7 @@ TEST_F(BucketCacheFixturePidDir, DirectoryContainsPid)
     fmt::format("rgw_posix_lmdbs.{}", pid)};
 
   {
-    BucketCache bc{&sal_driver, bucket_root, database_root};
+    BucketCache bc{&sal_driver, bucket_root, database_root, notif_option};
     ASSERT_TRUE(sf::exists(expected))
       << "PID directory " << expected << " not created";
     ASSERT_TRUE(sf::is_directory(expected));
@@ -1068,7 +1103,7 @@ TEST_F(BucketCacheFixturePidDir, NoOldStyleDirectory)
 {
   sf::path old_style{sf::path{database_root} / "rgw_posix_lmdbs"};
   {
-    BucketCache bc{&sal_driver, bucket_root, database_root};
+    BucketCache bc{&sal_driver, bucket_root, database_root, notif_option};
     ASSERT_FALSE(sf::exists(old_style))
       << "old-style rgw_posix_lmdbs directory should not be created";
   }
@@ -1080,7 +1115,7 @@ TEST_F(BucketCacheFixturePidDir, CacheWorksWithPidDir)
   sf::path expected{sf::path{database_root} /
     fmt::format("rgw_posix_lmdbs.{}", pid)};
 
-  BucketCache* bc = new BucketCache{&sal_driver, bucket_root, database_root};
+  BucketCache* bc = new BucketCache{&sal_driver, bucket_root, database_root, notif_option};
 
   MockSalBucket sb{"pid_test"};
   std::string marker{""};
@@ -1093,6 +1128,27 @@ TEST_F(BucketCacheFixturePidDir, CacheWorksWithPidDir)
   delete bc;
   ASSERT_FALSE(sf::exists(expected))
     << "PID directory not cleaned up after delete";
+}
+
+/* What watches the filesystem:  inotify, where the driver's option or the
+ * notification option asks for it, and nothing else.  A caller that is told
+ * something does stops looking for changes itself. */
+TEST(BucketCacheNotify, OnlyInotifyWatchesTheFilesystem)
+{
+  struct Unheard : public file::listing::Notifiable {
+    int notify(const std::string&, void*, const std::vector<Event>&) override {
+      return 0;
+    }
+  } unheard;
+  for (const std::string option : {"None", "RedisNotify", "Inotify"}) {
+    for (const bool use_inotify : {false, true}) {
+      auto un = file::listing::Notify::factory(&unheard, "/tmp", option,
+					       use_inotify);
+      ASSERT_TRUE(un) << option;
+      EXPECT_EQ(un->watching(), use_inotify || option == "Inotify")
+	<< option << " use_inotify=" << use_inotify;
+    }
+  }
 }
 
 int main (int argc, char *argv[])

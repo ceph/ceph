@@ -4957,6 +4957,43 @@ options:
   default: /var/lib/ceph/radosgw
   services:
   - rgw
+- name: rgw_nsfs_userdb_journal_mode
+  type: str
+  level: advanced
+  desc: SQLite journal mode of the user database
+  long_desc: The default delete mode removes the rollback journal after each
+    commit. persist reuses that file. wal can improve bucket creation and
+    deletion throughput on a single host. All processes that open a WAL
+    database must share its memory-mapped -shm file. Use a rollback journal
+    for a user database shared across hosts. The gateway applies this option
+    on open and fails startup if SQLite cannot enter the requested mode.
+    Close other connections before switching an existing database out of WAL.
+  default: delete
+  services:
+  - rgw
+  enum_values:
+  - wal
+  - persist
+  - delete
+  see_also:
+  - rgw_nsfs_userdb_wal_sync
+  - rgw_nsfs_userdb_dir
+- name: rgw_nsfs_userdb_wal_sync
+  type: str
+  level: advanced
+  desc: How often the user database is synced to disk in WAL mode
+  long_desc: full syncs each WAL commit. normal syncs at checkpoints and
+    can improve throughput, but a power failure or OS crash can lose recent
+    acknowledged changes to users and bucket placements. Rollback journal
+    modes always use full.
+  default: full
+  services:
+  - rgw
+  enum_values:
+  - normal
+  - full
+  see_also:
+  - rgw_nsfs_userdb_journal_mode
 - name: rgw_nsfs_database_root
   type: str
   level: advanced
@@ -5128,6 +5165,23 @@ options:
   default: 1000
   services:
   - rgw
+- name: rgw_nsfs_bucket_placement_cache_ttl
+  type: uint
+  level: advanced
+  desc: Seconds a bucket's placement row stays cached in memory (0 disables)
+  long_desc: Every request resolves its bucket's directory from the placement
+    table in the user database, whose connection is shared and serialized, so
+    an uncached lookup per request caps the gateway's request rate. Rows found
+    are cached for this long; this gateway's own placement changes take effect
+    at once, and the value bounds how long a change made by another process on
+    the same database (radosgw-admin, another gateway) can go unseen. A bucket
+    with no row is never cached. A cache hit is checked against the bucket
+    identity stored in the directory. Changing the TTL clears existing entries.
+  default: 10
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_userdb_dir
 - name: rgw_nsfs_cache_lanes
   type: int
   level: advanced
@@ -5160,6 +5214,21 @@ options:
   default: false
   services:
   - rgw
+- name: rgw_nsfs_exclusive_access
+  type: bool
+  level: advanced
+  desc: Whether this gateway is the only writer of its data tree
+  long_desc: Enable only when this gateway is the sole writer to the data
+    tree. RGW caches object attributes, builds listing entries from PUT
+    metadata, and disables listing revalidation regardless of the value of
+    rgw_nsfs_listing_revalidate. Changes made by other gateways, administrators,
+    or filesystem clients may remain invisible. Permission checks are unchanged.
+  default: false
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_listing_revalidate
+  with_legacy: true
 - name: rgw_nsfs_listing_revalidate
   type: bool
   level: advanced
@@ -5173,13 +5242,15 @@ options:
     rgw_nsfs_listing_entry_interval.  Files written, removed, renamed or
     overwritten by an NFS or SMB client, or any other process, are then
     listed as NooBaa lists them.  When disabled, the cache is trusted until
-    the bucket is evicted or the gateway restarts.
+    the bucket is evicted or the gateway restarts.  Off whatever its setting
+    while rgw_nsfs_exclusive_access is on.
   default: true
   services:
   - rgw
   see_also:
   - rgw_nsfs_listing_entry_interval
   - rgw_nsfs_listing_provisional_interval
+  - rgw_nsfs_exclusive_access
 - name: rgw_nsfs_listing_entry_interval
   type: int
   level: advanced
@@ -5204,10 +5275,68 @@ options:
     is trusted for at most this many seconds after the first such change, and
     the first listing after that reads it, so that a file another process
     created beside the gateway's change is listed within this interval.
-  default: 300
+  default: 30
   services:
   - rgw
   see_also:
+  - rgw_nsfs_listing_revalidate
+- name: rgw_nsfs_versions_index_max_entries
+  type: uint
+  level: advanced
+  desc: Object versions the gateway remembers the names of, in all
+  long_desc: The versions of all the objects of a folder are in one directory,
+    and which of an object's is the newest is found by reading all of it.  A
+    delete of an object's current version needs that, and so does a request
+    for an object that has none.  The gateway remembers what a read of a
+    large directory found, 24 bytes a version, until something else than
+    this gateway changes the directory, or, unless rgw_nsfs_exclusive_access
+    is set, for rgw_nsfs_listing_provisional_interval after its own first
+    change.  Beyond this many versions, the directories used longest ago are
+    forgotten.  0 reads the directory each time.
+  default: 10000000
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_listing_provisional_interval
+  - rgw_nsfs_exclusive_access
+- name: rgw_nsfs_listing_fill_threads
+  type: uint
+  level: advanced
+  desc: Threads that read a bucket's files when its listing cache is filled
+  long_desc: The first listing of a bucket, and the first after its cache is
+    evicted or the gateway restarts, reads every file of the bucket's tree -
+    a stat, an open and the file's attributes - to build the listing cache.
+    This many threads read the files of a directory at a time, and the
+    request's own thread stores what they read, in the order it would have
+    read them.  With rgw_nsfs_listing_revalidate the same threads compare
+    listed objects with their files, and read a large directory that changed,
+    in parts where the filesystem is GPFS, compare its names with the cache,
+    and read the files that others added to it.  The threads are shared by every bucket being filled or listed.
+    Read once, when the gateway starts.  0 reads on the request's thread, one
+    file at a time.
+  default: 16
+  min: 0
+  max: 256
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_listing_revalidate
+- name: rgw_nsfs_listing_fill_wait
+  type: int
+  level: advanced
+  desc: Milliseconds a listing waits for its bucket's listing cache to be filled
+  long_desc: The listing cache of a bucket is filled in the background, by the
+    first listing that finds it empty.  A listing waits for the fill until it
+    has run this long, and from then until the fill is done is answered from
+    the bucket's directories, reading the files of its own page only.  -1 makes
+    the listing wait for the whole fill, as it does whatever this says where
+    rgw_nsfs_inotify is on.
+  default: 500
+  min: -1
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_listing_fill_threads
   - rgw_nsfs_listing_revalidate
 - name: rgw_nsfs_read_fadvise
   type: int
@@ -5531,16 +5660,16 @@ options:
 - name: rgw_nsfs_gpfs_lwe_locking
   type: bool
   level: advanced
-  desc: Use GPFS LWE for cluster-wide version and bucket metadata locking (experimental)
+  desc: Use GPFS LWE rights for version and bucket metadata locking (experimental)
   long_desc: >
     When enabled, versioned object operations (PUT, DELETE with version
     demote/promote) and writes of a bucket's metadata (its attributes
     and bucket info, under the bucket's .bucket_meta_lock) use GPFS
     Lightweight Event (LWE) exclusive rights for locking instead of
-    Linux OFD locks.  LWE rights are coordinated
-    by the GPFS token manager across all nodes mounting the filesystem,
-    which is required for correctness when multiple RGW gateways share
-    a GPFS filesystem.  OFD locks only serialize within a single kernel.
+    Linux OFD locks.  Both exclude gateways on other nodes that mount the
+    filesystem, as GPFS coordinates OFD locks between its nodes too, so
+    this is not required when multiple RGW gateways share a GPFS
+    filesystem.
     Requires libdmapi.so for DMAPI handle conversion.  Falls back to
     OFD locks when disabled, when LWE/DMAPI symbols are unavailable,
     or when LWE operations fail at runtime.
@@ -5562,6 +5691,26 @@ options:
   default: true
   services:
   - rgw
+- name: rgw_nsfs_gpfs_put_max_open_files
+  type: uint
+  level: advanced
+  desc: PUTs of small objects that may have their new file open at a time on GPFS
+  long_desc: GPFS closes a new file more slowly the more of them are open,
+    so that without a limit the PUT rate falls as the number of clients
+    increases.  An object of up to 1 MiB is received whole and only then
+    created, written and closed, by at most this many PUTs at a time;  the
+    others wait their turn.  Larger objects and the parts of a multipart
+    upload are not limited.  0 is no limit.  Has no effect on other
+    filesystems, which do not slow down this way.  Read once, when the
+    gateway starts.
+  default: 48
+  min: 0
+  max: 4096
+  services:
+  - rgw
+  flags:
+  - startup
+  with_legacy: false
 - name: rgw_luarocks_location
   type: str
   level: advanced
@@ -6002,12 +6151,18 @@ options:
 - name: rgw_standalone_notification_option
   type: str
   level: advanced
-  desc: Option for choosing between Inotify and RedisNotify
+  desc: Option for choosing between Inotify, RedisNotify and None
   long_desc: This setting defines the notification system for bucket modifications.
-      Valid entries include Inotify or RedisNotify.
+      Valid entries are Inotify, RedisNotify, or None for no notification.  A
+      driver's own inotify option, such as rgw_nsfs_inotify, selects Inotify
+      whatever is set here.
   default: RedisNotify
   services:
   - rgw
+  enum_values:
+  - None
+  - Inotify
+  - RedisNotify
 - name: rgw_bucket_eexist_override
   type: bool
   level: advanced

@@ -29,6 +29,7 @@
 #include "posixDB.h"
 #include "qd2_pending.h"
 #include "posix_io_uring.h"
+#include "bucket_attr_cache.h"
 
 class RGWLC;
 
@@ -156,12 +157,14 @@ public:
 class POSIXDriver : public StoreDriver {
 protected:
   CephContext *cct;
+  bool use_uring{false};
   std::unique_ptr<rgw::store::POSIXUserDB> userDB;
   POSIXZone zone;
   std::unique_ptr<posix::BucketCache> bucket_cache;
   std::unique_ptr<posix::MultipartCache> multipart_cache;
   std::unique_ptr<rgw::posix::SyncFsThread> syncfs_thread;
   UserCache user_cache;
+  posix::BucketAttrCache bucket_attr_cache;
   std::string base_path;
   std::unique_ptr<posix::Directory> root_dir;
   RGWSyncModuleInstanceRef sync_module;
@@ -170,6 +173,8 @@ protected:
   bool use_lc_thread{false};
 
 public:
+  bool uses_uring() const { return use_uring; }
+
   POSIXDriver(CephContext *_cct) : StoreDriver(), cct(_cct), zone(this)
   {
     const static std::string tenant = "default_ns";
@@ -452,13 +457,16 @@ public:
   virtual int read_all_usage(const DoutPrefixProvider *dpp, uint64_t start_epoch, uint64_t end_epoch,
 			     uint32_t max_entries, bool* is_truncated,
 			     RGWUsageIter& usage_iter,
-			     std::map<rgw_user_bucket, rgw_usage_log_entry>& usage) override { return 0; }
+			     std::map<rgw_user_bucket, rgw_usage_log_entry>& usage) override {
+    *is_truncated = false;
+    return 0;
+  }
   virtual int trim_all_usage(const DoutPrefixProvider *dpp, uint64_t start_epoch, uint64_t end_epoch, optional_yield y) override { return 0; }
   virtual int get_config_key_val(std::string name, bufferlist* bl) override { return -ENOTSUP; }
   virtual int meta_list_keys_init(const DoutPrefixProvider *dpp, const std::string& section, const std::string& marker, void** phandle) override;
   virtual int meta_list_keys_next(const DoutPrefixProvider *dpp, void* handle, int max, std::list<std::string>& keys, bool* truncated) override;
   virtual void meta_list_keys_complete(void* handle) override;
-  virtual std::string meta_get_marker(void* handle) override { return ""; }
+  virtual std::string meta_get_marker(void* handle) override;
   virtual int meta_remove(const DoutPrefixProvider* dpp, std::string& metadata_key, optional_yield y) override { return 0; }
   virtual const RGWSyncModuleInstanceRef& get_sync_module() override { return sync_module; }
   virtual std::unique_ptr<LuaManager> get_lua_manager(const std::string& luarocks_path) override;
@@ -540,10 +548,13 @@ public:
   int get_root_fd() { return root_dir->get_fd(); }
   rgw::store::POSIXUserDB* get_user_db() { return userDB.get(); }
   posix::Directory* get_root_dir() { return root_dir.get(); }
+  /* the request-path I/O settings, cached (POSIXIOConf) */
+  const POSIXIOConf& get_io_conf() { return root_dir->ioc(); }
   const std::string& get_base_path() const { return base_path; }
   posix::BucketCache* get_bucket_cache() { return bucket_cache.get(); }
   posix::MultipartCache* get_multipart_cache() { return multipart_cache.get(); }
   UserCache& get_user_cache() { return user_cache; }
+  posix::BucketAttrCache& get_bucket_attr_cache() { return bucket_attr_cache; }
 
   /* called by posix::BucketCache layer when a new object is discovered
    * by inotify or similar */
@@ -576,7 +587,10 @@ public:
   virtual int read_usage(const DoutPrefixProvider *dpp, uint64_t start_epoch,
                          uint64_t end_epoch, uint32_t max_entries,
                          bool* is_truncated, RGWUsageIter& usage_iter,
-                         std::map<rgw_user_bucket, rgw_usage_log_entry>& usage) override { return 0; }
+                         std::map<rgw_user_bucket, rgw_usage_log_entry>& usage) override {
+    *is_truncated = false;
+    return 0;
+  }
   virtual int trim_usage(const DoutPrefixProvider *dpp, uint64_t start_epoch,
                          uint64_t end_epoch, optional_yield y) override { return 0; }
   virtual int load_user(const DoutPrefixProvider* dpp, optional_yield y) override;
@@ -596,6 +610,11 @@ private:
   RGWAccessControlPolicy acls;
   std::optional<std::string> ns{std::nullopt};
   std::unique_ptr<posix::Directory> dir;
+  /* the attributes and the info as last read from or written to the
+   * directory, none where it was neither:  what write_attrs() tells this
+   * handle's own changes by */
+  std::optional<Attrs> loaded_attrs;
+  std::optional<RGWBucketInfo> loaded_info;
 
 public:
   POSIXBucket(POSIXDriver *_dr, posix::Directory* _p_dir, const rgw_bucket& _b, std::optional<std::string> _ns = std::nullopt)
@@ -626,7 +645,9 @@ public:
     StoreBucket(_b),
     driver(_b.driver),
     acls(_b.acls),
-    ns(_b.ns)
+    ns(_b.ns),
+    loaded_attrs(_b.loaded_attrs),
+    loaded_info(_b.loaded_info)
     {
       dir = _b.dir->clone_dir();
     }
@@ -733,6 +754,13 @@ private:
   POSIXDriver* driver;
   RGWAccessControlPolicy acls;
   std::unique_ptr<posix::FSEnt> ent;
+  /* state.attrset is what get_obj_attrs() last read from `ent`, and
+   * nothing has replaced either since:  a new entry, a write of the
+   * attributes, or a set the caller supplies clears it.  A GET prepares
+   * one read op for its ACL check, asks it for the ACL, and prepares
+   * another for the data, and each read every attribute again;
+   * read_op_attrs() lets the later ones take the set in hand. */
+  bool attrs_read{false};
   DeleteResult del_result;
   std::map<std::string, int64_t> parts;
   std::unique_ptr<rgw::sal::Bucket> pinned_bucket;
@@ -828,6 +856,18 @@ public:
 			    Attrs* delattrs, optional_yield y, uint32_t flags,
 			    const rgw_owner& authenticated_user) override;
   virtual int get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp) override;
+  /* get_obj_attrs(), unless the set in hand is what it would read */
+  int read_op_attrs(optional_yield y, const DoutPrefixProvider* dpp) {
+    if (attrs_read && state.has_attrs) {
+      return 0;
+    }
+    return get_obj_attrs(y, dpp);
+  }
+  /* a set the caller supplies, not one read */
+  virtual int set_attrs(Attrs a) override {
+    attrs_read = false;
+    return StoreObject::set_attrs(std::move(a));
+  }
   virtual int modify_obj_attrs(const char* attr_name, bufferlist& attr_val,
 			       optional_yield y, const DoutPrefixProvider* dpp,
 			       const rgw_owner& authenticated_user,

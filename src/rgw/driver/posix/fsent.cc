@@ -15,8 +15,11 @@
 
 #include "fsent.h"
 #include "driver/posix/sync_policy.h"
+#include "driver/posix/xattr_names.h"
 #include "posix_io_uring.h"
 #include <dirent.h>
+#include <sys/file.h>
+#include <optional>
 #include "include/random.h"
 
 namespace rgw { namespace sal {
@@ -47,16 +50,30 @@ namespace posix {
  * per-open-file-description rather than per-process, so they work
  * correctly across threads that open independent fds to the same
  * inode.  Used to serialise xattr writes against concurrent readers
- * on the same directory or file. */
+ * on the same file.  Not for a directory:  a write lock needs a
+ * descriptor open for writing, so who writes a directory's attributes
+ * beside others holds a lock of its own (POSIXBucket::write_attrs(),
+ * VersionsLock). */
 struct OFDLockGuard {
   int fd;
+  int err{0};	/* why it is not held */
   OFDLockGuard(int _fd, short type) : fd(_fd) {
     struct flock fl{};
     fl.l_type = type;
     fl.l_whence = SEEK_SET;
-    fcntl(fd, F_OFD_SETLKW, &fl);
+    while (fcntl(fd, F_OFD_SETLKW, &fl) < 0) {
+      if (errno != EINTR) {
+	err = -errno;
+	break;
+      }
+    }
   }
+  OFDLockGuard(const OFDLockGuard&) = delete;
+  OFDLockGuard& operator=(const OFDLockGuard&) = delete;
   ~OFDLockGuard() {
+    if (err < 0) {
+      return;
+    }
     struct flock fl{};
     fl.l_type = F_UNLCK;
     fl.l_whence = SEEK_SET;
@@ -119,11 +136,11 @@ std::string posix_version_id_from_statx(const struct statx& stx)
 static int get_x_attrs(optional_yield y, const DoutPrefixProvider* dpp, int fd,
 		       Attrs& attrs, const std::string& display)
 {
-  char namebuf[64 * 1024]; // Max list size supported on linux
+  rgw::posix::XattrNames listed;
   ssize_t buflen;
   int ret;
 
-  buflen = flistxattr(fd, namebuf, sizeof(namebuf));
+  buflen = listed.list(fd);
   if (buflen < 0) {
     ret = errno;
     ldpp_dout(dpp, 0) << "ERROR: could not list attributes for " << display << ": "
@@ -131,11 +148,11 @@ static int get_x_attrs(optional_yield y, const DoutPrefixProvider* dpp, int fd,
     return -ret;
   }
 
-  char *keyptr = namebuf;
+  const char* keyptr = listed.data();
   while (buflen > 0) {
     std::string value;
     ssize_t vallen, keylen;
-    char* vp;
+    const char* vp;
 
     keylen = strlen(keyptr) + 1;
     std::string key(keyptr);
@@ -151,22 +168,33 @@ static int get_x_attrs(optional_yield y, const DoutPrefixProvider* dpp, int fd,
     /* Make a key that has just the attribute name */
     key.erase(prefixloc, ATTR_PREFIX.length());
 
-    vallen = fgetxattr(fd, keyptr, nullptr, 0);
-    if (vallen < 0) {
-      ret = errno;
-      ldpp_dout(dpp, 0) << "ERROR: could not get attribute " << keyptr << " for " << display << ": " << cpp_strerror(ret) << dendl;
-      return -ret;
-    } else if (vallen == 0) {
-      attrs.emplace(std::move(key), bufferlist{});
+    /* Read straight into a stack buffer.  Asking for the size first with
+     * a nullptr call made two syscalls of every value, and every
+     * attribute an object or a bucket carries fits in 4 KiB:  the largest
+     * is the encoded bucket info or ACL, a few hundred bytes.  A value
+     * that does not fit falls back to asking for its size and reading it
+     * into a buffer that big. */
+    char valbuf[4096];
+    vallen = fgetxattr(fd, keyptr, valbuf, sizeof(valbuf));
+    vp = valbuf;
+
+    while (vallen < 0 && errno == ERANGE) { /* again where it has grown since */
+      vallen = fgetxattr(fd, keyptr, nullptr, 0);
+      // A zero-sized fgetxattr only queries the size. Accept an empty value here.
+      if (vallen > 0) {
+        value.resize(vallen);
+        vp = value.data();
+        vallen = fgetxattr(fd, keyptr, value.data(), vallen);
+      }
+    }
+
+    if (vallen < 0 && errno == ENODATA) {
+      /* removed since the names were listed */
       buflen -= keylen;
       keyptr += keylen;
       continue;
     }
 
-    value.reserve(vallen + 1);
-    vp = &value[0];
-
-    vallen = fgetxattr(fd, keyptr, vp, vallen);
     if (vallen < 0) {
       ret = errno;
       ldpp_dout(dpp, 0) << "ERROR: could not get attribute " << keyptr << " for " << display << ": " << cpp_strerror(ret) << dendl;
@@ -322,7 +350,24 @@ int FSEnt::write_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& a
     return ret;
   }
 
-  OFDLockGuard lock(fd, F_WRLCK);
+  /* A temporary file nothing has linked yet is reachable only through
+   * this descriptor:  no reader can open it to take the lock that this
+   * one would wait for, and before its first write here it carries no
+   * attributes to snapshot.  A PUT writes its new object's attributes
+   * just so, before publishing it. */
+  std::optional<OFDLockGuard> lock;
+  if (!unlinked_temp && !dynamic_cast<Directory*>(this)) {
+    lock.emplace(fd, F_WRLCK);
+    if (lock->err < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: could not lock " << get_name()
+	<< " to write its attributes: " << cpp_strerror(-lock->err) << dendl;
+      return lock->err;
+    }
+  }
+  const bool fresh = unlinked_temp && !temp_attrs_written;
+  if (unlinked_temp) {
+    temp_attrs_written = true;
+  }
   need_fsync = true;
 
   /* Set the type */
@@ -332,9 +377,11 @@ int FSEnt::write_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& a
   attrs[RGW_POSIX_ATTR_OBJECT_TYPE] = type_bl;
 
   /* Snapshot old xattrs so we can remove genuinely stale ones after
-   * writing — covered by the OFD write lock above. */
+   * writing — covered by the OFD write lock above, by the caller's lock
+   * of a directory, or by nothing else being able to reach an unlinked
+   * temporary file. */
   Attrs old_attrs;
-  int old_ret = get_x_attrs(y, dpp, fd, old_attrs, get_name());
+  int old_ret = fresh ? 0 : get_x_attrs(y, dpp, fd, old_attrs, get_name());
 
   /* Write new values first — fsetxattr overwrites in place, so
    * readers always see either the old or the new value, never
@@ -376,11 +423,49 @@ int FSEnt::read_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& at
     return ret;
   }
 
-  OFDLockGuard lock(get_fd(), F_RDLCK);
+  std::optional<OFDLockGuard> lock;
+  if (!dynamic_cast<Directory*>(this)) {
+    lock.emplace(get_fd(), F_RDLCK);
+    if (lock->err < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: could not lock " << get_name()
+	<< " to read its attributes: " << cpp_strerror(-lock->err) << dendl;
+      return lock->err;
+    }
+  }
   return get_x_attrs(y, dpp, get_fd(), attrs, get_name());
 }
 
+/* The parent's settings, and at the root the context's:  each tree looks
+ * them up once, and an entry made for a request takes them from its
+ * parent, without the config's lock or the context's. */
+const POSIXIOConf& FSEnt::ioc()
+{
+  const POSIXIOConf* c = io_conf.load(std::memory_order_acquire);
+  if (!c) {
+    c = parent ? &parent->ioc()
+               : &ctx->lookup_or_create_singleton_object<POSIXIOConf>(
+                     "posix_file_io", false, ctx->_conf);
+    io_conf.store(c, std::memory_order_release);
+  }
+  return *c;
+}
+
 int FSEnt::fill_cache(const DoutPrefixProvider *dpp, optional_yield y, fill_cache_cb_t& cb, uint32_t flags)
+{
+  return fill_cache_entry(dpp, y, cb, flags, nullptr);
+}
+
+int FSEnt::fill_cache_from(const DoutPrefixProvider *dpp, optional_yield y,
+                           fill_cache_cb_t& cb, uint32_t flags, Attrs& attrs)
+{
+  return fill_cache_entry(dpp, y, cb, flags, &attrs);
+}
+
+/* The listing entry takes its owner from the ACL and its etag from the
+ * attributes:  the set the caller holds when it has one, and otherwise
+ * the set read from the entry. */
+int FSEnt::fill_cache_entry(const DoutPrefixProvider *dpp, optional_yield y,
+                            fill_cache_cb_t& cb, uint32_t flags, Attrs* held)
 {
   rgw_bucket_dir_entry bde{};
 
@@ -413,14 +498,18 @@ int FSEnt::fill_cache(const DoutPrefixProvider *dpp, optional_yield y, fill_cach
       return -EINVAL;
   }
 
-  Attrs attrs;
-  int ret = open(dpp);
-  if (ret < 0)
-    return ret;
+  Attrs read;
+  int ret;
+  if (!held) {
+    ret = open(dpp);
+    if (ret < 0)
+      return ret;
 
-  ret = get_x_attrs(y, dpp, get_fd(), attrs, get_name());
-  if (ret < 0)
-    return ret;
+    ret = get_x_attrs(y, dpp, get_fd(), read, get_name());
+    if (ret < 0)
+      return ret;
+  }
+  Attrs& attrs = held ? *held : read;
 
   ACLOwner acl_owner;
   ret = decode_acl_owner(attrs, acl_owner);
@@ -457,7 +546,7 @@ int File::create(const DoutPrefixProvider *dpp, bool* existed, bool temp_file)
     path = get_name();
   }
 
-  direct_io = ctx->_conf.get_val<bool>("rgw_posix_direct_io");
+  direct_io = ioc().direct_io.load(std::memory_order_relaxed);
   if (direct_io) {
     flags |= O_DIRECT;
   }
@@ -485,6 +574,8 @@ int File::create(const DoutPrefixProvider *dpp, bool* existed, bool temp_file)
 
   fd = ret;
   need_fsync = true;
+  unlinked_temp = temp_file;
+  temp_attrs_written = false;
 
   return 0;
 }
@@ -495,7 +586,7 @@ int File::open(const DoutPrefixProvider* dpp)
     return 0;
   }
 
-  direct_io = ctx->_conf.get_val<bool>("rgw_posix_direct_io");
+  direct_io = ioc().direct_io.load(std::memory_order_relaxed);
   int flags = O_RDWR | (direct_io ? O_DIRECT : 0);
 
   int ret = openat(parent->get_fd(), fname.c_str(), flags, S_IRWXU);
@@ -507,11 +598,13 @@ int File::open(const DoutPrefixProvider* dpp)
     }
 
   fd = ret;
+  unlinked_temp = false;
+  temp_attrs_written = false;
 
   if (!direct_io) {
     /* fadvise only tunes buffered-read readahead; O_DIRECT bypasses the
      * page cache entirely, so the hint would be a no-op syscall. */
-    int read_fadvise = ctx->_conf.get_val<int64_t>("rgw_posix_read_fadvise");
+    int read_fadvise = ioc().read_fadvise.load(std::memory_order_relaxed);
     if (read_fadvise != POSIX_FADV_NORMAL) {
       ::posix_fadvise(fd, 0, 0, read_fadvise);
     }
@@ -527,8 +620,7 @@ int File::close()
   }
 
   if (need_fsync) {
-    auto policy = rgw::posix::parse_sync_policy(
-      ctx->_conf.get_val<std::string>("rgw_posix_sync_policy"));
+    auto policy = ioc().sync_policy.load(std::memory_order_relaxed);
     if (policy == rgw::posix::SyncPolicy::ALWAYS ||
         policy == rgw::posix::SyncPolicy::COMPLETE) {
       int ret = ::fdatasync(fd);
@@ -536,7 +628,7 @@ int File::close()
         return ret;
       }
     }
-    int write_fadvise = ctx->_conf.get_val<int64_t>("rgw_posix_write_fadvise");
+    int write_fadvise = ioc().write_fadvise.load(std::memory_order_relaxed);
     if (write_fadvise != POSIX_FADV_NORMAL) {
       ::posix_fadvise(fd, 0, 0, write_fadvise);
     }
@@ -574,7 +666,7 @@ int File::write(int64_t ofs, bufferlist& bl, const DoutPrefixProvider* dpp,
 {
   need_fsync = true;
   int64_t write_chunk_size =
-    ctx->_conf.get_val<Option::size_t>("rgw_posix_write_chunk_size");
+    ioc().write_chunk_size.load(std::memory_order_relaxed);
   int64_t left = bl.length();
   ssize_t ret;
 
@@ -590,7 +682,7 @@ int File::write(int64_t ofs, bufferlist& bl, const DoutPrefixProvider* dpp,
 
   char* curp = bl.c_str();
   const bool positioned =
-    ctx->_conf.get_val<uint64_t>("rgw_posix_put_iodepth") >= 2;
+    ioc().put_iodepth.load(std::memory_order_relaxed) >= 2;
   int64_t woff = ofs;
 
   if (!positioned) {
@@ -629,7 +721,7 @@ int File::read(int64_t ofs, int64_t left, bufferlist& bl,
 		      const DoutPrefixProvider* dpp, optional_yield y)
 {
   int64_t read_chunk_size =
-    ctx->_conf.get_val<Option::size_t>("rgw_posix_read_chunk_size");
+    ioc().read_chunk_size.load(std::memory_order_relaxed);
   if (read_chunk_size <= 0) {
     read_chunk_size = READ_SIZE;
   }
@@ -663,7 +755,7 @@ int File::read(int64_t ofs, int64_t left, bufferlist& bl,
   }
 
   bufferptr bp(len);
-  if (ctx->_conf.get_val<uint64_t>("rgw_posix_get_iodepth") >= 2) {
+  if (ioc().get_iodepth.load(std::memory_order_relaxed) >= 2) {
     ret = ::pread(fd, bp.c_str(), len, ofs);
   } else {
     ret = lseek(fd, ofs, SEEK_SET);
@@ -793,24 +885,51 @@ int File::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y, std::s
       }
       return -eret;
     }
+    unlinked_temp = false;
     return stat(dpp);
   }
 
-  int ret = linkat(AT_FDCWD, temp_file_path, parent->get_fd(), temp_fname.c_str(), AT_SYMLINK_FOLLOW);
-  if(ret < 0) {
-    ret = errno;
-    ldpp_dout(dpp, 0) << "ERROR: linkat for temp file could not finish: "
-	<< cpp_strerror(ret) << dendl;
-    return -ret;
+  /* A name free when last looked at -- every new key, which the writer's
+   * stat() in complete() found absent -- is published by one linkat(2),
+   * atomically, as the exclusive publish above does;  only a name already
+   * taken needs the temp link and the rename that replace it.  Taken
+   * since, the link fails EEXIST and the replace runs, so the last writer
+   * still wins. */
+  bool linked = false;
+  if (!exist) {
+    if (linkat(AT_FDCWD, temp_file_path, parent->get_fd(), get_name().c_str(),
+	       AT_SYMLINK_FOLLOW) == 0) {
+      linked = true;
+    } else if (errno != EEXIST) {
+      const int err = errno;
+      ldpp_dout(dpp, 0) << "ERROR: linkat for temp file could not finish: "
+	  << cpp_strerror(err) << dendl;
+      return -err;
+    }
   }
 
-  ret = renameat(parent->get_fd(), temp_fname.c_str(), parent->get_fd(), get_name().c_str());
-  if(ret < 0) {
-    ret = errno;
-    ldpp_dout(dpp, 0) << "ERROR: renameat for object could not finish: "
-	<< cpp_strerror(ret) << dendl;
-    return -ret;
+  int ret;
+  if (!linked) {
+    ret = linkat(AT_FDCWD, temp_file_path, parent->get_fd(), temp_fname.c_str(),
+		 AT_SYMLINK_FOLLOW);
+    if (ret < 0) {
+      ret = errno;
+      ldpp_dout(dpp, 0) << "ERROR: linkat for temp file could not finish: "
+	  << cpp_strerror(ret) << dendl;
+      return -ret;
+    }
+    unlinked_temp = false;
+
+    ret = renameat(parent->get_fd(), temp_fname.c_str(), parent->get_fd(),
+		   get_name().c_str());
+    if (ret < 0) {
+      ret = errno;
+      ldpp_dout(dpp, 0) << "ERROR: renameat for object could not finish: "
+	  << cpp_strerror(ret) << dendl;
+      return -ret;
+    }
   }
+  unlinked_temp = false;
 
   /* note that open() and stat() return already sign-reversed result codes */
   ret = open(dpp);
@@ -1070,13 +1189,28 @@ int Directory::get_ent(const DoutPrefixProvider *dpp, optional_yield y, const st
     Attrs attrs;
 
     tmpfd = openat(get_fd(), name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-    if (tmpfd >= 0) {
-      ret = get_x_attrs(y, dpp, tmpfd, attrs, name);
-      if (ret >= 0) {
-        decode_attr(attrs, RGW_POSIX_ATTR_OBJECT_TYPE, type);
-      }
-      ::close(tmpfd);
+    if (tmpfd < 0) {
+      /* gone since:  of no type, and not a multipart object for that */
+      return -errno;
     }
+    /* One made just now may be a versioned key's that has yet to get its
+     * type (VersionedDirectory::open_dir()), and not a multipart object. */
+    for (int wait_us = 50;; wait_us *= 2) {
+      ret = get_x_attrs(y, dpp, tmpfd, attrs, name);
+      if ((ret >= 0) && attrs.contains(RGW_POSIX_ATTR_OBJECT_TYPE)) {
+        decode_attr(attrs, RGW_POSIX_ATTR_OBJECT_TYPE, type);
+        break;
+      }
+      struct timespec now;
+      if ((ret < 0) || (wait_us > 20000) ||
+          (clock_gettime(CLOCK_REALTIME, &now) < 0) ||
+          (now.tv_sec > nstx.stx_ctime.tv_sec + 1)) {
+        break;
+      }
+      struct timespec ts = {0, wait_us * 1000L};
+      nanosleep(&ts, nullptr);
+    }
+    ::close(tmpfd);
     switch (type.type) {
     case ObjectType::VERSIONED:
       nent = std::make_unique<VersionedDirectory>(name, this, instance, nstx, ctx);
@@ -1101,6 +1235,31 @@ int Directory::get_ent(const DoutPrefixProvider *dpp, optional_yield y, const st
   return 0;
 }
 
+/* Whether a listing goes on without an entry it could not read:  one that is
+ * gone since its name was read -- objects are deleted while a directory is
+ * walked -- or is not the gateway's to read.  Any other error is one of the
+ * walk:  what it has by then is not the listing. */
+static bool listing_skips(const DoutPrefixProvider* dpp, int ret,
+                          const std::string& name, const std::string& dir)
+{
+  switch (-ret) {
+  case ENOENT:
+  case ESTALE:
+  case ENOTDIR:
+  case ELOOP:
+    ldpp_dout(dpp, 10) << "listing skips " << name << " in " << dir << ": "
+      << cpp_strerror(ret) << dendl;
+    return true;
+  case EACCES:
+  case EPERM:
+    ldpp_dout(dpp, 1) << "listing skips " << name << " in " << dir
+      << ", which the gateway cannot read: " << cpp_strerror(ret) << dendl;
+    return true;
+  default:
+    return false;
+  }
+}
+
 int Directory::fill_cache(const DoutPrefixProvider *dpp, optional_yield y,
                           fill_cache_cb_t &cb, uint32_t flags)
 {
@@ -1113,13 +1272,18 @@ int Directory::fill_cache(const DoutPrefixProvider *dpp, optional_yield y,
     }
 
     int ret = get_ent(dpp, y, name, std::string(), ent);
-    if (ret < 0)
-      return ret;
+    if (ret == -EINVAL) {
+      /* no object:  a socket, or a type this driver did not write */
+      ldpp_dout(dpp, 10) << "listing skips " << name << " in " << get_name()
+        << ", which is no object" << dendl;
+      return 0;
+    }
+    if (ret == 0) {
+      ent->stat(dpp); // Stat the object to get the type
 
-    ent->stat(dpp); // Stat the object to get the type
-
-    ret = ent->fill_cache(dpp, y, cb, FSEnt::FLAG_NONE);
-    if (ret < 0)
+      ret = ent->fill_cache(dpp, y, cb, FSEnt::FLAG_NONE);
+    }
+    if ((ret < 0) && !listing_skips(dpp, ret, name, get_name()))
       return ret;
     return 0;
   });
@@ -1388,6 +1552,132 @@ int MPDirectory::fill_cache(const DoutPrefixProvider *dpp, optional_yield y,
   return Directory::fill_cache(dpp, y, cb, flags);
 }
 
+int VersionsLock::take(int dir_fd, bool& locked)
+{
+  release();
+  while (::flock(dir_fd, LOCK_EX) < 0) {
+    if (errno != EINTR) {
+      return -errno;
+    }
+  }
+  fd = dir_fd;
+  held = &locked;
+  locked = true;
+  return 0;
+}
+
+void VersionsLock::release()
+{
+  /* not where the directory was closed, and the lock dropped with it */
+  if (held && *held) {
+    *held = false;
+    ::flock(fd, LOCK_UN);
+  }
+  held = nullptr;
+}
+
+/* Open the key's directory, and make it first where there is none.  Until it
+ * has its type, right after, get_ent() waits for that.  -ENOENT where it is
+ * gone again before it is open. */
+int VersionedDirectory::open_dir(const DoutPrefixProvider* dpp, bool create,
+                                 bool* made)
+{
+  const int pfd = parent->get_fd();
+  bool mine = false;
+  if (create) {
+    mine = (mkdirat(pfd, fname.c_str(), S_IRWXU) == 0);
+    if (!mine && (errno != EEXIST)) {
+      return -errno;
+    }
+  }
+  fd = openat(pfd, fname.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  if (fd < 0) {
+    return -errno;
+  }
+  if (mine) {
+    if (made) {
+      *made = true;
+    }
+    bufferlist type_bl;
+    ObjectType type{get_type()};
+    type.encode(type_bl);
+    return write_x_attr(dpp, null_yield, fd, RGW_POSIX_ATTR_OBJECT_TYPE,
+                        type_bl, get_name());
+  }
+  return 0;
+}
+
+int VersionedDirectory::lock(const DoutPrefixProvider* dpp, bool create,
+                             VersionsLock& lock, bool* made)
+{
+  if (locked) {
+    return 0;
+  }
+  /* Of all the times that a delete can remove the directory between the open
+   * and the lock. */
+  constexpr int RETRIES = 100;
+  int removed = -1;	/* the directory that this one was */
+  int ret = -ENOENT;
+
+  for (int attempt = 0; attempt < RETRIES; ++attempt) {
+    if (fd < 0) {
+      ret = open_dir(dpp, create, made);
+      if ((ret == -ENOENT) && create) {
+        continue;
+      }
+      if (ret < 0) {
+        break;
+      }
+    }
+
+    ret = lock.take(fd, locked);
+    if (ret < 0) {
+      break;
+    }
+    struct statx mine;
+    if (statx(fd, "", AT_EMPTY_PATH, STATX_NLINK, &mine) < 0) {
+      ret = -errno;
+      break;
+    }
+    if (mine.stx_nlink > 0) {
+      break;
+    }
+
+    lock.release();
+    if (removed < 0) {
+      removed = fd;
+    } else {
+      ::close(fd);
+    }
+    fd = -1;
+    ret = -ENOENT;
+  }
+
+  if (ret < 0) {
+    lock.release();
+  } else if (removed >= 0) {
+    /* what this request had written to it, as the owner of its versions */
+    Attrs attrs;
+    if (get_x_attrs(null_yield, dpp, removed, attrs, get_name()) >= 0) {
+      ret = FSEnt::write_attrs(dpp, null_yield, attrs, nullptr);
+    }
+  }
+  if (removed >= 0) {
+    ::close(removed);
+  }
+  if ((ret < 0) && ((ret != -ENOENT) || create)) {
+    ldpp_dout(dpp, 0) << "ERROR: could not lock versioned directory "
+                      << get_name() << ": " << cpp_strerror(-ret) << dendl;
+  }
+  return ret;
+}
+
+int VersionedDirectory::close()
+{
+  locked = false;	/* the lock goes with the last close */
+  return Directory::close();
+}
+
 int VersionedDirectory::open(const DoutPrefixProvider* dpp)
 {
   if (fd > 0) {
@@ -1397,7 +1687,11 @@ int VersionedDirectory::open(const DoutPrefixProvider* dpp)
   if (ret < 0) {
     return ret;
   }
+  return open_cur_version(dpp);
+}
 
+int VersionedDirectory::open_cur_version(const DoutPrefixProvider* dpp)
+{
   if (!instance_id.empty()) {
     rgw_obj_key key = decode_obj_key(get_name());
     key.instance = instance_id;
@@ -1414,52 +1708,52 @@ int VersionedDirectory::open(const DoutPrefixProvider* dpp)
 
 int VersionedDirectory::create(const DoutPrefixProvider* dpp, bool* existed, bool temp_file)
 {
-  bool created{false};
-  int ret = mkdirat(parent->get_fd(), fname.c_str(), S_IRWXU);
-  if (ret < 0) {
-    ret = errno;
-    if (ret != EEXIST) {
-      if (dpp)
-	ldpp_dout(dpp, 0) << "ERROR: could not create versioned directory " << get_name() << ": "
-	  << cpp_strerror(ret) << dendl;
-      return -ret;
+  constexpr int RETRIES = 100;
+  int ret = 0;
+  for (int attempt = 0; attempt < RETRIES; ++attempt) {
+    if (fd < 0) {
+      bool made{false};
+      ret = open_dir(dpp, /*create=*/true, &made);
+      if (ret == -ENOENT) {
+        continue;
+      }
+      if (ret < 0) {
+        ldpp_dout(dpp, 0) << "ERROR: could not create versioned directory "
+                          << get_name() << ": " << cpp_strerror(-ret) << dendl;
+        return ret;
+      }
+      if (made) {
+        cur_version.reset();
+        cur_is_dm = false;
+      }
+      ret = open_cur_version(dpp);
+      if (ret < 0) {
+        ldpp_dout(dpp, 0) << "ERROR: could not open versioned directory "
+                          << get_name() << dendl;
+        return ret;
+      }
     }
-  } else if (ret == 0) {
-    created = true;
-    cur_version.reset();
-    cur_is_dm = false;
-  }
-  ret = open(dpp);
-  if (ret < 0) {
-    ldpp_dout(dpp, 0) << "ERROR: could not open versioned directory " << get_name()
-                      << dendl;
-    return ret;
-  }
-
-  if (created) {
-    /* Need type attribute written */
-    Attrs attrs;
-    ret = write_attrs(dpp, null_yield, attrs, nullptr);
-    if (ret < 0) {
-      ldpp_dout(dpp, 0) << "ERROR: could not write attrs for versioned directory " << get_name()
-                        << dendl;
-      return ret;
+    if (!temp_file) {
+      return 0;
     }
-  }
 
-  if (temp_file) {
     /* Want to create an actual versioned object */
     rgw_obj_key key = decode_obj_key(get_name());
     key.instance = instance_id;
     std::unique_ptr<FSEnt> file =
         std::make_unique<File>(get_key_fname(key, /*use_version=*/true), this, ctx);
     ret = add_file(dpp, std::move(file), existed, temp_file);
-    if (ret < 0) {
+    struct statx mine;
+    if ((ret == 0) ||
+        (statx(fd, "", AT_EMPTY_PATH, STATX_NLINK, &mine) < 0) ||
+        (mine.stx_nlink > 0)) {
       return ret;
     }
+    /* a delete of the last version removed the directory */
+    close();
   }
 
-  return 0;
+  return ret;
 }
 
 std::string VersionedDirectory::get_new_instance()
@@ -1491,25 +1785,27 @@ int VersionedDirectory::add_file(const DoutPrefixProvider* dpp, std::unique_ptr<
 
 int VersionedDirectory::set_cur_version_ent(const DoutPrefixProvider* dpp, FSEnt* file)
 {
-  /* Delete current version symlink */
-  std::unique_ptr<FSEnt> del;
-  int ret = get_ent(dpp, null_yield, get_name(), std::string(), del);
-  if (ret >= 0) {
-    ret = del->remove(dpp, null_yield, /*delete_children=*/true, nullptr);
-    if (ret < 0) {
-      ldpp_dout(dpp, 0) << "ERROR: could not remove cur_version " << get_name()
-                        << dendl;
-      return ret;
+  /* The new link replaces the old, so that a reader finds one or the other */
+  const std::string tmp = "._tmpname_" +
+    std::to_string(ceph::util::generate_random_number<uint64_t>());
+  const char* target = file->get_name().c_str();
+  int ret = 0;
+  if (symlinkat(target, get_fd(), get_name().c_str()) < 0) {
+    ret = -errno;
+  }
+  if (ret == -EEXIST) {
+    ret = 0;
+    if (symlinkat(target, get_fd(), tmp.c_str()) < 0) {
+      ret = -errno;
+    } else if (renameat(get_fd(), tmp.c_str(), get_fd(),
+                        get_name().c_str()) < 0) {
+      ret = -errno;
+      (void) unlinkat(get_fd(), tmp.c_str(), 0);
     }
   }
-
-  /* Create new current version symlink */
-  std::unique_ptr<Symlink> sl =
-      std::make_unique<Symlink>(get_name(), this, file->get_name(), ctx);
-  ret = sl->create(dpp, /*existed=*/nullptr, /*temp_file=*/false);
   if (ret < 0) {
     ldpp_dout(dpp, 0) << "ERROR: could not create cur_version symlink "
-                      << get_name() << dendl;
+                      << get_name() << ": " << cpp_strerror(-ret) << dendl;
     return ret;
   }
 
@@ -1542,22 +1838,30 @@ int VersionedDirectory::stat(const DoutPrefixProvider* dpp, bool force)
     return 0;
   }
 
-  /* Try to read the symlink */
-  std::unique_ptr<Symlink> sl = std::make_unique<Symlink>(get_name(), this, ctx);
-  ret = sl->stat(dpp);
-  if (ret < 0) {
-    if (ret == -ENOENT)
+  /* Try to read the symlink:  again where its version was deleted before it
+   * was open, the link being to another by then */
+  constexpr int RETRIES = 100;
+  for (int attempt = 0;; ++attempt) {
+    std::unique_ptr<Symlink> sl = std::make_unique<Symlink>(get_name(), this, ctx);
+    ret = sl->stat(dpp);
+    if (ret < 0) {
+      if (ret == -ENOENT)
+        return 0;
+      return ret;
+    }
+
+    if (!sl->exists()) {
+      stx.stx_size = 0;
       return 0;
-    return ret;
-  }
+    }
 
-  if (!sl->exists()) {
-    stx.stx_size = 0;
-    return 0;
+    cur_version = sl->get_target()->clone_base();
+    ret = cur_version->open(dpp);
+    if ((ret != -ENOENT) || (attempt >= RETRIES) ||
+        is_cur_version(cur_version->get_name())) {
+      break;
+    }
   }
-
-  cur_version = sl->get_target()->clone_base();
-  ret = cur_version->open(dpp);
   if (ret < 0) {
     return 0;
   }
@@ -1642,10 +1946,16 @@ int VersionedDirectory::link_temp_file(const DoutPrefixProvider *dpp, optional_y
 {
   if (!cur_version)
     return -EINVAL;
-  // Get the mtime+inode info for the temp file via its fd
 
+  VersionsLock vlock;
+  int ret = lock(dpp, /*create=*/true, vlock);
+  if (ret < 0) {
+    return ret;
+  }
+
+  // Get the mtime+inode info for the temp file via its fd
   struct statx stx;
-  int ret = statx(cur_version->get_fd(), "", AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH,
+  ret = statx(cur_version->get_fd(), "", AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH,
 		  STATX_ALL, &stx);
   if (ret == 0) {
     std::string ver_id = posix_version_id_from_statx (stx);
@@ -1660,7 +1970,7 @@ int VersionedDirectory::link_temp_file(const DoutPrefixProvider *dpp, optional_y
     return -ret;
   }
 
-  ret = cur_version->link_temp_file(dpp, y, temp_fname);
+  ret = cur_version->link_temp_file(dpp, null_yield, temp_fname);
   if (ret < 0)
     return ret;
 
@@ -1711,38 +2021,15 @@ int VersionedDirectory::copy(const DoutPrefixProvider *dpp, optional_yield y,
     return ret;
   }
 
-  if (instance_id.empty()) {
-    /* We were asked to copy the current version */
-    if (!cur_version) {
-      stat(dpp, /*force=*/false);
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    ret = copy_version(dpp, y, dest.get(), dst_name);
+    VersionsLock vlock;
+    bool made{false};
+    if ((ret != -ENOENT) ||
+        (dest->lock(dpp, /*create=*/true, vlock, &made) < 0) || !made) {
+      break;
     }
-    if (!cur_version) {
-      /* Delete marker */
-      ldpp_dout(dpp, 10) << "VersionedDirectory::copy: " << get_name()
-                         << " has no current version to copy:  it is a delete marker"
-                         << dendl;
-      return -ENOENT;
-    }
-    ret = cur_version->copy(dpp, y, dest.get(), dst_name);
-  } else {
-    /* Copy specific version */
-    ret = for_each(dpp, [this, &dest, &dst_name, &dpp, &y](const char* name) {
-      std::unique_ptr<FSEnt> sobj;
-
-      if (name[0] == '.') {
-        /* Skip dotfiles */
-        return 0;
-      }
-      rgw_obj_key key = decode_obj_key(name);
-      if (instance_id != key.instance) {
-        return 0;
-      }
-
-      int r = this->get_ent(dpp, y, name, std::string(), sobj);
-      if (r < 0)
-        return r;
-      return sobj->copy(dpp, y, dest.get(), dst_name);
-    });
+    /* a delete had removed the directory, empty until then */
   }
   if (ret < 0) {
     ldpp_dout(dpp, 0) << "ERROR: VersionedDirectory::copy: copying "
@@ -1755,8 +2042,13 @@ int VersionedDirectory::copy(const DoutPrefixProvider *dpp, optional_yield y,
 
   {
     /* Set current version symlink for new object */
+    VersionsLock vlock;
+    ret = dest->lock(dpp, /*create=*/false, vlock);
+    if (ret < 0) {
+      return ret;
+    }
     std::unique_ptr<FSEnt> dobj;
-    ret = dest->get_ent(dpp, y, dst_name, std::string(), dobj);
+    ret = dest->get_ent(dpp, null_yield, dst_name, std::string(), dobj);
     if (ret < 0) {
       ldpp_dout(dpp, 0) << "ERROR: VersionedDirectory::copy: " << dst_name
                         << " is not in " << dest->get_name() << " after the copy"
@@ -1771,6 +2063,45 @@ int VersionedDirectory::copy(const DoutPrefixProvider *dpp, optional_yield y,
   }
 
   return ret;
+}
+
+int VersionedDirectory::copy_version(const DoutPrefixProvider* dpp,
+                                     optional_yield y, VersionedDirectory* dest,
+                                     const std::string& dst_name)
+{
+  if (instance_id.empty()) {
+    /* We were asked to copy the current version */
+    if (!cur_version) {
+      stat(dpp, /*force=*/false);
+    }
+    if (!cur_version) {
+      /* Delete marker */
+      ldpp_dout(dpp, 10) << "VersionedDirectory::copy: " << get_name()
+                         << " has no current version to copy:  it is a delete marker"
+                         << dendl;
+      return -ENOENT;
+    }
+    return cur_version->copy(dpp, y, dest, dst_name);
+  } else {
+    /* Copy specific version */
+    return for_each(dpp, [this, dest, &dst_name, &dpp, &y](const char* name) {
+      std::unique_ptr<FSEnt> sobj;
+
+      if (name[0] == '.') {
+        /* Skip dotfiles */
+        return 0;
+      }
+      rgw_obj_key key = decode_obj_key(name);
+      if (instance_id != key.instance) {
+        return 0;
+      }
+
+      int r = this->get_ent(dpp, y, name, std::string(), sobj);
+      if (r < 0)
+        return r;
+      return sobj->copy(dpp, y, dest, dst_name);
+    });
+  }
 }
 
 int VersionedDirectory::add_delete_marker(const DoutPrefixProvider* dpp,
@@ -1845,7 +2176,8 @@ int VersionedDirectory::remove(const DoutPrefixProvider* dpp, optional_yield y,
   std::string tgtname;
   bool newlink = false;
 
-  int ret = open(dpp);
+  VersionsLock vlock;
+  int ret = lock(dpp, /*create=*/instance_id.empty(), vlock);
   if (ret < 0)
     return ret;
 
@@ -1858,7 +2190,7 @@ int VersionedDirectory::remove(const DoutPrefixProvider* dpp, optional_yield y,
     tgtname = get_key_fname(key, /*use_version=*/true);
 
     f = std::make_unique<File>(tgtname, this, ctx);
-    ret = add_delete_marker(dpp, y, f, tgtname);
+    ret = add_delete_marker(dpp, null_yield, f, tgtname);
     if (ret < 0) {
       return ret;
     }
@@ -1882,13 +2214,13 @@ int VersionedDirectory::remove(const DoutPrefixProvider* dpp, optional_yield y,
     std::string name = get_key_fname(key, /*use_version=*/true);
 
     std::unique_ptr<FSEnt> f;
-    ret = get_ent(dpp, y, name, std::string(), f);
+    ret = get_ent(dpp, null_yield, name, std::string(), f);
     if (ret == 0) {
       ret = f->stat(dpp);
       if (ret < 0)
         return ret;
       Attrs attrs;
-      ret = f->read_attrs(dpp, y, attrs);
+      ret = f->read_attrs(dpp, null_yield, attrs);
       if (ret < 0) {
         return ret;
       }
@@ -1898,58 +2230,74 @@ int VersionedDirectory::remove(const DoutPrefixProvider* dpp, optional_yield y,
           result->delete_marker = true;
         }
       }
-      ret = f->remove(dpp, y, /*delete_children=*/true, result);
-      if (ret < 0)
-       return ret;
-      if (result) {
-        result->version_id = instance_id;
-      }
     } else {
       return ret;
     }
-    /* Possibly move symlink */
-    ret = remove_symlink(dpp, y, name);
-    if (ret < 0) {
-      if (ret == -ENOKEY) {
+
+    if (is_cur_version(name)) {
+      /* The newest of the others becomes current, before this one goes:  a
+       * reader finds one or the other. */
+      struct statx newest{};
+      ret = for_each(dpp, [this, &name, &tgtname, &newest](const char *n) {
+        if ((n[0] == '.') || (get_name() == n) || (name == n)) {
+          /* Skip dotfiles, the link, and the version to delete */
+          return 0;
+        }
+
+        struct statx nstx;
+        if (statx(get_fd(), n, AT_SYMLINK_NOFOLLOW, STATX_MTIME, &nstx) < 0) {
+          return -errno;
+        }
+        const auto when = [](const struct statx& s) {
+          return std::make_pair(s.stx_mtime.tv_sec, s.stx_mtime.tv_nsec);
+        };
+        if (tgtname.empty() || (when(nstx) >= when(newest))) {
+          tgtname = n;
+          newest = nstx;
+        }
         return 0;
+      });
+      if (ret < 0) {
+        return ret;
       }
-      return ret;
+      newlink = !tgtname.empty();
     }
-    newlink = true;
-    /* Create new current version symlink */
-    ret = for_each(dpp, [&tgtname](const char *n) {
-      if (n[0] == '.') {
-        /* Skip dotfiles */
-        return 0;
+    if (newlink) {
+      exist = true;
+      std::unique_ptr<FSEnt> next;
+      ret = get_ent(dpp, null_yield, tgtname, std::string(), next);
+      if (ret < 0) {
+        return ret;
       }
-
-      tgtname = n;
-      return 0;
-    });
-
-    if (tgtname.empty()) {
+      ret = next->stat(dpp);
+      if (ret < 0) {
+        return ret;
+      }
+      ret = set_cur_version_ent(dpp, next.get());
+      if (ret < 0) {
+        return ret;
+      }
+      cur_version = std::move(next);
+    } else if (is_cur_version(name)) {
       /* We're empty, nuke us */
+      ret = Directory::remove(dpp, null_yield, /*delete_children=*/true, result);
+      if (ret < 0) {
+        return ret;
+      }
       exist = false;
-      return Directory::remove(dpp, y, /*delete_children=*/true, result);
-    }
-  }
-  if (newlink) {
-    exist = true;
-    std::unique_ptr<FSEnt> f;
-    ret = get_ent(dpp, y, tgtname, std::string(), f);
-    if (ret < 0) {
-      return ret;
-    }
-    ret = f->stat(dpp);
-    if (ret < 0) {
-      return ret;
+      if (result) {
+        result->version_id = instance_id;
+      }
+      return 0;
     }
 
-    ret = set_cur_version_ent(dpp, f.get());
+    ret = f->remove(dpp, null_yield, /*delete_children=*/true, result);
     if (ret < 0) {
       return ret;
     }
-    cur_version = std::move(f);
+    if (result) {
+      result->version_id = instance_id;
+    }
   }
 
   return 0;
@@ -1985,7 +2333,7 @@ int VersionedDirectory::fill_cache(const DoutPrefixProvider *dpp, optional_yield
 
     int ret = get_ent(dpp, y, name, std::string(), ent);
     if (ret < 0)
-      return ret;
+      return listing_skips(dpp, ret, name, get_name()) ? 0 : ret;
 
     ent->stat(dpp); // Stat the object to get the type
 
@@ -2002,7 +2350,7 @@ int VersionedDirectory::fill_cache(const DoutPrefixProvider *dpp, optional_yield
         bufferlist bl;
         ret = ent->read_attrs(dpp, y, attrs);
         if (ret < 0) {
-          return ret;
+          return listing_skips(dpp, ret, name, get_name()) ? 0 : ret;
         }
         if (get_attr(attrs, RGW_POSIX_ATTR_DELETE_MARKER, bl)) {
           fill_flags |= FSEnt::FLAG_DELETE_MARKER;
@@ -2010,7 +2358,7 @@ int VersionedDirectory::fill_cache(const DoutPrefixProvider *dpp, optional_yield
       }
 
       ret = ent->fill_cache(dpp, y, cb, fill_flags);
-      if (ret < 0)
+      if ((ret < 0) && !listing_skips(dpp, ret, name, get_name()))
         return ret;
     }
     return 0;
@@ -2058,31 +2406,13 @@ std::string VersionedDirectory::get_cur_version()
   return key.instance;
 }
 
-int VersionedDirectory::remove_symlink(const DoutPrefixProvider *dpp, optional_yield y, std::string match)
+/* Whether the current version is `name`, or none is recorded */
+bool VersionedDirectory::is_cur_version(const std::string& name)
 {
-  int ret;
-
-  std::unique_ptr<Symlink> sl =
-      std::make_unique<Symlink>(get_name(), this, ctx);
-  ret = sl->stat(dpp);
-  if (ret < 0) {
-    /* Doesn't exist, nothing to do */
-    if (ret == -ENOENT)
-      return 0;
-    return ret;
-  }
-
-  if (!match.empty()) {
-    if (match != sl->get_target()->get_name())
-      return -ENOKEY;
-  }
-
-  ret = sl->remove(dpp, y, /*delete_children=*/false, nullptr);
-  if (ret < 0) {
-    return ret;
-  }
-
-  return 0;
+  char link[PATH_MAX];
+  const ssize_t len = readlinkat(get_fd(), get_name().c_str(), link,
+                                 sizeof(link));
+  return (len < 0) || (name == std::string_view(link, len));
 }
 
 } // namespace posix

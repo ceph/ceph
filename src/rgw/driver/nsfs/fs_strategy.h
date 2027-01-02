@@ -30,6 +30,7 @@
 #include "gpfs/gpfs.h"
 
 #include "impersonate.h"
+#include "versions_index.h"
 
 class DoutPrefixProvider;
 
@@ -186,9 +187,15 @@ struct CopyHints {
   std::atomic<uint64_t>* buffered_bytes = nullptr;
 };
 
+/* whether the file open on `fd` is on GPFS */
+bool on_gpfs(int fd);
+
 class FSStrategy {
 public:
   virtual ~FSStrategy() = default;
+
+  /* what the large .versions/ of this filesystem hold */
+  VersionsIndex versions_index;
 
   /* atomically publish a temp file (O_TMPFILE fd) to a directory entry,
    * replacing any existing entry with that name */
@@ -201,7 +208,7 @@ public:
                              const std::string& name,
                              const DoutPrefixProvider* dpp,
                              optional_yield y,
-                             const nsfs::FSIdentity& id = {}) = 0;
+                             const nsfs::FSIdentity& id = {}, bool expect_absent = false) = 0;
 
   /* publish only if the name is free, returning -EEXIST if it is not.
    *
@@ -369,7 +376,8 @@ public:
   /* acquire an exclusive lock for versioned object operations.
    * lock_fd is an open fd on the .versions/.lock file.
    *
-   * POSIX: OFD write lock (per-fd, single-node).
+   * POSIX: OFD write lock (per-fd).  On GPFS it excludes other
+   *   nodes too.
    * GPFS/LWE: cluster-wide exclusive right via the GPFS token
    *   manager, falling back to OFD on failure.
    *
@@ -420,6 +428,9 @@ public:
    * code, so it should not reach those deployments.  See
    * RENAME_DESIGN.md. */
   virtual bool can_rename() const { return false; }
+  /* how many PUTs may have a new file open at a time;  0 is no limit
+   * (put_gate.h) */
+  virtual unsigned put_max_open_files() const { return 0; }
 };
 
 class POSIXStrategy : public FSStrategy {
@@ -428,7 +439,7 @@ public:
                      const std::string& name,
                      const DoutPrefixProvider* dpp,
                      optional_yield y,
-                     const nsfs::FSIdentity& id = {}) override;
+                     const nsfs::FSIdentity& id = {}, bool expect_absent = false) override;
 
   SafeResult safe_link(const DoutPrefixProvider* dpp,
                        int src_dir_fd, const std::string& src_name,
@@ -557,7 +568,7 @@ public:
                      const std::string& name,
                      const DoutPrefixProvider* dpp,
                      optional_yield y,
-                     const nsfs::FSIdentity& id = {}) override;
+                     const nsfs::FSIdentity& id = {}, bool expect_absent = false) override;
 
   SafeResult safe_link(const DoutPrefixProvider* dpp,
                        int src_dir_fd, const std::string& src_name,
@@ -610,6 +621,8 @@ public:
                     const nsfs::FSIdentity& id = {}) override;
 
   const char* name() const override { return "gpfs"; }
+  /* rgw_nsfs_gpfs_put_max_open_files */
+  unsigned put_max_open_files() const override;
   /* No:  concurrent metadata changes on GPFS collapse past about eight
    * -- a broadcast wake-up in its kernel around the recovery log -- and
    * the pool's eight helpers keep them under it, where the ring, like a

@@ -13,12 +13,18 @@
  */
 
 #include "rgw_sal_posix.h"
+#include "driver/posix/posix_io_uring.h"
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <array>
 #include <iostream>
 #include <filesystem>
+#include <functional>
+#include <set>
+#include <sys/stat.h>
 #include <sys/xattr.h>
+#include <chrono>
+#include <thread>
 #include "common/common_init.h"
 #include "common/errno.h"
 #include "global/global_init.h"
@@ -151,6 +157,25 @@ static bool test_decode_attr(Attrs &attrs, const char *name, F &f) {
   return true;
 }
 
+
+TEST(DirectWrite, PartialOverwritePreservesTailAndSize)
+{
+  std::unique_ptr<FILE, decltype(&fclose)> file(tmpfile(), fclose);
+  ASSERT_NE(file, nullptr);
+  const int fd = fileno(file.get());
+  std::string expected(1000, 'a');
+  ASSERT_EQ(::write(fd, expected.data(), expected.size()), 1000);
+  for (int offset : {0, 250}) {
+    bufferlist data;
+    data.append(std::string(100, 'b'));
+    ASSERT_EQ(posix_direct_write(fd, offset, data, env->dpp), 0);
+    expected.replace(offset, 100, 100, 'b');
+    std::string actual(4096, '\0');
+    ASSERT_EQ(::pread(fd, actual.data(), actual.size(), 0), 1000);
+    actual.resize(1000);
+    EXPECT_EQ(actual, expected);
+  }
+}
 
 // posix::Directory
 
@@ -1353,6 +1378,55 @@ TEST_F(POSIXDriverTest, Bucket)
 
 }
 
+/* Buckets list in name order, a page at a time by the marker;  a call for 0
+ * keys, as `radosgw-admin ... --max-entries` makes last, adds none and leaves
+ * the truncation as it was. */
+TEST_F(POSIXDriverTest, MetadataPagesBucketsByMarker)
+{
+  for (const char* n : {"b4", "b2", "b1", "b3"}) {
+    sf::create_directory(sf::path{driver->driver_base} / "root" / n);
+  }
+  std::list<std::string> paged;
+  std::string marker;
+  for (const bool more : {true, false}) {
+    void* h = nullptr;
+    ASSERT_EQ(driver->meta_list_keys_init(env->dpp, "bucket", marker, &h), 0);
+    std::list<std::string> keys, none;
+    bool truncated = !more;
+    ASSERT_EQ(driver->meta_list_keys_next(env->dpp, h, 2, keys, &truncated), 0);
+    EXPECT_EQ(truncated, more);
+    truncated = !more;
+    ASSERT_EQ(driver->meta_list_keys_next(env->dpp, h, 0, none, &truncated), 0);
+    EXPECT_EQ(truncated, more);
+    EXPECT_TRUE(none.empty());
+    marker = driver->meta_get_marker(h);
+    driver->meta_list_keys_complete(h);
+    paged.splice(paged.end(), keys);
+  }
+  EXPECT_EQ(paged, (std::list<std::string>{"b1", "b2", "b3", "b4"}));
+}
+
+/* No usage is kept, and the callers read on until told that there is no
+ * more. */
+TEST_F(POSIXDriverTest, ReadingTheUsageEnds)
+{
+  std::map<rgw_user_bucket, rgw_usage_log_entry> usage;
+  RGWUsageIter iter;
+
+  bool truncated = true;
+  EXPECT_EQ(driver->read_all_usage(env->dpp, 0, UINT64_MAX, 1000, &truncated,
+				   iter, usage), 0);
+  EXPECT_FALSE(truncated);
+
+  truncated = true;
+  /* the driver's own, not the TestUser */
+  auto user = driver->POSIXDriver::get_user(rgw_user{"usage"});
+  EXPECT_EQ(user->read_usage(env->dpp, 0, UINT64_MAX, 1000, &truncated, iter,
+			     usage), 0);
+  EXPECT_FALSE(truncated);
+  EXPECT_TRUE(usage.empty());
+}
+
 TEST_F(POSIXDriverTest, BucketCreate)
 {
   std::unique_ptr<rgw::sal::Bucket> bucket;
@@ -1420,6 +1494,139 @@ TEST_F(POSIXBucketTest, Object)
   EXPECT_EQ(object->get_oid(), "_namespace:instance_" + testname);
   EXPECT_EQ(object->get_instance(), "instance");
 
+}
+
+/* Writers of one bucket's settings, each on its own handle, as concurrent
+ * requests are.  Each changes one thing, and none may undo another's. */
+class POSIXBucketSettingsTest : public POSIXBucketTest {
+protected:
+  std::unique_ptr<rgw::sal::Bucket> handle() {
+    std::unique_ptr<rgw::sal::Bucket> h;
+    EXPECT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", testname}, &h,
+				  null_yield), 0);
+    return h;
+  }
+
+  static Attrs one(const std::string& key, const std::string& v) {
+    bufferlist bl;
+    bl.append(v);
+    return {{key, bl}};
+  }
+};
+
+TEST_F(POSIXBucketSettingsTest, AWriteKeepsAnotherHandlesAttribute)
+{
+  auto a = handle();
+  auto b = handle();
+  auto tags = one(RGW_ATTR_TAGS, "tags");
+  ASSERT_EQ(a->merge_and_store_attrs(env->dpp, tags, null_yield), 0);
+  auto policy = one(RGW_ATTR_IAM_POLICY, "policy");
+  ASSERT_EQ(b->merge_and_store_attrs(env->dpp, policy, null_yield), 0);
+
+  auto fresh = handle();
+  EXPECT_TRUE(fresh->get_attrs().contains(RGW_ATTR_TAGS));
+  EXPECT_TRUE(fresh->get_attrs().contains(RGW_ATTR_IAM_POLICY));
+}
+
+TEST_F(POSIXBucketSettingsTest, AWriteKeepsAnotherHandlesVersioning)
+{
+  auto a = handle();
+  auto b = handle();
+  ASSERT_FALSE(a->versioned());
+  a->get_info().flags |= BUCKET_VERSIONED;
+  ASSERT_EQ(a->put_info(env->dpp, false, real_time(), null_yield), 0);
+  auto tags = one(RGW_ATTR_TAGS, "tags");
+  ASSERT_EQ(b->merge_and_store_attrs(env->dpp, tags, null_yield), 0);
+
+  auto fresh = handle();
+  EXPECT_TRUE(fresh->get_attrs().contains(RGW_ATTR_TAGS));
+  EXPECT_TRUE(fresh->versioned());
+}
+
+TEST_F(POSIXBucketSettingsTest, ARemovalStillRemoves)
+{
+  auto tags = one(RGW_ATTR_TAGS, "tags");
+  ASSERT_EQ(handle()->merge_and_store_attrs(env->dpp, tags, null_yield), 0);
+
+  auto a = handle();
+  auto b = handle();
+  auto policy = one(RGW_ATTR_IAM_POLICY, "policy");
+  ASSERT_EQ(a->merge_and_store_attrs(env->dpp, policy, null_yield), 0);
+  b->get_attrs().erase(RGW_ATTR_TAGS);
+  ASSERT_EQ(b->put_info(env->dpp, false, real_time(), null_yield), 0);
+
+  auto fresh = handle();
+  EXPECT_FALSE(fresh->get_attrs().contains(RGW_ATTR_TAGS));
+  EXPECT_TRUE(fresh->get_attrs().contains(RGW_ATTR_IAM_POLICY));
+}
+
+/* The same handle again:  its second write is compared with its first. */
+TEST_F(POSIXBucketSettingsTest, AHandleWritesMoreThanOnce)
+{
+  auto a = handle();
+  auto tags = one(RGW_ATTR_TAGS, "tags");
+  ASSERT_EQ(a->merge_and_store_attrs(env->dpp, tags, null_yield), 0);
+  a->get_info().flags |= BUCKET_VERSIONED;
+  ASSERT_EQ(a->put_info(env->dpp, false, real_time(), null_yield), 0);
+  a->get_attrs().erase(RGW_ATTR_TAGS);
+  a->get_info().flags &= ~BUCKET_VERSIONED;
+  ASSERT_EQ(a->put_info(env->dpp, false, real_time(), null_yield), 0);
+
+  auto fresh = handle();
+  EXPECT_FALSE(fresh->get_attrs().contains(RGW_ATTR_TAGS));
+  EXPECT_FALSE(fresh->versioned());
+}
+
+/* Each thread changes a setting of its own:  two of them fields of the one
+ * value that holds many, one an attribute that it sets and removes. */
+TEST_F(POSIXBucketSettingsTest, WritersAtOnceLoseNothing)
+{
+  constexpr int THREADS = 8;
+  constexpr int ROUNDS = 100;
+  std::atomic<int> failed{0}, lost{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < THREADS; ++t) {
+    threads.emplace_back([&, t] {
+      const std::string key = fmt::format("{}test-{}", RGW_ATTR_PREFIX, t);
+      for (int i = 0; i < ROUNDS; ++i) {
+	const std::string v = std::to_string(i);
+	auto h = handle();
+	int r;
+	if (t == 0) {
+	  h->get_info().flags ^= BUCKET_VERSIONED;
+	  r = h->put_info(env->dpp, false, real_time(), null_yield);
+	} else if (t == 1) {
+	  h->get_info().requester_pays = !(i % 2);
+	  r = h->put_info(env->dpp, false, real_time(), null_yield);
+	} else if ((t == 2) && (i % 2)) {
+	  h->get_attrs().erase(key);
+	  r = h->put_info(env->dpp, false, real_time(), null_yield);
+	} else {
+	  auto mine = one(key, v);
+	  r = h->merge_and_store_attrs(env->dpp, mine, null_yield);
+	}
+	if (r < 0) {
+	  ++failed;
+	}
+	auto now = handle();
+	if (t == 0) {
+	  lost += (now->versioned() != !(i % 2));
+	} else if (t == 1) {
+	  lost += (now->get_info().requester_pays != !(i % 2));
+	} else if ((t == 2) && (i % 2)) {
+	  lost += now->get_attrs().contains(key);
+	} else {
+	  auto it = now->get_attrs().find(key);
+	  lost += (it == now->get_attrs().end()) || (it->second.to_str() != v);
+	}
+      }
+    });
+  }
+  for (auto& th : threads) {
+    th.join();
+  }
+  EXPECT_EQ(failed, 0);
+  EXPECT_EQ(lost, 0) << "of " << (THREADS * ROUNDS) << " writes";
 }
 
 TEST_F(POSIXBucketTest, ObjectWrite)
@@ -1666,6 +1873,52 @@ TEST_F(POSIXObjectTest, BucketListV)
   EXPECT_EQ(key3, obj3->get_key());
 }
 
+/* Objects are deleted while the listing cache is filled:  what is gone is
+ * passed over, as is what is no object, and the rest is all there. */
+TEST_F(POSIXObjectTest, AFillPassesOverWhatIsGone)
+{
+  for (int i = 0; i < 40; ++i) {
+    ASSERT_NE(write_object("k" + std::to_string(i)).get(), nullptr);
+  }
+  const sf::path dir{bp / "root" / testname};
+  ASSERT_EQ(::mkfifo((dir / "a-pipe").c_str(), 0600), 0);
+  auto* pb = static_cast<POSIXBucket*>(bucket.get());
+  const auto fill = [&](const std::function<void(const std::string&)>& first) {
+    std::set<std::string> names;
+    int ret = pb->fill_cache(env->dpp, null_yield,
+      [&](const DoutPrefixProvider*, rgw_bucket_dir_entry& e) {
+	if (names.empty()) {
+	  first(e.key.name);
+	}
+	names.insert(e.key.name);
+	return 0;
+      });
+    EXPECT_EQ(ret, 0);
+    return names;
+  };
+  EXPECT_EQ(fill([](const std::string&) {}).size(), 41u);
+
+  /* the names were read by then */
+  const auto left = fill([&](const std::string& first) {
+    for (int i = 0; i < 40; i += 2) {
+      const std::string name = "k" + std::to_string(i);
+      if (name != first) {
+	sf::remove(dir / name);
+      }
+    }
+  });
+  for (int i = 1; i < 40; i += 2) {
+    EXPECT_TRUE(left.contains("k" + std::to_string(i))) << i;
+  }
+  EXPECT_LE(left.size(), 22u);
+
+  /* an error of the walk itself is returned */
+  EXPECT_EQ(pb->fill_cache(env->dpp, null_yield,
+    [](const DoutPrefixProvider*, rgw_bucket_dir_entry&) {
+      return -EIO;
+    }), -EIO);
+}
+
 TEST_F(POSIXObjectTest, ObjectRead)
 {
   std::unique_ptr<rgw::sal::Object::ReadOp> read_op(object->get_read_op(rgw::sal::no_authenticated_user));
@@ -1782,6 +2035,227 @@ TEST_F(POSIXObjectTest, ObjectAttrs)
   EXPECT_EQ(object->get_attrs().size(), 2);
   EXPECT_EQ(object->get_attrs()[addattr], addbl);
   EXPECT_TRUE(object->get_attrs().contains(ATTR_OBJECT_TYPE));
+}
+
+/* Attribute values are read into a 4 KiB buffer, and one that does not
+ * fit is read again at its own size.  An empty value, a short one and
+ * one longer than the buffer all read back as they were written. */
+TEST_F(POSIXObjectTest, ObjectAttrsOfEveryLengthReadBack)
+{
+  const std::string empty{"EmptyAttr"}, longer{"LongAttr"};
+  bufferlist emptybl, longbl;
+  longbl.append(std::string(6000, 'v'));
+
+  int ret = object->modify_obj_attrs(longer.c_str(), longbl, null_yield,
+                                     env->dpp, rgw::sal::no_authenticated_user);
+  if (ret == -ENOSPC || ret == -E2BIG) {
+    GTEST_SKIP() << "the filesystem holds no 6000-byte attribute value "
+                    "(ext4 caps them at one block);  run from XFS";
+  }
+  ASSERT_EQ(ret, 0);
+  ASSERT_EQ(object->modify_obj_attrs(empty.c_str(), emptybl, null_yield,
+                                     env->dpp, rgw::sal::no_authenticated_user),
+            0);
+
+  std::unique_ptr<rgw::sal::Object> fresh =
+      bucket->get_object(rgw_obj_key(testname));
+  ASSERT_EQ(fresh->get_obj_attrs(null_yield, env->dpp), 0);
+
+  bufferlist origbl;
+  encode(ATTR1, origbl);
+  EXPECT_EQ(fresh->get_attrs()[ATTR1], origbl);
+  ASSERT_TRUE(fresh->get_attrs().contains(longer));
+  EXPECT_EQ(fresh->get_attrs()[longer], longbl);
+  ASSERT_TRUE(fresh->get_attrs().contains(empty));
+  EXPECT_EQ(fresh->get_attrs()[empty].length(), 0u);
+}
+
+/* A PUT builds its listing entry from the attributes it has just written
+ * (FSEnt::fill_cache_from()), not from reading them back:  the entry is
+ * the one a read of the file gives. */
+TEST_F(POSIXObjectTest, AListingEntryFromTheWrittenAttributesIsTheOneReadGives)
+{
+  auto* pobj = static_cast<POSIXObject*>(object.get());
+  bufferlist etag;
+  etag.append("\"0123456789abcdef\"");
+  ASSERT_EQ(pobj->modify_obj_attrs(RGW_ATTR_ETAG, etag, null_yield, env->dpp,
+                                   rgw::sal::no_authenticated_user), 0);
+  ASSERT_EQ(pobj->get_obj_attrs(null_yield, env->dpp), 0);
+  posix::FSEnt* ent = pobj->get_fsent();
+  ASSERT_NE(ent, nullptr);
+
+  rgw_bucket_dir_entry read_bde, held_bde;
+  ASSERT_EQ(ent->fill_cache(env->dpp, null_yield,
+              [&](const DoutPrefixProvider*, rgw_bucket_dir_entry& e) {
+                read_bde = e;
+                return 0;
+              }, posix::FSEnt::FLAG_NONE), 0);
+  Attrs held = pobj->get_attrs();
+  ASSERT_EQ(ent->fill_cache_from(env->dpp, null_yield,
+              [&](const DoutPrefixProvider*, rgw_bucket_dir_entry& e) {
+                held_bde = e;
+                return 0;
+              }, posix::FSEnt::FLAG_NONE, held), 0);
+
+  ASSERT_EQ(read_bde.meta.etag, etag.to_str());
+  EXPECT_EQ(held_bde.key, read_bde.key);
+  EXPECT_EQ(held_bde.meta.etag, read_bde.meta.etag);
+  EXPECT_EQ(held_bde.meta.owner, read_bde.meta.owner);
+  EXPECT_EQ(held_bde.meta.owner_display_name, read_bde.meta.owner_display_name);
+  EXPECT_EQ(held_bde.meta.size, read_bde.meta.size);
+  EXPECT_EQ(held_bde.meta.mtime, read_bde.meta.mtime);
+}
+
+/* A read op takes the attributes an earlier one on the same handle read.
+ * get_obj_attrs() adds what it reads to the handle's set, so a read shows
+ * as a key it adds:  one another handle writes in between does not appear
+ * on this handle, a fresh handle sees it, and after a write through this
+ * handle the next read op reads the file and picks it up. */
+TEST_F(POSIXObjectTest, AReadOpTakesTheAttributesAnEarlierOneRead)
+{
+  const auto prepare = [](rgw::sal::Object* o) {
+    std::unique_ptr<rgw::sal::Object::ReadOp> rop(
+        o->get_read_op(rgw::sal::no_authenticated_user));
+    return rop->prepare(null_yield, env->dpp);
+  };
+  const auto add_through = [&](const std::string& name) {
+    std::unique_ptr<rgw::sal::Object> other =
+        bucket->get_object(rgw_obj_key(testname));
+    ASSERT_EQ(other->get_obj_attrs(null_yield, env->dpp), 0);
+    bufferlist bl;
+    encode(name, bl);
+    ASSERT_EQ(other->modify_obj_attrs(name.c_str(), bl, null_yield, env->dpp,
+                                      rgw::sal::no_authenticated_user), 0);
+  };
+  const std::string between{"AddedBetweenReadOps"}, after{"AddedAfterAWrite"};
+
+  /* as a PUT leaves it:  a read op on an object with no etag generates
+   * its attributes, which writes them and reads them again */
+  bufferlist etag;
+  etag.append("\"0123456789abcdef\"");
+  ASSERT_EQ(object->modify_obj_attrs(RGW_ATTR_ETAG, etag, null_yield, env->dpp,
+                                     rgw::sal::no_authenticated_user), 0);
+
+  ASSERT_EQ(prepare(object.get()), 0);
+  ASSERT_TRUE(object->get_attrs().contains(ATTR1));
+  ASSERT_NO_FATAL_FAILURE(add_through(between));
+
+  ASSERT_EQ(prepare(object.get()), 0);
+  EXPECT_FALSE(object->get_attrs().contains(between))
+      << "a second read op read the attributes again";
+
+  std::unique_ptr<rgw::sal::Object> fresh =
+      bucket->get_object(rgw_obj_key(testname));
+  ASSERT_EQ(prepare(fresh.get()), 0);
+  EXPECT_TRUE(fresh->get_attrs().contains(between));
+
+  bufferlist bl;
+  encode(std::string("mine"), bl);
+  ASSERT_EQ(object->modify_obj_attrs("AddedThroughTheHandle", bl, null_yield,
+                                     env->dpp, rgw::sal::no_authenticated_user),
+            0);
+  ASSERT_NO_FATAL_FAILURE(add_through(after));
+  ASSERT_EQ(prepare(object.get()), 0);
+  EXPECT_TRUE(object->get_attrs().contains(after))
+      << "a read op after a write through the handle took the old set";
+}
+
+/* A temporary file's attributes are written without the OFD lock or a
+ * snapshot of old ones the first time, since nothing else can reach it
+ * and it has none;  a second write before it is linked still takes the
+ * snapshot, and removes what that write leaves out. */
+TEST_F(POSIXBucketTest, ATempFilesSecondAttributeWriteRemovesWhatItDropped)
+{
+  auto* dir = static_cast<POSIXBucket*>(bucket.get())->get_dir();
+  ASSERT_EQ(dir->open(env->dpp), 0);
+  posix::File file(testname, dir, env->cct.get());
+  posix::FSEnt& ent = file;
+  ASSERT_EQ(ent.create(env->dpp, nullptr, /*temp_file=*/true), 0);
+
+  Attrs both, one;
+  add_attr(both, "kept", "kept");
+  add_attr(both, "dropped", "dropped");
+  add_attr(one, "kept", "kept");
+  ASSERT_EQ(ent.write_attrs(env->dpp, null_yield, both, nullptr), 0);
+  ASSERT_EQ(ent.write_attrs(env->dpp, null_yield, one, nullptr), 0);
+  ASSERT_EQ(ent.link_temp_file(env->dpp, null_yield, "." + testname + ".tmp"), 0);
+
+  Attrs read;
+  ASSERT_EQ(ent.read_attrs(env->dpp, null_yield, read), 0);
+  EXPECT_TRUE(read.contains("kept"));
+  EXPECT_FALSE(read.contains("dropped"))
+      << "the second write did not remove what it left out";
+}
+
+TEST_F(POSIXObjectTest, ReopenByNameAfterClosingTempRemovesStaleAttrs)
+{
+  auto* dir = static_cast<POSIXBucket*>(bucket.get())->get_dir();
+  posix::File file(testname, dir, env->cct.get());
+  ASSERT_EQ(file.create(env->dpp, nullptr, /*temp_file=*/true), 0);
+  ASSERT_EQ(file.close(), 0);
+
+  // write_attrs reopens the named object created by the fixture with ATTR1.
+  Attrs replacement;
+  ASSERT_EQ(file.write_attrs(env->dpp, null_yield, replacement, nullptr), 0);
+  Attrs read;
+  ASSERT_EQ(file.read_attrs(env->dpp, null_yield, read), 0);
+  EXPECT_FALSE(read.contains(ATTR1));
+}
+
+/* A bucket load takes the directory's attributes from the cache while the
+ * directory is the one they were read from, and reads them again once one
+ * of them changes. */
+TEST_F(POSIXBucketTest, ABucketLoadReusesItsAttributesUntilTheyChange)
+{
+  auto& cache = driver->get_bucket_attr_cache();
+  cache.settle_ms = 0;
+  const auto load = [&]() {
+    std::unique_ptr<rgw::sal::Bucket> b;
+    EXPECT_EQ(driver->load_bucket(env->dpp, rgw_bucket(std::string(), testname),
+                                  &b, null_yield), 0);
+    return b;
+  };
+  /* ctime settles against a coarse clock:  let it pass the creation's */
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  load();
+  const auto hits = cache.hits.load();
+  auto b = load();
+  ASSERT_NE(b.get(), nullptr);
+  EXPECT_EQ(cache.hits.load(), hits + 1)
+      << "a second load read the directory's attributes again";
+
+  const std::string meta = std::string(RGW_ATTR_META_PREFIX) + "cachetest";
+  Attrs add;
+  add[meta].append("v1");
+  ASSERT_EQ(b->merge_and_store_attrs(env->dpp, add, null_yield), 0);
+  auto after = load();
+  ASSERT_NE(after.get(), nullptr);
+  ASSERT_TRUE(after->get_attrs().contains(meta))
+      << "a load after the change took the cached attributes";
+  EXPECT_EQ(after->get_attrs()[meta].to_str(), "v1");
+  cache.settle_ms = 2000;
+}
+
+/* The I/O settings are read on a change, not on every call. */
+TEST(POSIXIOConfTest, AChangedSettingIsSeen)
+{
+  ConfigProxy& conf = env->cct->_conf;
+  POSIXIOConf ioc(conf);
+  const auto chunk = conf.get_val<Option::size_t>("rgw_posix_read_chunk_size");
+  const auto policy = conf.get_val<std::string>("rgw_posix_sync_policy");
+  EXPECT_EQ(ioc.read_chunk_size.load(), static_cast<int64_t>(chunk));
+
+  /* one at a time:  any tracked change refreshes every value */
+  conf.set_val_or_die("rgw_posix_read_chunk_size", std::to_string(chunk + 4096));
+  conf.apply_changes(nullptr);
+  EXPECT_EQ(ioc.read_chunk_size.load(), static_cast<int64_t>(chunk + 4096));
+  conf.set_val_or_die("rgw_posix_sync_policy", "always");
+  conf.apply_changes(nullptr);
+  EXPECT_EQ(ioc.sync_policy.load(), rgw::posix::SyncPolicy::ALWAYS);
+
+  conf.set_val_or_die("rgw_posix_read_chunk_size", std::to_string(chunk));
+  conf.set_val_or_die("rgw_posix_sync_policy", policy);
+  conf.apply_changes(nullptr);
 }
 
 TEST_F(POSIXBucketTest, MultipartUpload)
@@ -2355,6 +2829,117 @@ TEST_F(POSIXVerObjectTest, BucketListV)
 }
 
 
+/* A listing a page at a time, as a client pages it:  each page's marker is
+ * the last row or common prefix of the page before, and a listing of
+ * versions gives back "null" for one without a version.  Sorted, so a row
+ * or prefix listed twice shows. */
+static void walk_pages(rgw::sal::Bucket* bucket, const DoutPrefixProvider* dpp,
+		       bool versions, const std::string& prefix,
+		       const std::string& delim, int max,
+		       std::vector<std::string>& rows)
+{
+  rgw::sal::Bucket::ListParams params;
+  params.list_versions = versions;
+  params.delim = delim;
+  for (int page = 0; page < 1000; ++page) {
+    params.prefix = prefix;
+    rgw::sal::Bucket::ListResults results;
+    ASSERT_EQ(bucket->list(dpp, params, max, results, null_yield), 0);
+    for (const auto& e : results.objs) {
+      const rgw_obj_key key{e.key};
+      rows.push_back(key.name + " [" + key.instance + "]");
+    }
+    for (const auto& [common, unused] : results.common_prefixes) {
+      rows.push_back(common + " (prefix)");
+    }
+    if (!results.is_truncated) {
+      std::sort(rows.begin(), rows.end());
+      return;
+    }
+    ASSERT_FALSE(results.objs.empty() && results.common_prefixes.empty());
+    params.marker = results.next_marker;
+    if (versions && params.marker.instance.empty()) {
+      params.marker.instance = "null";
+    }
+  }
+  FAIL() << "the listing has no last page";
+}
+
+/* A page starts at the row after its marker:  the pages are the listing
+ * taken whole, for versions and for objects, with and without a delimiter
+ * and a prefix. */
+TEST_F(POSIXVerObjectTest, PagedListingsGiveEachRowAndPrefixOnce)
+{
+  for (int round = 0; round < 2; ++round) {
+    for (const char* key : {"a", "p/a/1", "p/a/2", "p/b/1", "p/c/1", "p/d",
+			    "p/e/1", "p/f", "q/1", "r"}) {
+      ASSERT_NE(write_version(key).get(), nullptr);
+    }
+  }
+  for (const bool versions : {true, false}) {
+    for (const char* delim : {"", "/"}) {
+      for (const char* prefix : {"", "p/"}) {
+	std::vector<std::string> whole;
+	ASSERT_NO_FATAL_FAILURE(walk_pages(bucket.get(), env->dpp, versions,
+					   prefix, delim, 1000, whole));
+	const size_t per = versions ? 2 : 1;
+	const size_t expected = !*delim ? (*prefix ? 7 : 10) * per
+	  : (*prefix ? 2 * per + 4 : 2 * per + 2);
+	ASSERT_EQ(whole.size(), expected)
+	  << "versions=" << versions << " delim='" << delim << "' prefix='"
+	  << prefix << "'";
+	for (const int max : {1, 2, 3, 4, 5, 7, 9, 20}) {
+	  SCOPED_TRACE("versions=" + std::to_string(versions) + " delim='" +
+		       delim + "' prefix='" + prefix + "', " +
+		       std::to_string(max) + " rows a page");
+	  std::vector<std::string> paged;
+	  ASSERT_NO_FATAL_FAILURE(walk_pages(bucket.get(), env->dpp, versions,
+					     prefix, delim, max, paged));
+	  EXPECT_EQ(paged, whole);
+	}
+      }
+    }
+  }
+}
+
+/* As AFillPassesOverWhatIsGone, of an object's versions. */
+TEST_F(POSIXVerObjectTest, AFillPassesOverVersionsThatAreGone)
+{
+  for (int i = 0; i < 12; ++i) {
+    ASSERT_NE(write_version("k").get(), nullptr);
+  }
+  ASSERT_NE(write_version("other").get(), nullptr);
+  const sf::path dir{bp / "root" / testname / "k"};
+  ASSERT_TRUE(sf::is_directory(dir));
+  std::set<std::string> removed;
+  std::set<std::string> rows;
+  bool k_seen = false;
+  ASSERT_EQ(static_cast<POSIXBucket*>(bucket.get())->fill_cache(
+    env->dpp, null_yield,
+    [&](const DoutPrefixProvider*, rgw_bucket_dir_entry& e) {
+      rows.insert(e.key.name + " " + e.key.instance);
+      if ((e.key.name == "k") && !std::exchange(k_seen, true)) {
+	/* all but this one, and the link to the current one */
+	for (const auto& f : sf::directory_iterator(dir)) {
+	  const std::string name = f.path().filename();
+	  if (!f.is_symlink() &&
+	      (name.find(e.key.instance) == std::string::npos)) {
+	    removed.insert(name);
+	  }
+	}
+	for (const auto& name : removed) {
+	  sf::remove(dir / name);
+	}
+      }
+      return 0;
+    }), 0);
+  EXPECT_EQ(removed.size(), 11u);
+  EXPECT_EQ(rows.size(), 2u);
+  EXPECT_EQ(std::ranges::count_if(rows, [](const auto& r) {
+    return r.starts_with("other ");
+  }), 1);
+}
+
 TEST_F(POSIXVerObjectTest, DeleteCurVersion)
 {
   std::string srcname{testname + "-1"};
@@ -2610,6 +3195,305 @@ TEST_F(POSIXVerObjectTest, CopyVersion)
   EXPECT_TRUE(sf::exists(ops));
   EXPECT_TRUE(sf::is_symlink(ops));
   EXPECT_EQ(sf::read_symlink(ops), vfname1);
+}
+
+/* Versions of one key written and deleted all at once:  no write or delete
+ * fails, and every version whose write succeeded is there until its own
+ * delete. */
+class POSIXVersionsAtOnceTest : public POSIXVerObjectTest {
+protected:
+  std::mutex m;
+  std::map<std::string, int> failed;
+  std::atomic<int> writes{0}, lost{0};
+  const std::string key{"key"};
+
+  void count(const char* what, int r) {
+    std::lock_guard l(m);
+    ++failed[fmt::format("{} {}", what, r)];
+  }
+
+  std::unique_ptr<rgw::sal::Bucket> open_bucket() {
+    std::unique_ptr<rgw::sal::Bucket> b;
+    EXPECT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", testname}, &b,
+				  null_yield), 0);
+    b->get_info().flags |= BUCKET_VERSIONED;
+    return b;
+  }
+
+  /* the version written, or none */
+  std::string put(rgw::sal::Bucket* b) {
+    ++writes;
+    auto obj = b->get_object(rgw_obj_key(key));
+    obj->gen_rand_obj_instance_name();
+    auto writer = driver->get_atomic_writer(env->dpp, null_yield, obj.get(),
+					    acl_owner, nullptr, 0, "put",
+					    rgw::sal::no_authenticated_user);
+    int r = writer->prepare(null_yield);
+    if (r < 0) {
+      count("prepare", r);
+      return {};
+    }
+    bufferlist bl;
+    bl.append("body");
+    if ((r = writer->process(std::move(bl), 0)) < 0 ||
+	(r = writer->process({}, 4)) < 0) {
+      count("process", r);
+      return {};
+    }
+    Attrs attrs;
+    add_attr(attrs, ATTR1, ATTR1);
+    add_attr(attrs, RGW_ATTR_ETAG, "etag");
+    add_attr(attrs, RGW_ATTR_ACL, "");
+    ceph::real_time mtime;
+    std::string etag;
+    req_context rctx{env->dpp, null_yield, nullptr};
+    r = writer->complete(4, etag, &mtime, real_time(), attrs, std::nullopt,
+			 real_time(), nullptr, nullptr, nullptr, nullptr,
+			 nullptr, rctx, 0);
+    if (r < 0) {
+      count("complete", r);
+      return {};
+    }
+    return obj->get_instance();
+  }
+
+  bool there(const std::string& version) {
+    return sf::exists(bp / "root" / testname / key /
+		      ("_%3A" + version + "_" + key));
+  }
+
+  void del(rgw::sal::Bucket* b, const std::string& version) {
+    lost += !there(version);
+    auto obj = b->get_object(rgw_obj_key(key, version));
+    auto op = obj->get_delete_op(rgw::sal::no_authenticated_user);
+    if (const int r = op->delete_obj(env->dpp, null_yield, 0); r < 0) {
+      count("delete", r);
+    }
+  }
+
+  /* the versions listed are those on disk */
+  void expect_listed() {
+    std::set<std::string> listed, on_disk;
+    auto b = open_bucket();
+    rgw::sal::Bucket::ListParams params;
+    params.list_versions = true;
+    rgw::sal::Bucket::ListResults results;
+    ASSERT_EQ(b->list(env->dpp, params, 100000, results, null_yield), 0);
+    for (const auto& e : results.objs) {
+      listed.insert("_%3A" + e.key.instance + "_" + key);
+    }
+    const auto dir = bp / "root" / testname / key;
+    if (sf::exists(dir)) {
+      for (const auto& e : sf::directory_iterator(dir)) {
+	if (!e.is_symlink()) {
+	  on_disk.insert(e.path().filename());
+	}
+      }
+    }
+    std::vector<std::string> gone, unlisted;
+    std::set_difference(listed.begin(), listed.end(), on_disk.begin(),
+			on_disk.end(), std::back_inserter(gone));
+    std::set_difference(on_disk.begin(), on_disk.end(), listed.begin(),
+			listed.end(), std::back_inserter(unlisted));
+    EXPECT_EQ(gone.size(), 0u) << "listed, and not on disk";
+    EXPECT_EQ(unlisted.size(), 0u) << "on disk, and not listed, of "
+				   << on_disk.size();
+  }
+
+  void run(int writers, bool own_deletes, int deleters) {
+    const auto until = std::chrono::steady_clock::now() +
+      std::chrono::seconds(2);
+    std::mutex qm;
+    std::vector<std::string> q;
+    std::vector<std::thread> threads;
+    for (int w = 0; w < writers; ++w) {
+      threads.emplace_back([&] {
+	auto b = open_bucket();
+	while (std::chrono::steady_clock::now() < until) {
+	  const auto v = put(b.get());
+	  if (v.empty()) {
+	    continue;
+	  }
+	  if (own_deletes) {
+	    del(b.get(), v);
+	  } else {
+	    std::lock_guard l(qm);
+	    q.push_back(v);
+	  }
+	}
+      });
+    }
+    for (int d = 0; d < deleters; ++d) {
+      threads.emplace_back([&] {
+	auto b = open_bucket();
+	while (std::chrono::steady_clock::now() < until) {
+	  std::vector<std::string> now;
+	  {
+	    std::lock_guard l(qm);
+	    now.swap(q);
+	  }
+	  for (const auto& v : now) {
+	    del(b.get(), v);
+	  }
+	}
+      });
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+    for (const auto& v : q) {
+      lost += !there(v);
+    }
+    EXPECT_GT(writes, 0);
+    EXPECT_EQ(lost, 0) << "of " << writes << " versions were gone";
+    expect_listed();
+    for (const auto& [what, n] : failed) {
+      ADD_FAILURE() << n << " failed:  " << what << ", of " << writes
+		    << " writes";
+    }
+  }
+};
+
+TEST_F(POSIXVersionsAtOnceTest, WritersOnly)
+{
+  run(4, false, 0);
+}
+
+TEST_F(POSIXVersionsAtOnceTest, AWriterBesideADeleter)
+{
+  run(1, false, 1);
+}
+
+TEST_F(POSIXVersionsAtOnceTest, WritersThatDeleteTheirOwn)
+{
+  run(4, true, 0);
+}
+
+TEST_F(POSIXVersionsAtOnceTest, AReaderAlwaysFindsAVersion)
+{
+  auto kept = open_bucket();
+  ASSERT_FALSE(put(kept.get()).empty());
+  std::atomic<bool> stop{false};
+  std::atomic<int> reads{0};
+  std::thread reader([&] {
+    auto b = open_bucket();
+    while (!stop) {
+      auto obj = b->get_object(rgw_obj_key(key));
+      auto op = obj->get_read_op(rgw::sal::no_authenticated_user);
+      ++reads;
+      if (const int r = op->prepare(null_yield, env->dpp); r < 0) {
+	count("read", r);
+      }
+    }
+  });
+  std::thread timer([&] {
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    stop = true;
+  });
+  run(2, true, 0);
+  timer.join();
+  reader.join();
+  EXPECT_GT(reads, 0);
+  for (const auto& [what, n] : failed) {
+    ADD_FAILURE() << n << " failed:  " << what << ", of " << reads << " reads";
+  }
+}
+
+TEST_F(POSIXVersionsAtOnceTest, CompletionsThatDeleteTheirOwn)
+{
+  std::atomic<int> uploads{0};
+  const auto until = std::chrono::steady_clock::now() +
+    std::chrono::seconds(2);
+  std::vector<std::thread> threads;
+  for (int w = 0; w < 4; ++w) {
+    threads.emplace_back([&] {
+      auto b = open_bucket();
+      while (std::chrono::steady_clock::now() < until) {
+	++writes;
+	auto upload = b->get_multipart_upload(
+	  key, rgw::sal::no_authenticated_user,
+	  fmt::format("c0ffee{}", uploads.fetch_add(1)));
+	rgw_placement_rule placement;
+	Attrs attrs;
+	int r = upload->init(env->dpp, null_yield, acl_owner, placement, attrs);
+	if (r < 0) {
+	  count("init", r);
+	  continue;
+	}
+	auto writer = upload->get_writer(env->dpp, null_yield, nullptr,
+					 acl_owner, &placement, 1, "part",
+					 rgw::sal::no_authenticated_user);
+	bufferlist bl;
+	bl.append(std::string(64, 'x'));
+	ceph::real_time mtime;
+	req_context rctx{env->dpp, null_yield, nullptr};
+	const std::string etag{"part-00001"};
+	if ((r = writer->prepare(null_yield)) < 0 ||
+	    (r = writer->process(std::move(bl), 0)) < 0 ||
+	    (r = writer->process({}, 64)) < 0 ||
+	    (r = writer->complete(64, etag, &mtime, real_time(), attrs,
+				  std::nullopt, real_time(), nullptr, nullptr,
+				  nullptr, nullptr, nullptr, rctx, 0)) < 0) {
+	  count("part", r);
+	  continue;
+	}
+	std::map<int, std::string> parts{{1, etag}};
+	std::list<rgw_obj_index_key> remove_objs;
+	bool compressed = false;
+	RGWCompressionInfo cs_info;
+	auto obj = b->get_object(rgw_obj_key(key));
+	off_t ofs{0};
+	uint64_t accounted{0};
+	std::string tag;
+	ACLOwner own = acl_owner;
+	rgw::sal::MultipartUpload::prefix_map_t processed;
+	r = upload->complete(env->dpp, null_yield, get_pointer(env->cct), parts,
+			     remove_objs, accounted, compressed, cs_info, ofs,
+			     tag, own, 0, obj.get(), processed);
+	if (r < 0) {
+	  count("completion", r);
+	  continue;
+	}
+	del(b.get(), obj->get_instance());
+      }
+    });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  EXPECT_EQ(lost, 0) << "of " << writes << " versions were gone";
+  for (const auto& [what, n] : failed) {
+    ADD_FAILURE() << n << " failed:  " << what << ", of " << writes;
+  }
+}
+
+TEST_F(POSIXVersionsAtOnceTest, TheNewestVersionLeftIsCurrent)
+{
+  auto b = open_bucket();
+  std::vector<std::string> versions;
+  const auto write = [&](int n) {
+    for (int i = 0; i < n; ++i) {
+      versions.push_back(put(b.get()));
+      std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+  };
+  write(60);
+  /* leaves room among the old for the new */
+  for (int i = 0; i < 20; ++i) {
+    del(b.get(), versions[i * 2]);
+    versions[i * 2].clear();
+  }
+  std::erase(versions, std::string{});
+  write(20);
+  int wrong = 0;
+  const auto total = versions.size();
+  while (versions.size() > 1) {
+    del(b.get(), versions.back());
+    versions.pop_back();
+    wrong += sf::read_symlink(bp / "root" / testname / key / key) !=
+      sf::path("_%3A" + versions.back() + "_" + key);
+  }
+  EXPECT_EQ(wrong, 0) << "of " << total << " versions left another current";
 }
 
 class POSIXVerMPObjectTest : public POSIXVerObjectTest {
