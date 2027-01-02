@@ -86,7 +86,7 @@ function TEST_ok_to_upgrade_invalid_args() {
 
     # test with invalid ceph_version formats
     crush_bucket=$(ceph osd tree | grep host | awk '{ print $4 }')
-    ceph_versions=("" "foo" "20" "20.3.0" "20.3.0-1234" \
+    ceph_versions=("" "foo" "20" "20.3" "20.3.0-1234" \
                    "20.3.0-1234-g" "20.1.0-145.el")
     for ver in "${ceph_versions[@]}"; do
       ! ceph osd ok-to-upgrade $crush_bucket $ver || return 1
@@ -172,6 +172,13 @@ function TEST_ok_to_upgrade_replicated_pool() {
     test $exp_osds_upgradable = $num_osds_upgradable || return 1
     num_osds_upgraded=$(echo $res | jq '.osds_upgraded | length')
     test $num_osds_upgraded -eq 0 || return 1
+
+    # Test that release, dev, downstream and hotfix versions are accepted
+    for ver in "20.2.1" "20.3.0-3803-g63ca1ffb5a2" "20.1.0-144.el9cp" \
+               "20.2.1-405.7.hotfix.BZ1234.el9cp"; do
+      res=$(ceph osd ok-to-upgrade $crush_bucket $ver --format=json)
+      test $(echo $res | jq '.ok_to_upgrade') = true || return 1
+    done
 
     # Test for upgradability with min_size=2
     ceph osd pool set $poolname min_size 2
