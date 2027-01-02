@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from .. import mgr
 from ..exceptions import DashboardException
+from ..rest_client import RequestException
 from ..services.rgw_client import NoRgwDaemonsException, RgwClient, \
     RgwMultisite, _determine_rgw_addr, _get_daemons, _parse_frontend_config, \
     append_rgw_realm_zone
@@ -432,6 +433,75 @@ class RgwClientTest(TestCase, CLICommandTestMixin):
         with self.assertRaises(DashboardException) as cm:
             RgwClient.admin_instance()
         self.assertEqual(cm.exception.status, 503)
+
+    # RGW's JSON listing repeats the 'Contents' and 'CommonPrefixes' keys and dumps the
+    # fields of each 'Contents' entry as a positional array.
+    LIST_OBJECTS_JSON = (
+        b'{"Name":"b1","Prefix":"logs/","MaxKeys":2,"Delimiter":"/","IsTruncated":"true",'
+        b'"CommonPrefixes":["logs/2026/"],"CommonPrefixes":["logs/2027/"],'
+        b'"Contents":[" a\\u0001.txt ","2026-01-01T10:00:00.000Z","\\"abc\\"",12,'
+        b'"STANDARD","Normal"],'
+        b'"NextContinuationToken":" tok2 ","KeyCount":3}')
+
+    @patch('dashboard.rest_client.RestClient.do_request')
+    def test_list_objects(self, mock_do_request):
+        client = RgwClient.admin_instance()
+        mock_do_request.reset_mock()
+        mock_do_request.return_value = self.LIST_OBJECTS_JSON
+
+        result = client.list_objects('b1', prefix='logs/', delimiter='/', max_keys=2,
+                                     continuation_token='tok1')
+
+        args = mock_do_request.call_args[0]
+        self.assertEqual(args[0], 'get')
+        self.assertEqual(args[1], '/b1')
+        self.assertEqual(args[2], {'list-type': 2, 'max-keys': 2, 'format': 'json',
+                                   'prefix': 'logs/', 'delimiter': '/',
+                                   'continuation-token': 'tok1'})
+        self.assertEqual(result, {
+            'objects': [{'key': ' a\x01.txt ', 'size': 12, 'etag': 'abc',
+                         'last_modified': '2026-01-01T10:00:00.000Z',
+                         'storage_class': 'STANDARD'}],
+            'common_prefixes': ['logs/2026/', 'logs/2027/'],
+            'is_truncated': True,
+            'key_count': 3,
+            'prefix': 'logs/',
+            'next_continuation_token': ' tok2 ',
+        })
+
+    @patch('dashboard.rest_client.RestClient.do_request')
+    def test_list_objects_empty_bucket(self, mock_do_request):
+        client = RgwClient.admin_instance()
+        mock_do_request.reset_mock()
+        mock_do_request.return_value = (
+            b'{"Name":"b1","Prefix":"","MaxKeys":1000,"IsTruncated":"false","KeyCount":0}')
+
+        result = client.list_objects('b1')
+
+        self.assertEqual(result['objects'], [])
+        self.assertEqual(result['common_prefixes'], [])
+        self.assertFalse(result['is_truncated'])
+        self.assertIsNone(result['next_continuation_token'])
+        self.assertEqual(mock_do_request.call_args[0][2],
+                         {'list-type': 2, 'max-keys': 1000, 'format': 'json'})
+
+    @patch('dashboard.rest_client.RestClient.do_request')
+    def test_list_objects_request_error(self, mock_do_request):
+        client = RgwClient.admin_instance()
+        mock_do_request.side_effect = RequestException('NoSuchBucket', 404)
+
+        with self.assertRaises(DashboardException) as ctx:
+            client.list_objects('missing')
+        self.assertEqual(ctx.exception.status, 404)
+
+    @patch('dashboard.rest_client.RestClient.do_request')
+    def test_list_objects_connection_error_is_server_error(self, mock_do_request):
+        client = RgwClient.admin_instance()
+        mock_do_request.side_effect = RequestException('connection refused')
+
+        with self.assertRaises(DashboardException) as ctx:
+            client.list_objects('b1')
+        self.assertEqual(ctx.exception.status, 500)
 
 
 class RgwClientHelperTest(TestCase):

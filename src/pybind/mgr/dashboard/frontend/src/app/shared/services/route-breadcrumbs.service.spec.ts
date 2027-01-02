@@ -13,6 +13,15 @@ class MockCustomResolver extends BreadcrumbsResolver {
   }
 }
 
+class MockSameTextResolver extends BreadcrumbsResolver {
+  resolve() {
+    return [
+      { text: 'test', path: '/a', id: '/a' },
+      { text: 'test', path: '/b', id: '/b' }
+    ];
+  }
+}
+
 class MockPromiseResolver extends BreadcrumbsResolver {
   resolve() {
     return Promise.resolve([{ text: 'Promise Resolved', path: '/promise' }]);
@@ -41,6 +50,7 @@ describe('RouteBreadcrumbsService', () => {
       providers: [
         RouteBreadcrumbsService,
         MockCustomResolver,
+        MockSameTextResolver,
         MockPromiseResolver,
         MockObservableResolver
       ]
@@ -129,6 +139,19 @@ describe('RouteBreadcrumbsService', () => {
         // Only one of them should survive the 'distinct' operator
         expect(crumbs.length).toBe(1);
         expect(crumbs[0].text).toBe('DuplicateText');
+        done();
+      });
+    });
+
+    it('should keep breadcrumbs with the same text but a different id', (done) => {
+      const route = createMockRoute(
+        { breadcrumbs: 'test' },
+        createMockRoute({ breadcrumbs: MockSameTextResolver })
+      );
+
+      service.resolve(route).subscribe((crumbs) => {
+        expect(crumbs.map((c) => c.path)).toEqual(['/default', '/a', '/b']);
+        expect(crumbs.map((c) => c.text)).toEqual(['test', 'test', 'test']);
         done();
       });
     });

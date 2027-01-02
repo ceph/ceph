@@ -18,7 +18,7 @@ export class RouteBreadcrumbsService {
   resolve(route: ActivatedRouteSnapshot): Observable<IBreadcrumb[]> {
     return this.resolveRoute(route).pipe(
       mergeMap((crumbs) => crumbs),
-      distinct((crumb) => crumb.text),
+      distinct((crumb) => crumb.id ?? crumb.text),
       toArray(),
       map((crumbs) => this.postProcess(crumbs))
     );

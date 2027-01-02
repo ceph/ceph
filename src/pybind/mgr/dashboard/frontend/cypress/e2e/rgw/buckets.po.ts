@@ -29,6 +29,10 @@ export class BucketsPageHelper extends PageHelper {
     );
   }
 
+  private openConfigurationTab() {
+    cy.contains('cds-sidenav-item a', /^\s*Configuration\s*$/).click();
+  }
+
   private selectOwner(owner: string) {
     return this.selectOption('owner', owner);
   }
@@ -102,6 +106,7 @@ export class BucketsPageHelper extends PageHelper {
 
       // wait to be back on buckets page with table visible and click
       this.getResourcePage(name).click();
+      this.openConfigurationTab();
 
       // Check versioning enabled:
       this.getOverviewValueByLabel('Versioning').should(
@@ -130,6 +135,7 @@ export class BucketsPageHelper extends PageHelper {
 
     // wait to be back on buckets page with table visible and click
     this.getResourcePage(name).click();
+    this.openConfigurationTab();
 
     // Check versioning enabled:
     this.getOverviewValueByLabel('Versioning').should('contain.text', this.versioningStateEnabled);
@@ -146,6 +152,7 @@ export class BucketsPageHelper extends PageHelper {
 
     // Check versioning suspended:
     this.getResourcePage(name).click();
+    this.openConfigurationTab();
 
     this.getOverviewValueByLabel('Versioning').should(
       'contain.text',
