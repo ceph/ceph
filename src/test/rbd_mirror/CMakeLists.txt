@@ -33,6 +33,7 @@ add_executable(unittest_rbd_mirror
   image_deleter/test_mock_TrashMoveRequest.cc
   image_deleter/test_mock_TrashRemoveRequest.cc
   image_deleter/test_mock_TrashWatcher.cc
+  image_map/test_mock_LoadRequest.cc
   image_replayer/test_mock_BootstrapRequest.cc
   image_replayer/test_mock_CreateImageRequest.cc
   image_replayer/test_mock_GetMirrorImageIdRequest.cc

@@ -82,6 +82,10 @@ void LoadRequest<I>::handle_image_map_list(int r) {
     return;
   }
 
+  // the image map is keyed by global image id while the mirroring
+  // directory is keyed by local image id, so the directory listing must
+  // start from the beginning rather than from the last image map key
+  m_start_after.clear();
   mirror_image_list();
 }
 
