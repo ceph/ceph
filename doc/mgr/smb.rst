@@ -399,7 +399,7 @@ Create RGW Share
 
 .. prompt:: bash #
 
-   ceph smb share create rgw <cluster_id> <share_id> <bucket> [--share-name=<share_name>] [--user-id=<user_id>] [--readonly] [--acl-support={default,disabled}]
+   ceph smb share create rgw <cluster_id> <share_id> <bucket> [--share-name=<share_name>] [--user-id=<user_id>] [--readonly=false] [--acl-support={default,disabled}]
 
 Create a new SMB share, hosted by the named cluster, that maps to a RADOS
 Gateway (RGW) bucket. This allows S3-compatible object storage to be accessed
@@ -422,7 +422,8 @@ user_id
     attempt to determine the bucket owner automatically. This is not possible
     for buckets owned by an RGW account; ``user_id`` must be given for those.
 readonly
-    Creates a read-only share
+    Optional boolean. RGW shares created with this command are read-only by
+    default. To create a writable share, pass ``--readonly=false``
 acl_support
     Optional. Configures NTFS-style ACL behavior. The value may be one of
     ``default`` or ``disabled``. If not given the cluster's default is used.
@@ -459,6 +460,12 @@ Create a tenant-aware RGW share (for multi-tenant RGW deployments):
 
     ceph smb share create rgw test1 photos my-photos-bucket \
         --share-name="Tenant Photos" --user-id='mytenant$s3user'
+
+Create a writable share for an RGW bucket:
+
+.. prompt:: bash #
+
+    ceph smb share create rgw test1 uploads my-uploads-bucket --readonly=false
 
 
 .. _qos-parameters:
@@ -1335,7 +1342,12 @@ name
     characters that will be presented to SMB clients
 readonly
     Optional boolean, defaulting to false. If true, no clients are permitted to
-    write to the share
+    write to the share unless write access is explicitly granted to specific
+    users or groups via ``login_control``. Due to limitations using RGW
+    for write operations, read-only mode is strongly recommended for RGW shares.
+    Note that a share created read-only via the CLI will become writable
+    if reapplied with a resource specification that omits ``readonly``; explicitly
+    set ``readonly: true`` in the specification to maintain read-only access.
 browseable
     Optional boolean, defaulting to true. If true, the share will be included in
     share listings visible to clients
@@ -1564,6 +1576,7 @@ The following is an example of an RGW-backed share with minimal configuration
     cluster_id: tango
     share_id: s3share
     name: "S3 Storage"
+    readonly: true
     rgw:
       bucket: my-bucket
 
@@ -1575,6 +1588,7 @@ Another example of an RGW-backed share with an explicit ``user_id``:
     cluster_id: tango
     share_id: s3share
     name: "S3 Storage"
+    readonly: true
     rgw:
       bucket: my-bucket
       user_id: s3user

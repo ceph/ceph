@@ -599,10 +599,10 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
         bucket: str,
         share_name: str = '',
         user_id: str = '',
-        readonly: bool = False,
+        readonly: bool = True,
         acl_support: Optional[ACLSupportPolicy] = None,
     ) -> results.Result:
-        """Create an SMB share backed by RGW"""
+        """Create an SMB share backed by RGW (read-only unless --readonly=false)"""
         try:
             # Pass 'self' which conforms to ToolExecer protocol
             fetched_user_id = rgw.fetch_rgw_credentials(
@@ -632,6 +632,7 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
                 cluster_id=cluster_id,
                 share_id=share_id,
                 name=share_name or share_id,
+                readonly=readonly,
                 rgw=resources.RGWStorage(bucket='error'),
             )
             return results.ErrorResult(error_share, msg=str(e))

@@ -388,6 +388,55 @@ def test_cmd_share_create(tmodule):
     assert bdata['state'] == 'created'
 
 
+def test_cmd_share_create_rgw_default_readonly(tmodule, monkeypatch):
+    _example_cfg_1(tmodule)
+    from .test_rgw_shares import _FakeToolExecer
+
+    fake_execer = _FakeToolExecer()
+    monkeypatch.setattr(tmodule, 'tool_exec', fake_execer.tool_exec)
+    monkeypatch.setattr(tmodule._handler, '_tool_execer', fake_execer)
+
+    res, body, status = tmodule.share_create_rgw.command(
+        cluster_id='foo',
+        share_id='rgw1',
+        bucket='my-bucket',
+    )
+    assert res == 0
+    bdata = json.loads(body)
+    assert bdata['state'] == 'created'
+
+    share_data = tmodule._internal_store.data[('shares', 'foo.rgw1')]
+    assert share_data['readonly'] is True
+
+    pub_cfg = tmodule._public_store['foo', 'config.smb'].get()
+    assert pub_cfg['shares']['rgw1']['options']['read only'] == 'Yes'
+
+
+def test_cmd_share_create_rgw_explicit_writable(tmodule, monkeypatch):
+    _example_cfg_1(tmodule)
+    from .test_rgw_shares import _FakeToolExecer
+
+    fake_execer = _FakeToolExecer()
+    monkeypatch.setattr(tmodule, 'tool_exec', fake_execer.tool_exec)
+    monkeypatch.setattr(tmodule._handler, '_tool_execer', fake_execer)
+
+    res, body, status = tmodule.share_create_rgw.command(
+        cluster_id='foo',
+        share_id='rgw2',
+        bucket='my-bucket',
+        readonly=False,
+    )
+    assert res == 0
+    bdata = json.loads(body)
+    assert bdata['state'] == 'created'
+
+    share_data = tmodule._internal_store.data[('shares', 'foo.rgw2')]
+    assert share_data['readonly'] is False
+
+    pub_cfg = tmodule._public_store['foo', 'config.smb'].get()
+    assert pub_cfg['shares']['rgw2']['options']['read only'] == 'No'
+
+
 def test_cmd_apply_share(tmodule):
     _example_cfg_1(tmodule)
 

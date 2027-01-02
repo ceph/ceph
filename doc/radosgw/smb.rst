@@ -28,21 +28,29 @@ The RGW SMB interface supports most operations on files and
 directories, with the following restrictions:
 
 - Links, including symlinks, are not supported.
-- Do not support any ACLS other than standard unix user/group ownerships/permissions.
+- Support for MS Windows NT ACLs with help of additional SMB module acl_xattr is supported with following limitations.
 
-  + Unix user and group ownership and permissions *are* supported.
+  + ACLs cannot be set on root of the share.
+  + Pre-existing objects would exhibit default Linux user and group permissions.
+  + ACLs on implicitly created objects such as “d1/d2/d3/obj” are not supported, as this operation requires all intermediate objects to exists.
+  + NT ACLs on RGW backed shares are supported only with MS Windows SMB clients.
+  + Any known limitations imposed by acl_xattr are also applicable.
 
-- Directories may not be moved/renamed.
+- Linux user and group ownership and permissions *are* supported.
 
-  + Files may be moved between directories.
+- Directory moving and renaming are not supported.
+
+- File moving and renaming are not supported.
+
+  + As underlying librgw rename implementation is not fully POSIX compliant.
 
 - Only full, sequential *write* I/O is supported
 
-  + i.e., write operations are constrained to be **uploads**.
-  + Many typical I/O operations such as editing files in place will necessarily fail as they perform non-sequential stores.
+  + Many typical I/O operations such as editing files in place will necessarily fail as they perform non-sequential stores, therefore in place editors may give mix results and not recommended.
   + Some file utilities *apparently* writing sequentially (e.g., some versions of GNU tar) may fail due to infrequent non-sequential stores.
   + When mounting via SMB, sequential application I/O can generally be constrained to be written sequentially to the SMB server via a synchronous mount option (e.g. -osync in Linux).
-  + SMB clients which cannot mount synchronously (e.g., MS Windows) will not be able to upload files.
+  + File copies from MS Windows SMB clients may fail if writes to the same file arrive out of order.
+  + With SMB Multichannel, writes to the same file may arrive out of order across channels and fail.
 
 RGW-SMB Frontend
 ================
