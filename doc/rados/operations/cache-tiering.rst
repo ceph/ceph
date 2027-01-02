@@ -370,6 +370,8 @@ For example, to flush or evict at 1M objects, execute the following:
 .. note:: All client requests will be blocked only when  ``target_max_bytes`` or
    ``target_max_objects`` is reached.
 
+.. _cache-tiering-relative-sizing:
+
 Relative Sizing
 ~~~~~~~~~~~~~~~
 

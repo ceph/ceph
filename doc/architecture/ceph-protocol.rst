@@ -103,6 +103,8 @@ synchronization/communication channel.
 
 .. index:: architecture; Striping
 
+.. _arch-data-striping:
+
 Data Striping
 -------------
 

@@ -8,6 +8,8 @@ OpenTelemetry is an open-source observability framework that provides APIs, libr
 and instrumentation for collecting traces, metrics, and logs. Traces can be exported
 to various backends including Jaeger for visualization and analysis.
 
+.. _jaegertracing-architecture:
+
 BASIC ARCHITECTURE AND TERMINOLOGY
 ----------------------------------
 
@@ -36,7 +38,7 @@ Jaeger can be deployed using cephadm, or manually.
 CEPHADM BASED DEPLOYMENT AS A SERVICE
 -------------------------------------
 
-`Cephadm Jaeger Services Deployment <../cephadm/services/tracing/>`_
+:doc:`Cephadm Jaeger Services Deployment </cephadm/services/tracing>`
 
 
 MANUAL TEST DEPLOYMENT FOR JAEGER WITH OPENTELEMETRY COLLECTOR

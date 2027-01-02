@@ -33,6 +33,8 @@ name will be ``mon.foo``.
 For most users, there is no more than one monitor per host, which
 makes the short hostname a logical choice.
 
+.. _dev-mon-bootstrap-secret-keys:
+
 Secret keys
 ===========
 

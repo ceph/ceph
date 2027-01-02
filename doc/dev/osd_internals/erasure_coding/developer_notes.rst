@@ -159,9 +159,8 @@ means more calls and more overhead.
 Although Reed-Solomon is provided as a default, Ceph uses it via an
 `abstract API <https://github.com/ceph/ceph/blob/v0.78/src/erasure-code/ErasureCodeInterface.h>`_ designed to
 allow each pool to choose the plugin that implements it using
-key=value pairs stored in an `erasure code profile`_. 
-
-.. _erasure code profile: ../../../erasure-coded-pool
+key=value pairs stored in an :doc:`erasure code
+profile </dev/erasure-coded-pool>`.
 
 ::
  

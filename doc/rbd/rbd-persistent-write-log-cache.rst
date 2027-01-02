@@ -163,8 +163,8 @@ for the pool ``rbd1701``:
 
 For the image ``rbd1701/image1701`` only, run
 ``rbd config image set rbd1701/image1701`` with the same options and values.
-Each command prints nothing on success. The ``rbd config`` `commands`_ also
-get, list and remove these overrides.
+Each command prints nothing on success. The ``rbd config``
+:ref:`commands <man-rbd-commands>` also get, list and remove these overrides.
 
 Cache Status
 ============
@@ -317,4 +317,3 @@ Additional Resources
 - :doc:`rbd-config-ref`
 - :doc:`rbd manpage </man/8/rbd>`
 
-.. _commands: ../../man/8/rbd#commands

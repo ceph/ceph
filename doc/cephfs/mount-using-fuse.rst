@@ -4,17 +4,19 @@
  Mount CephFS using FUSE
 ========================
 
-`ceph-fuse`_ can be used as an alternative to the :ref:`CephFS kernel
-driver<cephfs_mount_using_kernel_driver>` to mount CephFS file systems.
-`ceph-fuse`_ mounts are made in userspace. This means that `ceph-fuse`_ mounts
-are less performant than kernel driver mounts, but they are easier to manage
-and easier to upgrade.
+:ref:`ceph-fuse <man-ceph-fuse-options>` can be used as an alternative to the
+:ref:`CephFS kernel driver<cephfs_mount_using_kernel_driver>` to mount CephFS
+file systems. :ref:`ceph-fuse <man-ceph-fuse-options>` mounts are made in
+userspace. This means that :ref:`ceph-fuse <man-ceph-fuse-options>` mounts are
+less performant than kernel driver mounts, but they are easier to manage and
+easier to upgrade.
 
 Prerequisites
 =============
 
 Ensure that you have all the prerequisites required by both kernel and FUSE
-mounts, as listed on the `Mount CephFS: Prerequisites`_ page.
+mounts, as listed on the :doc:`Mount CephFS:
+Prerequisites <mount-prerequisites>` page.
 
 .. note:: Mounting CephFS using FUSE requires superuser privileges (sudo/root).
    The libfuse interface does not provide a mechanism to trim cache entries in
@@ -115,9 +117,6 @@ run the following commands::
     systemctl enable ceph-fuse.target
     systemctl enable ceph-fuse@-mnt-mycephfs.service
 
-See :ref:`User Management <user-management>` for details on CephX user management and `ceph-fuse`_
-manual for more options it can take. For troubleshooting, see
-:ref:`ceph_fuse_debugging`.
-
-.. _ceph-fuse: ../../man/8/ceph-fuse/#options
-.. _Mount CephFS\: Prerequisites: ../mount-prerequisites
+See :ref:`User Management <user-management>` for details on CephX user
+management and :ref:`ceph-fuse <man-ceph-fuse-options>` manual for more options
+it can take. For troubleshooting, see :ref:`ceph_fuse_debugging`.

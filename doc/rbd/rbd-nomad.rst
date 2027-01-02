@@ -31,7 +31,7 @@ Prerequisites
 .. important:: ``ceph-csi`` uses the RBD
    :term:`kernel modules <Ceph Kernel Modules>` by default, which might not
    support all :ref:`CRUSH tunables <crush-map-tunables>` or
-   `RBD image features`_.
+   :ref:`RBD image features <rbd-image-features>`.
 
 Create a Pool
 =============
@@ -597,6 +597,5 @@ Additional Resources
 - :ref:`Pools <rados_pools>`
 
 .. _ceph-csi repository: https://github.com/ceph/ceph-csi/
-.. _RBD image features: ../rbd-config-ref/#image-features
 .. _nomad stateful: https://learn.hashicorp.com/tutorials/nomad/stateful-workloads-csi-volumes?in=nomad/stateful-workloads#create-the-job-file
 .. _ceph-csi release: https://github.com/ceph/ceph-csi#ceph-csi-container-images-and-release-compatibility

@@ -404,7 +404,7 @@ For optimal performance, the encryption format sets the data offset to be
 aligned with the image stripe period size. For example, expect a minimum
 overhead of 8 MiB for an image with an 8 MiB object size, and a minimum
 overhead of 12 MiB for an image with a 4 MiB object size and a
-`stripe count`_ of 3.
+:ref:`stripe count <man-rbd-striping>` of 3.
 
 Writes that are smaller than a sector, or that are not aligned to the start of
 a sector, trigger a guarded read-modify-write chain on the client, with a
@@ -488,7 +488,5 @@ Additional Resources
 ====================
 
 - :doc:`rbd-nbd manpage </man/8/rbd-nbd>`
-- `Striping in the rbd manpage <stripe count_>`_
+- :ref:`Striping in the rbd manpage <man-rbd-striping>`
 - :ref:`Journaling feature <rbd-mirroring-enable-journaling>`
-
-.. _stripe count: ../../man/8/rbd/#striping
