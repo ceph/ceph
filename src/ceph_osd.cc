@@ -600,6 +600,10 @@ flushjournal_out:
     CEPH_FEATURE_OSDENC;
 
   ms_public->set_default_policy(Messenger::Policy::stateless_registered_server(0));
+  // Without a policy for clients, the throttlers would go on the default policy
+  // and hold back other OSDs' requests too.
+  ms_public->set_policy(entity_name_t::TYPE_CLIENT,
+                        Messenger::Policy::stateless_registered_server(0));
   ms_public->set_policy_throttlers(entity_name_t::TYPE_CLIENT,
 				   client_byte_throttler.get(),
 				   client_msg_throttler.get());
