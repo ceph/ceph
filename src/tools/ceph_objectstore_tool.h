@@ -17,6 +17,7 @@
 #define CEPH_OBJECTSTORE_TOOL_H_
 
 #include "RadosDump.h"
+#include "osd_layout.h"
 
 class ObjectStoreTool : public RadosDump
 {
@@ -26,7 +27,8 @@ class ObjectStoreTool : public RadosDump
     {}
 
     int dump_export(Formatter *formatter, const std::string &dump_data_dir);
-    int do_import(ObjectStore *store, OSDSuperblock& sb, bool force,
+    int do_import(ObjectStore *store, const OSDLayout &layout,
+                  OSDSuperblock& sb, bool force,
 		  std::string pgidstr);
     int do_export(CephContext *cct, ObjectStore *fs, coll_t coll, spg_t pgid,
           pg_info_t &info, epoch_t map_epoch, __u8 struct_ver,
