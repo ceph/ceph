@@ -420,18 +420,25 @@ def task(ctx, config):
     if 'cluster' not in config:
         config['cluster'] = 'ceph'
 
+    thrashers = []
     for fs in status.get_filesystems():
         thrasher = MDSThrasher(ctx, manager, config, Filesystem(ctx, fscid=fs['id']), fs['mdsmap']['max_mds'])
         thrasher.start()
+        thrashers.append(thrasher)
         ctx.ceph[config['cluster']].thrashers.append(thrasher)
 
     try:
         log.debug('Yielding')
         yield
     finally:
-        log.info('joining mds_thrasher')
-        thrasher.stop()
-        if thrasher.exception is not None:
-            raise RuntimeError('error during thrashing')
-        thrasher.join()
+        # Stop every file system's thrasher before the tasks that unwind
+        # after us (e.g. client unmount), which expect stable MDS ranks.
+        # Signal them all first so they wind down in parallel, then join.
+        log.info('joining mds_thrashers')
+        for thrasher in thrashers:
+            thrasher.stop()
+        for thrasher in thrashers:
+            thrasher.join()
         log.info('done joining')
+        if any(thrasher.exception is not None for thrasher in thrashers):
+            raise RuntimeError('error during thrashing')
