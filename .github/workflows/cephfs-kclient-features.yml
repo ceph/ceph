@@ -1,0 +1,39 @@
+---
+name: "CephFS: kernel client feature bits"
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - src/mds/cephfs_features.h
+      - src/include/cephfs/metrics/Types.h
+      - src/script/check-kclient-features.py
+      - src/script/test_check_kclient_features.py
+      - .github/workflows/cephfs-kclient-features.yml
+  # a kernel patch can add a feature bit or a metric type at any time
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check-kclient-features:
+    name: "Kernel client feature bits and metric types match Ceph"
+    runs-on: ubuntu-latest
+    if: github.repository == 'ceph/ceph' || github.event_name != 'schedule'
+    steps:
+      - name: Checkout the headers and the script
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: |
+            src/mds/cephfs_features.h
+            src/include/cephfs/metrics/Types.h
+            src/script/check-kclient-features.py
+            src/script/test_check_kclient_features.py
+          sparse-checkout-cone-mode: false
+
+      - name: Test the script
+        run: python3 -m unittest -v src/script/test_check_kclient_features.py
+
+      - name: Compare with the testing branch of ceph-client
+        run: python3 src/script/check-kclient-features.py
