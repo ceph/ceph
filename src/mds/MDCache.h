@@ -861,7 +861,8 @@ private:
   bool expire_recursive(CInode *in, expiremap& expiremap);
 
   void trim_client_leases();
-  void check_memory_usage();
+  MemoryModel::mem_snap_t sample_memory_usage();
+  void check_memory_usage(const MemoryModel::mem_snap_t& memory_snap);
 
   void shutdown_start();
   void shutdown_check();
@@ -1220,6 +1221,13 @@ private:
   uint64_t last_cap_id = 0;
 
   uint64_t num_backend_fetching = 0;  // count of in-flight background dirfrag fetches
+
+  // mds_dir_prefetch* options, read by CDir::fetch() on every key fetch
+  bool dir_prefetch = false;
+  bool dir_prefetch_backend = false;
+  uint64_t dir_prefetch_backend_hit_threshold = 0;
+  uint64_t dir_prefetch_backend_max = 0;
+  void update_dir_prefetch_config();
 
   std::map<ceph_tid_t, discover_info_t> discovers;
   ceph_tid_t discover_last_tid = 0;

@@ -36,6 +36,8 @@
 #include "common/errno.h"
 #include "include/ceph_assert.h"
 
+#include <algorithm>
+
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_mds
 #undef dout_prefix
@@ -349,6 +351,7 @@ void MDLog::reopen(MDSContext *c)
 
   delete journaler;
   journaler = NULL;
+  layout_period_journaler = nullptr;
 
   // recovery_thread was started at some point in the past.  Although
   // it has called it's completion if we made it back here, it might
@@ -430,7 +433,12 @@ LogSegment::seq_t MDLog::_submit_entry(LogEvent *le, MDSLogContextBase* c)
   le->update_segment();
   le->set_stamp(ceph_clock_now());
 
-  mdsmap_up_features = mds->mdsmap->get_up_features();
+  // the up features only change with the mdsmap: recompute them once
+  // per epoch, not for every event under mds_lock and submit_mutex
+  if (mdsmap_up_features_epoch != mds->mdsmap->get_epoch()) {
+    mdsmap_up_features = mds->mdsmap->get_up_features();
+    mdsmap_up_features_epoch = mds->mdsmap->get_epoch();
+  }
   pending_events[ls->seq].push_back(PendingEvent(le, c));
   num_events++;
 
@@ -447,7 +455,16 @@ void MDLog::_segment_upkeep()
 {
   ceph_assert(ceph_mutex_is_locked_by_me(mds->mds_lock));
   ceph_assert(ceph_mutex_is_locked_by_me(submit_mutex));
-  uint64_t period = journaler->get_layout_period();
+  // The layout of a writeable journal does not change: read it once per
+  // Journaler instead of taking Journaler::lock for every event, which the
+  // submit thread holds while it appends and flushes.  Keyed by the
+  // Journaler, as the journal becomes writeable in create(), append() and
+  // MDSRank::replay_done().
+  if (layout_period_journaler != journaler) {
+    layout_period = journaler->get_layout_period();
+    layout_period_journaler = journaler;
+  }
+  const uint64_t period = layout_period;
   auto ls = get_current_segment();
   // start a new segment?
   if (minor_segments_since_last_major_segment > minor_segments_per_major_segment) {
@@ -613,73 +630,105 @@ void MDLog::_submit_thread()
       continue;
     }
 
+    // Take the events in one go, up to and including the first flush
+    // marker, so the dispatch threads queueing under mds_lock do not hand
+    // submit_mutex back and forth with this thread for every event.  The
+    // key stays in pending_events while the batch is in flight, as it did
+    // for a single event: flush() and wait_for_safe() append behind it.
+    // Stopping at a flush keeps the "unflushed = 0" below as close to the
+    // flush as before.
     int64_t features = mdsmap_up_features;
-    PendingEvent data = it->second.front();
-    it->second.pop_front();
+    const uint64_t seq = it->first;
+    auto last = std::find_if(it->second.begin(), it->second.end(),
+                             [](const PendingEvent& e) { return e.flush; });
+    if (last != it->second.end())
+      ++last;
+    std::list<PendingEvent> batch;
+    batch.splice(batch.end(), it->second, it->second.begin(), last);
 
     locker.unlock();
 
-    if (data.le) {
-      LogEvent *le = data.le;
-      auto&& ls = le->_segment;
-      // encode it, with event type
-      bufferlist bl;
-      le->encode_with_header(bl, features);
+    bool flushed = false;
+    uint64_t journaled = 0;
+    while (!batch.empty()) {
+      if (pause || mds->is_daemon_stopping())
+        break;
+      PendingEvent data = std::move(batch.front());
+      batch.pop_front();
 
-      uint64_t write_pos = journaler->get_write_pos();
+      if (data.le) {
+        LogEvent *le = data.le;
+        auto&& ls = le->_segment;
+        // encode it, with event type
+        bufferlist bl;
+        le->encode_with_header(bl, features);
 
-      le->set_start_off(write_pos);
-      if (dynamic_cast<SegmentBoundary*>(le)) {
-	ls->offset = write_pos;
-      }
+        uint64_t write_pos = journaler->get_write_pos();
 
-      if (bl.length() >= event_large_threshold.load()) {
-        dout(5) << "large event detected!" << dendl;
-        logger->inc(l_mdl_evlrg);
-      }
+        le->set_start_off(write_pos);
+        if (dynamic_cast<SegmentBoundary*>(le)) {
+	  ls->offset = write_pos;
+        }
 
-      dout(5) << "_submit_thread " << write_pos << "~" << bl.length()
-	      << " : " << *le << dendl;
+        if (bl.length() >= event_large_threshold.load()) {
+          dout(5) << "large event detected!" << dendl;
+          logger->inc(l_mdl_evlrg);
+        }
 
-      // journal it.
-      const uint64_t new_write_pos = journaler->append_entry(bl);  // bl is destroyed.
-      ls->end = new_write_pos;
+        dout(5) << "_submit_thread " << write_pos << "~" << bl.length()
+	        << " : " << *le << dendl;
 
-      MDSLogContextBase *fin;
-      if (data.fin) {
-	fin = dynamic_cast<MDSLogContextBase*>(data.fin);
-	ceph_assert(fin);
-	fin->set_write_pos(new_write_pos);
+        // journal it.
+        const uint64_t new_write_pos = journaler->append_entry(bl);  // bl is destroyed.
+        ls->end = new_write_pos;
+
+        MDSLogContextBase *fin;
+        if (data.fin) {
+	  fin = dynamic_cast<MDSLogContextBase*>(data.fin);
+	  ceph_assert(fin);
+	  fin->set_write_pos(new_write_pos);
+        } else {
+	  fin = new C_MDL_Flushed(this, new_write_pos);
+        }
+
+        _wait_for_flush(fin);
+
+        if (data.flush)
+	  journaler->flush();
+
+        if (logger)
+	  logger->set(l_mdl_wrpos, ls->end);
+
+        delete le;
       } else {
-	fin = new C_MDL_Flushed(this, new_write_pos);
+        if (data.fin) {
+	  Context* fin = dynamic_cast<Context*>(data.fin);
+	  ceph_assert(fin);
+	  C_MDL_Flushed *fin2 = new C_MDL_Flushed(this, fin);
+	  fin2->set_write_pos(journaler->get_write_pos());
+	  _wait_for_flush(fin2);
+        }
+        if (data.flush)
+	  journaler->flush();
       }
 
-      _wait_for_flush(fin);
-
       if (data.flush)
-	journaler->flush();
-
-      if (logger)
-	logger->set(l_mdl_wrpos, ls->end);
-
-      delete le;
-    } else {
-      if (data.fin) {
-	Context* fin = dynamic_cast<Context*>(data.fin);
-	ceph_assert(fin);
-	C_MDL_Flushed *fin2 = new C_MDL_Flushed(this, fin);
-	fin2->set_write_pos(journaler->get_write_pos());
-	_wait_for_flush(fin2);
-      }
-      if (data.flush)
-	journaler->flush();
+        flushed = true;
+      else if (data.le)
+        journaled++;
     }
 
     locker.lock();
-    if (data.flush)
-      unflushed = 0;
-    else if (data.le)
-      unflushed++;
+    if (flushed)
+      unflushed = 0;   // the flush is the last event of the batch
+    else
+      unflushed += journaled;
+    if (!batch.empty()) {
+      // paused or stopping: put the rest back, ahead of what was queued
+      // meanwhile
+      auto& q = pending_events[seq];
+      q.splice(q.begin(), batch);
+    }
   }
 }
 
@@ -691,10 +740,13 @@ void MDLog::wait_for_safe(Context* c)
   if (!pending_events.empty()) {
     pending_events.rbegin()->second.push_back(PendingEvent(NULL, c));
     no_pending = false;
-    submit_cond.notify_all();
   }
 
   submit_mutex.unlock();
+  // wake the submit thread only after dropping submit_mutex, else it
+  // wakes up just to block on it
+  if (!no_pending)
+    submit_cond.notify_one();
 
   if (no_pending && c)
     journaler->wait_for_flush(new C_IO_Wrapper(mds, c));
@@ -705,14 +757,17 @@ void MDLog::flush()
   submit_mutex.lock();
 
   bool do_flush = unflushed > 0;
+  bool queued = false;
   unflushed = 0;
   if (!pending_events.empty()) {
     pending_events.rbegin()->second.push_back(PendingEvent(NULL, NULL, true));
     do_flush = false;
-    submit_cond.notify_all();
+    queued = true;
   }
 
   submit_mutex.unlock();
+  if (queued)
+    submit_cond.notify_one();
 
   if (do_flush)
     journaler->flush();
@@ -1308,6 +1363,7 @@ void MDLog::_recovery_thread(MDSContext *completion)
       std::lock_guard l(mds->mds_lock);
       if (mds->is_daemon_stopping()) {
         journaler = NULL;
+        layout_period_journaler = nullptr;
         delete front_journal;
         return;
       }
@@ -1490,6 +1546,7 @@ void MDLog::_reformat_journal(JournalPointer const &jp_in, Journaler *old_journa
     }
     ceph_assert(journaler == old_journal);
     journaler = NULL;
+    layout_period_journaler = nullptr;
     delete old_journal;
 
     /* Update the pointer to reflect we're back in clean single journal state. */

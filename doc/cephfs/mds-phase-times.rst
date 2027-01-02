@@ -159,7 +159,9 @@ Phases
    * - ``balancer_tick``
      - Periodic load balancing decisions.
    * - ``cache_memory``
-     - Sampling the process memory footprint.
+     - Publishing the process memory footprint and checking the cache
+       size against it.  The footprint is sampled from ``/proc`` before
+       ``mds_lock`` is taken, so that time is not counted here.
    * - ``cache_trim``
      - Trimming inodes and dentries out of the cache.
    * - ``client_leases``

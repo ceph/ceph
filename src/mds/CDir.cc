@@ -1600,7 +1600,7 @@ void CDir::fetch(std::string_view dname, snapid_t last,
   //       [(name, last), (name, CEPH_NOSNAP))
   if (!dname.empty() && last == CEPH_NOSNAP) {
     dentry_key_t key(last, dname, inode->hash_dentry_name(dname));
-    bool prefetch = g_conf().get_val<bool>("mds_dir_prefetch");
+    bool prefetch = mdcache->dir_prefetch;
 
     // A dirfrag that was closed after trimming comes back without its
     // fnode; estimate its size from the directory's then.
@@ -1626,14 +1626,14 @@ void CDir::fetch(std::string_view dname, snapid_t last,
       // avoids wasted omap reads for directories hit only once.
       // (throttled by mds_dir_prefetch_backend_max)
       // saturated increment: avoid uint8_t wrap-around on hot dirfrags
-      auto threshold = g_conf().get_val<uint64_t>("mds_dir_prefetch_backend_hit_threshold");
+      auto threshold = mdcache->dir_prefetch_backend_hit_threshold;
       if (backend_hit_count < threshold) {
         ++backend_hit_count;
       }
-      if (g_conf().get_val<bool>("mds_dir_prefetch_backend") &&
+      if (mdcache->dir_prefetch_backend &&
 	  !state_test(CDir::STATE_FETCHING) &&
 	  backend_hit_count >= threshold &&
-	  mdcache->num_backend_fetching < g_conf().get_val<uint64_t>("mds_dir_prefetch_backend_max")) {
+	  mdcache->num_backend_fetching < mdcache->dir_prefetch_backend_max) {
 	auth_pin(this);
 	state_set(CDir::STATE_FETCHING);
 	state_set(CDir::STATE_BACKEND_FETCH);

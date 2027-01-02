@@ -148,10 +148,13 @@ public:
   void finish_head_waiters();
 
   LogSegment::seq_t submit_entry(LogEvent *e, MDSLogContextBase* c = 0) {
-    std::lock_guard l(submit_mutex);
+    std::unique_lock l(submit_mutex);
     auto seq = _submit_entry(e, c);
     _segment_upkeep();
-    submit_cond.notify_all();
+    l.unlock();
+    /* only the submit thread waits on submit_cond; wake it without
+     * submit_mutex held so it does not block on the mutex right away */
+    submit_cond.notify_one();
     return seq;
   }
 
@@ -256,9 +259,13 @@ protected:
 
   void set_safe_pos(uint64_t pos)
   {
-    std::lock_guard l(submit_mutex);
-    ceph_assert(pos >= safe_pos);
-    safe_pos = pos;
+    // Called for every journaled event by the MDS finisher, a single
+    // thread (the Journaler completes a waiter in the caller only once it
+    // is shutting down, after the submit thread is gone).  Keep it
+    // off submit_mutex: that is a fair mutex which the dispatch threads
+    // take under mds_lock, so they would queue behind it.
+    ceph_assert(pos >= safe_pos.load());
+    safe_pos.store(pos);
   }
 
   void _submit_thread();
@@ -281,10 +288,14 @@ protected:
   // Log position which is persistent *and* for which
   // submit_entry wait_for_safe callbacks have already
   // been called.
-  uint64_t safe_pos = 0;
+  std::atomic<uint64_t> safe_pos = 0; // written by set_safe_pos() without submit_mutex
 
   inodeno_t ino;
   Journaler *journaler = nullptr;
+  // journaler->get_layout_period(), cached by _segment_upkeep() for the
+  // Journaler it was read from; reset wherever that Journaler is deleted
+  uint64_t layout_period = 0;
+  Journaler *layout_period_journaler = nullptr;
 
   PerfCounters *logger = nullptr;
 
@@ -300,6 +311,7 @@ protected:
   uint64_t expired_events = 0;
 
   int64_t mdsmap_up_features = 0;
+  epoch_t mdsmap_up_features_epoch = (epoch_t)-1; // none computed yet
   std::map<uint64_t,std::list<PendingEvent> > pending_events; // log segment -> event list
   ceph::fair_mutex submit_mutex{"MDLog::submit_mutex"};
   std::condition_variable_any submit_cond;
@@ -358,7 +370,7 @@ private:
   int64_t max_events;
   uint64_t max_segments;
   uint64_t minor_segments_per_major_segment;
-  bool pause;
+  std::atomic<bool> pause = false; // read by the submit thread without submit_mutex
   bool skip_corrupt_events;
   bool skip_unbounded_events;
 
