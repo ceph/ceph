@@ -306,6 +306,10 @@ add_executable(unittest_rgw_throttle test_rgw_throttle.cc)
 add_ceph_unittest(unittest_rgw_throttle)
 target_link_libraries(unittest_rgw_throttle ${rgw_libs} ${UNITTEST_LIBS})
 
+add_executable(unittest_rgw_defer_to_bucket_acls test_rgw_defer_to_bucket_acls.cc)
+add_ceph_unittest(unittest_rgw_defer_to_bucket_acls)
+target_link_libraries(unittest_rgw_defer_to_bucket_acls ${rgw_libs} ${UNITTEST_LIBS})
+
 if(WITH_RADOSGW_RADOS)
 add_executable(unittest_rgw_iam_policy test_rgw_iam_policy.cc)
 add_ceph_unittest(unittest_rgw_iam_policy)
