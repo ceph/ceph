@@ -6,6 +6,19 @@ import pytest
 import json
 
 
+class TestLvTagIsEncrypted:
+    def test_missing_tag_uses_fallback(self):
+        assert encryption.lv_tag_is_encrypted({}, True) is True
+        assert encryption.lv_tag_is_encrypted({}, False) is False
+
+    def test_explicit_zero_stays_cleartext(self):
+        assert encryption.lv_tag_is_encrypted({'ceph.encrypted': '0'}, True) is False
+
+    def test_explicit_one_opens_luks(self):
+        assert encryption.lv_tag_is_encrypted({'ceph.encrypted': '1'}, False) is True
+        assert encryption.lv_tag_is_encrypted({'ceph.encrypted': 1}, False) is True
+
+
 class TestNoWorkqueue:
     def setup_method(self):
         encryption.conf.dmcrypt_no_workqueue = None
