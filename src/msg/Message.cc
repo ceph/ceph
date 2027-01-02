@@ -175,6 +175,7 @@
 
 #include "messages/MExportCaps.h"
 #include "messages/MExportCapsAck.h"
+#include "messages/MExportCapsCancel.h"
 #include "messages/MGatherCaps.h"
 
 
@@ -855,6 +856,9 @@ Message *decode_message(CephContext *cct,
     break;
   case MSG_MDS_EXPORTCAPSACK:
     m = make_message<MExportCapsAck>();
+    break;
+  case MSG_MDS_EXPORTCAPSCANCEL:
+    m = make_message<MExportCapsCancel>();
     break;
   case MSG_MDS_GATHERCAPS:
     m = make_message<MGatherCaps>();

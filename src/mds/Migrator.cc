@@ -42,6 +42,7 @@
 #include "messages/MClientCaps.h"
 #include "messages/MExportCaps.h"
 #include "messages/MExportCapsAck.h"
+#include "messages/MExportCapsCancel.h"
 #include "messages/MExportDir.h"
 #include "messages/MExportDirAck.h"
 #include "messages/MExportDirCancel.h"
@@ -217,6 +218,9 @@ void Migrator::dispatch(const cref_t<Message> &m)
     break;
   case MSG_MDS_EXPORTCAPSACK:
     handle_export_caps_ack(ref_cast<MExportCapsAck>(m));
+    break;
+  case MSG_MDS_EXPORTCAPSCANCEL:
+    handle_export_caps_cancel(ref_cast<MExportCapsCancel>(m));
     break;
   case MSG_MDS_GATHERCAPS:
     handle_gather_caps(ref_cast<MGatherCaps>(m));
@@ -1802,6 +1806,22 @@ void Migrator::encode_export_inode_caps(CInode *in, bool auth_cap, bufferlist& b
   // encode caps
   map<client_t,Capability::Export> cap_map;
   in->export_client_caps(cap_map);
+
+  // Skip clients whose sessions are already gone/closing.  Force-opening
+  // them on the importer would create unreachable ghost sessions.
+  for (auto p = cap_map.begin(); p != cap_map.end(); ) {
+    Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(p->first.v));
+    if (!session || !(session->is_open() || session->is_stale())) {
+      dout(10) << "encode_export_inode_caps skipping client." << p->first
+	       << " (session "
+	       << (session ? session->get_state_name() : "missing") << ")"
+	       << dendl;
+      p = cap_map.erase(p);
+    } else {
+      ++p;
+    }
+  }
+
   encode(cap_map, bl);
   if (auth_cap) {
     encode(in->get_mds_caps_wanted(), bl);
@@ -1811,10 +1831,11 @@ void Migrator::encode_export_inode_caps(CInode *in, bool auth_cap, bufferlist& b
   }
 
   // make note of clients named by exported capabilities
-  for (const auto &p : in->get_client_caps()) {
+  for (const auto &p : cap_map) {
     if (exported_client_map.count(p.first))
       continue;
-    Session *session =  mds->sessionmap.get_session(entity_name_t::CLIENT(p.first.v));
+    Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(p.first.v));
+    ceph_assert(session);
     exported_client_map[p.first] = session->info.inst;
     exported_client_metadata_map[p.first] = session->info.client_metadata;
   }
@@ -1829,22 +1850,60 @@ void Migrator::finish_export_inode_caps(CInode *in, mds_rank_t peer,
   in->state_clear(CInode::STATE_EXPORTINGCAPS);
   in->put(CInode::PIN_EXPORTINGCAPS);
 
-  // tell (all) clients about migrating caps.. 
+  std::set<client_t> notified;
+  std::set<client_t> gone;
+
+  // tell (all) clients about migrating caps..
   for (const auto &p : in->get_client_caps()) {
+    auto q = peer_imported.find(p.first);
+    if (q == peer_imported.end()) {
+      // Cap was not imported (filtered at encode time)
+      continue;
+    }
+    if (q->second.cap_id == 0) {
+      // Importer had no session for this client
+      continue;
+    }
+
+    Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(p.first.v));
+    if (!session || session->is_closed() || session->is_closing() ||
+	session->is_killing()) {
+      dout(7) << "client." << p.first
+	      << " gone before CAP_OP_EXPORT on " << *in << dendl;
+      gone.insert(p.first);
+      continue;
+    }
+
     const Capability *cap = &p.second;
     dout(7) << p.first
 	    << " exported caps on " << *in << dendl;
     auto m = make_message<MClientCaps>(CEPH_CAP_OP_EXPORT, in->ino(), 0,
 				       cap->get_cap_id(), cap->get_mseq(),
 				       mds->get_osd_epoch_barrier());
-    map<client_t,Capability::Import>::iterator q = peer_imported.find(p.first);
-    ceph_assert(q != peer_imported.end());
     m->set_cap_peer(q->second.cap_id, q->second.issue_seq, q->second.mseq,
-		    (q->second.cap_id > 0 ? peer : -1), 0);
+		    peer, 0);
     mds->send_message_client_counted(m, p.first);
+    notified.insert(p.first);
   }
+
+  // Clients the importer force-opened but we can no longer notify (e.g.
+  // session closed and local caps already dropped) must be cleaned up
+  // on the importer to avoid ghost sessions / MDS_CLIENT_LATE_RELEASE.
+  for (const auto &q : peer_imported) {
+    if (q.second.cap_id > 0 && !notified.count(q.first))
+      gone.insert(q.first);
+  }
+
   in->clear_client_caps_after_export();
   mds->locker->eval(in, CEPH_CAP_LOCKS);
+
+  if (!gone.empty() && peer >= 0) {
+    dout(7) << "notifying mds." << peer << " that " << gone.size()
+	    << " client(s) could not be told about export of " << *in << dendl;
+    auto m = make_message<MExportCapsCancel>(in->ino());
+    m->clients = std::move(gone);
+    mds->send_message_mds(m, peer);
+  }
 }
 
 void Migrator::finish_export_inode(CInode *in, mds_rank_t peer,
@@ -3806,6 +3865,47 @@ void Migrator::export_caps(CInode *in)
   encode_export_inode_caps(in, false, ex->cap_bl, ex->client_map, ex->client_metadata_map);
 
   mds->send_message_mds(ex, dest);
+}
+
+void Migrator::handle_export_caps_cancel(const cref_t<MExportCapsCancel> &m)
+{
+  dout(10) << *m << " from " << m->get_source() << dendl;
+
+  CInode *in = mdcache->get_inode(m->ino);
+  map<client_t,pair<Session*,uint64_t>> to_close;
+
+  for (client_t client : m->clients) {
+    Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(client.v));
+
+    // Drop imported caps without waiting for a client revoke.  This is what
+    // prevents MDS_CLIENT_LATE_RELEASE on ghost sessions.
+    if (in) {
+      Capability *cap = in->get_client_cap(client);
+      if (cap) {
+	dout(10) << "dropping imported caps for client." << client
+		 << " on " << *in << dendl;
+	mds->locker->remove_client_cap(in, cap, true);
+      }
+    }
+
+    if (!session)
+      continue;
+
+    // Close unused force-opened sessions that the client never attached to.
+    // Skip while still importing; import_finish/abort will release the pin.
+    if (!session->client_opened &&
+	!session->get_connection() &&
+	!session->is_importing() &&
+	(session->is_open() || session->is_stale() || session->is_opening())) {
+      dout(10) << "closing ghost session for client." << client
+	       << " " << session->info.inst << dendl;
+      session->preopen_out_queue.clear();
+      to_close[client] = make_pair(session, session->get_state_seq());
+    }
+  }
+
+  if (!to_close.empty())
+    mds->server->close_forced_opened_sessions(to_close);
 }
 
 void Migrator::handle_export_caps_ack(const cref_t<MExportCapsAck> &ack)
