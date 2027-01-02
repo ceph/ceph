@@ -1557,10 +1557,17 @@ int DaosAtomicWriter::complete(
   if (info.obj_lock_enabled() && info.obj_lock.has_rule()) {
     auto iter = attrs.find(RGW_ATTR_OBJECT_RETENTION);
     if (iter == attrs.end()) {
-      real_time lock_until_date =
-          info.obj_lock.get_lock_until_date(ent.meta.mtime);
+      auto lock_until_date = info.obj_lock.get_lock_until_date(ent.meta.mtime);
+      if (!lock_until_date) {
+        ldpp_dout(dpp, 0) << "ERROR: the bucket's object lock rule has a "
+                             "retention period that cannot be represented; "
+                             "refusing to write an object that could not be "
+                             "locked"
+                          << dendl;
+        return -ERR_INVALID_RETENTION_PERIOD;
+      }
       string mode = info.obj_lock.get_mode();
-      RGWObjectRetention obj_retention(mode, lock_until_date);
+      RGWObjectRetention obj_retention(mode, *lock_until_date);
       bufferlist retention_bl;
       obj_retention.encode(retention_bl);
       attrs[RGW_ATTR_OBJECT_RETENTION] = retention_bl;
