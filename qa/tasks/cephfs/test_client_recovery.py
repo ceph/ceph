@@ -130,6 +130,40 @@ class TestClientRecovery(CephFSTestCase):
         self.mount_a.create_destroy()
         self.mount_b.create_destroy()
 
+    def test_reconnect_cap_of_missing_inode(self):
+        """
+        That a client drops a cap whose inode the MDS cannot find after a
+        failover.
+        """
+        if not isinstance(self.mount_a, FuseMount):
+            self.skipTest("Requires FUSE client to inspect its cache")
+
+        self.mount_a.run_shell(["mkdir", "dir"])
+        self.mount_a.open_background("dir/file")
+        ino = self.mount_a.path_to_ino("dir/file")
+        dir_ino = self.mount_a.path_to_ino("dir")
+
+        def caps_held():
+            for i in self.mount_a.admin_socket(['dump_cache'])['cache']:
+                if 'caps' in i and int(i['ino'], 16) == ino:
+                    return len(i['caps'])
+            return 0
+
+        self.assertGreater(caps_held(), 0)
+
+        # write the dentry and the backtrace, then remove both, so that the
+        # next MDS cannot open the inode
+        self.fs.mds_asok(['flush', 'journal'])
+        self.fs.radosm(["rmomapkey", "{0:x}.00000000".format(dir_ino), "file_head"])
+        self.fs.rados(["rmxattr", "{0:x}.00000000".format(ino), "parent"],
+                      pool=self.fs.get_data_pool_name())
+
+        self.fs.rank_fail()
+        self.fs.wait_for_state('up:active', timeout=MDS_RESTART_GRACE)
+
+        self.wait_until_true(lambda: caps_held() == 0, timeout=30)
+        self.mount_a.kill_background()
+
     def _session_num_caps(self, client_id):
         ls_data = self.fs.mds_asok(['session', 'ls'])
         return int(self._session_by_id(ls_data).get(client_id, {'num_caps': None})['num_caps'])
