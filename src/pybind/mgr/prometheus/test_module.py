@@ -2,9 +2,87 @@ from typing import Dict
 from unittest import TestCase, mock
 import errno
 
+import cherrypy
 from prometheus.module import Metric, LabelValues, Number, HealthHistory, ThreadSafeLRUCacheDict, Module
 import json
 import threading
+
+
+class MetricCacheTest(TestCase):
+    def setUp(self):
+        with mock.patch('prometheus.module._global_instance'):
+            self.module = Module('prometheus', 0, 0)
+        self.module.collect_cache = 'previous'
+        self.module.scrape_interval = 15
+        self.module.have_mon_connection = mock.Mock(return_value=True)
+
+    def assert_unavailable(self):
+        with self.assertRaises(cherrypy.HTTPError) as error:
+            self.module._get_metrics()
+        self.assertEqual(error.exception.status, 503)
+
+    def test_empty_cache(self):
+        self.module.collect_cache = None
+        self.module.stale_cache_strategy = 'return'
+        self.assert_unavailable()
+
+    def test_cache_disabled(self):
+        self.module.cache = False
+        self.module.collect = mock.Mock(return_value='live')
+        self.assertEqual(self.module._get_metrics(), 'live')
+
+    @mock.patch('prometheus.module.time')
+    def test_stalled_collection(self, clock):
+        started = threading.Event()
+        release = threading.Event()
+
+        def collect():
+            started.set()
+            release.wait(timeout=10)
+            return 'new'
+
+        clock.monotonic.return_value = 100
+        self.module.collect = collect
+        thread = self.module.metrics_thread
+        thread.start()
+        try:
+            self.assertTrue(started.wait(timeout=10))
+            clock.monotonic.return_value = 114
+            self.assertEqual(self.module._get_metrics(), 'previous')
+            clock.monotonic.return_value = 116
+            self.assert_unavailable()
+            self.module.stale_cache_strategy = 'return'
+            self.assertEqual(self.module._get_metrics(), 'previous')
+        finally:
+            thread.stop()
+            release.set()
+            thread.join()
+
+        # Finishing a slow collection still leaves a stale cache.
+        self.module.stale_cache_strategy = 'fail'
+        self.assert_unavailable()
+
+    @mock.patch('prometheus.module.time')
+    def test_cache_recovers_after_missed_refresh(self, clock):
+        thread = self.module.metrics_thread
+        clock.monotonic.return_value = 100
+        self.module.collect = mock.Mock(return_value='new')
+
+        def have_mon_connection():
+            if clock.monotonic.return_value == 100:
+                return False
+            # Starting a retry must not make the old data fresh again.
+            self.assert_unavailable()
+            thread.stop()
+            return True
+
+        def wait(interval):
+            clock.monotonic.return_value += interval
+
+        self.module.have_mon_connection = have_mon_connection
+        with mock.patch.object(thread.event, 'wait', side_effect=wait):
+            thread.collect()
+        self.assertEqual(self.module._get_metrics(), 'new')
 
 
 class MetricGroupTest(TestCase):

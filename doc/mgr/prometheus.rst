@@ -202,8 +202,9 @@ significant.  Without the cache, the Prometheus manager module could, especially
 in conjunction with multiple Prometheus instances, overload the manager and lead
 to unresponsive or crashing Ceph Manager instances.  Hence, the cache is enabled
 by default.  This means that there is a possibility that the cache becomes
-stale.  The cache is considered stale when the time to fetch the metrics from
-Ceph exceeds the configured :confval:`mgr/prometheus/scrape_interval`.
+stale.  The cache is stale if the last collection took at least one
+:confval:`mgr/prometheus/scrape_interval` or if a refresh has been pending
+for that long. Retrying a failed refresh does not reset this timer.
 
 If that is the case, **a warning will be logged** and the module will either
 respond with a 503 HTTP status code (service unavailable) or
