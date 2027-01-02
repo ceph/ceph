@@ -2145,6 +2145,41 @@ TEST_F(CrushWrapperTest, rule_placement_of_other_rules) {
   }
 }
 
+TEST_F(CrushWrapperTest, do_rule_zero_maxout) {
+  std::unique_ptr<CrushWrapper> c(new CrushWrapper);
+  const int OSD_TYPE = 0;
+  const int HOST_TYPE = 1;
+  const int ROOT_TYPE = 2;
+  c->set_type_name(OSD_TYPE, "osd");
+  c->set_type_name(HOST_TYPE, "host");
+  c->set_type_name(ROOT_TYPE, "root");
+
+  int rootno;
+  ASSERT_EQ(0, c->add_bucket(0, CRUSH_BUCKET_STRAW2, CRUSH_HASH_DEFAULT,
+			     ROOT_TYPE, 0, nullptr, nullptr, &rootno));
+  ASSERT_EQ(0, c->set_item_name(rootno, "root0"));
+
+  map<string, string> loc;
+  loc["root"] = "root0";
+  loc["host"] = "host0";
+  ASSERT_EQ(0, c->insert_item(cct, 0, 1.0, "osd.0", loc));
+
+  const int rule = c->add_rule(0, 3, CRUSH_RULE_TYPE_REPLICATED);
+  ASSERT_EQ(0, rule);
+  ASSERT_EQ(0, c->set_rule_step_take(rule, 0, rootno));
+  ASSERT_EQ(0, c->set_rule_step_choose_leaf_firstn(rule, 1, 0, OSD_TYPE));
+  ASSERT_EQ(0, c->set_rule_step_emit(rule, 2));
+  c->finalize();
+
+  vector<__u32> weight(c->get_max_devices(), 0x10000);
+
+  for (int maxout : {0, -1}) {
+    vector<int> out{42};
+    c->do_rule(rule, 0, out, maxout, weight, 0);
+    EXPECT_TRUE(out.empty()) << "maxout=" << maxout;
+  }
+}
+
 // Local Variables:
 // compile-command: "cd ../../../build ; make -j4 unittest_crush_wrapper && valgrind --tool=memcheck bin/unittest_crush_wrapper"
 // End:
