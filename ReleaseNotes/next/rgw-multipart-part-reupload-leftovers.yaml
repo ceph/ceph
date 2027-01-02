@@ -1,0 +1,19 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Completing or aborting a multipart upload no longer leaves data in
+          the data pool when a part was uploaded again with less data. Bucket
+          stats and quota did not count that data. See
+          [issue 85486](https://tracker.ceph.com/issues/85486).
+        - |
+          Aborting a multipart upload now removes a part uploaded with an empty
+          body and the earlier uploads of that part. Bucket stats and quota
+          counted them, and deleting the bucket left them in the data pool. See
+          [issue 85486](https://tracker.ceph.com/issues/85486).
+        - |
+          The upgrade does not remove the objects that earlier multipart
+          uploads with re-uploaded or empty parts left in the data pool. The
+          `rgw-orphan-list` tool lists them. See
+          [Orphan List and Associated Tooling](https://docs.ceph.com/en/latest/radosgw/orphans/).
