@@ -14,6 +14,7 @@ import { HardwareService } from '~/app/shared/api/hardware.service';
 import { HealthService } from '~/app/shared/api/health.service';
 import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
 import { HardwareNameMapping } from '~/app/shared/enum/hardware.enum';
+import { HealthCardVM } from '~/app/shared/models/overview';
 import { PrometheusAlertService } from '~/app/shared/services/prometheus-alert.service';
 
 const MOCK_HW_SUMMARY = {
@@ -101,6 +102,33 @@ describe('OverviewHealthCardComponent', () => {
 
   it('should create', () => {
     expect(component).toBeTruthy();
+  });
+
+  describe('systems tab', () => {
+    const DEGRADED = 'Some cluster components are degraded and may require attention.';
+    const HEALTHY = 'All cluster components are operating normally.';
+
+    const renderSystemsTab = (overallSystemSev: string): string => {
+      fixture.componentRef.setInput('vm', { overallSystemSev } as HealthCardVM);
+      component.toggleSection('system');
+      fixture.detectChanges();
+      return fixture.nativeElement.querySelector('.overview-health-card-tab-content').textContent;
+    };
+
+    it('should report normal operation when the system severity is ok', () => {
+      const text = renderSystemsTab('success');
+      expect(text).toContain(HEALTHY);
+      expect(text).not.toContain(DEGRADED);
+    });
+
+    it.each(['warningAltFilled', 'error'])(
+      'should report degraded components when the system severity is %s',
+      (severity) => {
+        const text = renderSystemsTab(severity);
+        expect(text).toContain(DEGRADED);
+        expect(text).not.toContain(HEALTHY);
+      }
+    );
   });
 
   describe('hardware data', () => {
