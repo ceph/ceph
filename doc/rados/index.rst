@@ -29,27 +29,31 @@ object replicas or shards in its pools (three for the default pool size). See
    Man Pages <man/index>
    APIs <api/index>
 
-.. rubric:: Deploy and Configure the Cluster
+Deploy and Configure the Cluster
+================================
 
 - :ref:`Cephadm <cephadm>`: define and deploy a cluster, bootstrap a Monitor,
   and manage the cluster.
 - :doc:`Configuration <configuration/index>`: the settings of the cluster's
   daemons; a few are required, and most have default values.
 
-.. rubric:: Operate the Cluster
+Operate the Cluster
+===================
 
 - :ref:`Cluster Operations <rados-operations>`: start and stop daemons, check
   health and monitor the cluster, manage users, :term:`pools <Pools>`,
   :term:`placement groups <Placement Groups (PGs)>`, and :term:`CRUSH`, and
   add or remove OSDs and Monitors.
 
-.. rubric:: Troubleshoot the Cluster
+Troubleshoot the Cluster
+========================
 
 - :ref:`Troubleshooting <rados_troubleshooting>`: change logging and
   debugging levels, troubleshoot Monitors, OSDs, and placement groups, profile
   memory and CPU use, and ask the Ceph community for help.
 
-.. rubric:: Build Applications on the Cluster
+Build Applications on the Cluster
+=================================
 
 Most Ceph deployments use :ref:`Ceph Block Devices <ceph_block_device>`,
 :ref:`Ceph Object Storage <object-gateway>`, or the
@@ -59,19 +63,22 @@ Ceph Storage Cluster directly:
 - :doc:`APIs <api/index>`: ``librados`` for C, C++, and Python,
   ``libcephsqlite`` for SQLite, and the object class SDK.
 
-.. rubric:: Look Up
+Look Up
+========
 
 - :doc:`Man Pages <man/index>`: ``ceph``, ``rados``, ``ceph-osd``,
   ``ceph-mon``, ``ceph-volume``, ``crushtool``, ``monmaptool``,
   ``osdmaptool``, and the other cluster commands.
 
-.. rubric:: Next Steps
+Next Steps
+==========
 
 - Monitor and manage the cluster with :ref:`Ceph Manager modules
   <ceph-manager-daemon>`, the :ref:`Dashboard <mgr-dashboard>`, and the
   :ref:`monitoring stack <monitoring>`.
 
-.. rubric:: Additional Resources
+Additional Resources
+====================
 
 - :ref:`The Ceph Storage Cluster <arch-ceph-storage-cluster>`: which daemons
   the cluster consists of, and how it stores data as objects.
