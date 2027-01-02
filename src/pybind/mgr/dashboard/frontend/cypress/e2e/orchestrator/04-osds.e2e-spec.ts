@@ -17,7 +17,6 @@ describe('OSDs page', () => {
   describe('when Orchestrator is available', () => {
     it('should create and delete OSDs', () => {
       osds.getTableCount('total').as('initOSDCount');
-      osds.navigateTo('create');
       osds.create('hdd');
 
       cy.get('@newOSDCount').then((newCount) => {

@@ -17,7 +17,6 @@ import { InventoryDevice } from '~/app/ceph/cluster/inventory/inventory-devices/
 import { HostService } from '~/app/shared/api/host.service';
 import { OrchestratorService } from '~/app/shared/api/orchestrator.service';
 import { OsdService } from '~/app/shared/api/osd.service';
-import { FormButtonPanelComponent } from '~/app/shared/components/form-button-panel/form-button-panel.component';
 import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
 import { Icons } from '~/app/shared/enum/icons.enum';
 import { CdForm } from '~/app/shared/forms/cd-form';
@@ -81,9 +80,6 @@ export class OsdFormComponent extends CdForm implements OnInit, OnDestroy {
 
   @ViewChild('dbDeviceSelectionGroups')
   dbDeviceSelectionGroups!: OsdDevicesSelectionGroupsComponent;
-
-  @ViewChild('previewButtonPanel')
-  previewButtonPanel!: FormButtonPanelComponent;
 
   @Input()
   hideTitle = false;
@@ -554,7 +550,6 @@ export class OsdFormComponent extends CdForm implements OnInit, OnDestroy {
       //   this.navigateAfterCreate();
       // });
       // this.isSubmitLoading = false;
-      // this.previewButtonPanel.submitButton.loading = false;
 
       // let driveGroups = [this.driveGroup.spec];
 
