@@ -14,6 +14,7 @@
  */
 #include "test/librbd/test_fixture.h"
 #include "test/librbd/test_support.h"
+#include "cls/rbd/cls_rbd_client.h"
 #include "librbd/ExclusiveLock.h"
 #include "librbd/ImageState.h"
 #include "librbd/ImageWatcher.h"
@@ -1105,6 +1106,47 @@ TEST_F(TestMirroring, PeerDirection) {
   expected_peers = {
     {uuid, RBD_MIRROR_PEER_DIRECTION_RX, "siteA", "", "client.admin", 0}};
   ASSERT_EQ(expected_peers, peers);
+
+  ASSERT_EQ(0, m_rbd.mirror_peer_site_remove(m_ioctx, uuid));
+}
+
+TEST_F(TestMirroring, PeerSiteListC) {
+  ASSERT_EQ(0, m_rbd.mirror_mode_set(m_ioctx, RBD_MIRROR_MODE_POOL));
+
+  std::string uuid;
+  ASSERT_EQ(0, m_rbd.mirror_peer_site_add(m_ioctx, &uuid,
+                                          RBD_MIRROR_PEER_DIRECTION_RX_TX,
+                                          "siteA", "client.admin"));
+  // a ping from the remote rbd-mirror daemon records when the peer was
+  // last seen
+  ASSERT_EQ(0, librbd::cls_client::mirror_peer_ping(&m_ioctx, "siteA",
+                                                    "mirror uuid"));
+
+  std::vector<librbd::mirror_peer_site_t> expected_peers;
+  ASSERT_EQ(0, m_rbd.mirror_peer_site_list(m_ioctx, &expected_peers));
+  ASSERT_EQ(1U, expected_peers.size());
+  ASSERT_LT(0, expected_peers[0].last_seen);
+
+  rados_ioctx_t ioctx;
+  ASSERT_EQ(0, rados_ioctx_create(_cluster, _pool_name.c_str(), &ioctx));
+  BOOST_SCOPE_EXIT(ioctx) {
+    rados_ioctx_destroy(ioctx);
+  } BOOST_SCOPE_EXIT_END;
+
+  // fill the output with garbage so that a field the C API leaves unset
+  // does not happen to match
+  rbd_mirror_peer_site_t peers[2];
+  memset(peers, 0xa5, sizeof(peers));
+  int max_peers = 2;
+  ASSERT_EQ(0, rbd_mirror_peer_site_list(ioctx, peers, &max_peers));
+  ASSERT_EQ(1, max_peers);
+  ASSERT_EQ(expected_peers[0].uuid, peers[0].uuid);
+  ASSERT_EQ(expected_peers[0].direction, peers[0].direction);
+  ASSERT_EQ(expected_peers[0].site_name, peers[0].site_name);
+  ASSERT_EQ(expected_peers[0].mirror_uuid, peers[0].mirror_uuid);
+  ASSERT_EQ(expected_peers[0].client_name, peers[0].client_name);
+  ASSERT_EQ(expected_peers[0].last_seen, peers[0].last_seen);
+  rbd_mirror_peer_site_list_cleanup(peers, max_peers);
 
   ASSERT_EQ(0, m_rbd.mirror_peer_site_remove(m_ioctx, uuid));
 }
