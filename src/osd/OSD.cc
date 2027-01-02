@@ -8370,12 +8370,22 @@ struct C_OnMapCommit : public Context {
 void OSD::osdmap_subscribe(version_t epoch, bool force_request)
 {
   std::lock_guard l(osdmap_subscribe_lock);
-  if (latest_subscribed_epoch >= epoch && !force_request)
-    return;
+  auto start = monc->get_start("osdmap");
+  if (!force_request) {
+    if (epoch <= get_osdmap_epoch())
+      return;
+    // The Objecter shares this subscription and can replace our request:
+    // trust latest_subscribed_epoch only while a covering one is pending.
+    if (latest_subscribed_epoch >= epoch && start && start <= epoch)
+      return;
+  }
 
   latest_subscribed_epoch = std::max<uint64_t>(epoch, latest_subscribed_epoch);
 
-  if (monc->sub_want_increment("osdmap", epoch, CEPH_SUBSCRIBE_ONETIME) ||
+  // A later start (the Objecter's) would skip the maps we need: lower it.
+  if ((start > epoch ?
+       monc->sub_want("osdmap", epoch, CEPH_SUBSCRIBE_ONETIME) :
+       monc->sub_want_increment("osdmap", epoch, CEPH_SUBSCRIBE_ONETIME)) ||
       force_request) {
     monc->renew_subs();
   }
