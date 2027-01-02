@@ -1083,6 +1083,9 @@ void CDir::split(int bits, std::vector<CDir*>* subs, MDSContext::vec& waiters, b
     f->pop_auth_subtree_nested = pop_auth_subtree_nested;
     f->pop_auth_subtree_nested.scale(fac);
 
+    // a readdir walking us goes on in the subfrags
+    f->readdir_stamp = readdir_stamp;
+
     dout(10) << " subfrag " << fg << " " << *f << dendl;
     subfrags[n++] = f;
     subs->push_back(f);
@@ -1197,6 +1200,9 @@ void CDir::merge(const std::vector<CDir*>& subs, MDSContext::vec& waiters, bool 
 
     // merge state
     state_set(dir->get_state() & MASK_STATE_FRAGMENT_KEPT);
+
+    // a readdir walking any of the subfrags goes on in us
+    readdir_stamp = std::max(readdir_stamp, dir->readdir_stamp);
 
     dir->finish_old_fragment(waiters, replay);
     inode->close_dirfrag(dir->get_frag());
@@ -1753,7 +1759,11 @@ public:
     if (omap.empty()) {
       omap.swap(omap_more);
     } else {
-      omap.insert(omap_more.begin(), omap_more.end());
+      // Splice the nodes over rather than copying every key and value: the
+      // whole frag is held here until it is decoded, and a copy would hold
+      // each batch twice until omap_more is destroyed.
+      omap.merge(omap_more);
+      omap_more.clear();
     }
     if (more) {
       dir->_omap_fetch_more(omap_version, hdrbl, omap, fin);
