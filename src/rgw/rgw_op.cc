@@ -10130,6 +10130,23 @@ void RGWPutObjRetention::pre_exec()
   rgw_bucket_object_pre_exec(s);
 }
 
+// A concurrent DeleteObject of the same version can remove it after the lock
+// request has read its attributes. The lock is then written to a version that
+// is being deleted, and the caller would be told it is protected. Look the
+// version up again after the write and report NoSuchKey if it is gone.
+static int verify_version_exists_after_lock(const DoutPrefixProvider* dpp,
+                                            rgw::sal::Object* obj,
+                                            optional_yield y)
+{
+  obj->invalidate(); // don't answer from the state cached before the write
+  int r = obj->get_obj_attrs(y, dpp);
+  if (r == -ENOENT) {
+    ldpp_dout(dpp, 5) << "object " << obj << " was removed while its lock was"
+        " being updated" << dendl;
+  }
+  return r;
+}
+
 void RGWPutObjRetention::execute(optional_yield y)
 {
   if (!s->bucket->get_info().obj_lock_enabled()) {
@@ -10225,6 +10242,9 @@ void RGWPutObjRetention::execute(optional_yield y)
   }
 
   op_ret = s->object->modify_obj_attrs(RGW_ATTR_OBJECT_RETENTION, bl, s->yield, this);
+  if (op_ret == 0) {
+    op_ret = verify_version_exists_after_lock(this, s->object.get(), y);
+  }
 
   return;
 }
@@ -10350,6 +10370,9 @@ void RGWPutObjLegalHold::execute(optional_yield y) {
   obj_legal_hold.encode(bl);
   //if instance is empty, we should modify the latest object
   op_ret = s->object->modify_obj_attrs(RGW_ATTR_OBJECT_LEGAL_HOLD, bl, s->yield, this);
+  if (op_ret == 0) {
+    op_ret = verify_version_exists_after_lock(this, s->object.get(), y);
+  }
   return;
 }
 
