@@ -264,6 +264,14 @@ add_executable(unittest_pg_transaction
 add_ceph_unittest(unittest_pg_transaction)
 target_link_libraries(unittest_pg_transaction osd global ${BLKID_LIBRARIES})
 
+# unittest_pg_ops
+add_executable(unittest_pg_ops
+  test_pg_ops.cc
+  $<TARGET_OBJECTS:unit-main>
+)
+add_ceph_unittest(unittest_pg_ops)
+target_link_libraries(unittest_pg_ops osd os global ${CMAKE_DL_LIBS} mon ${BLKID_LIBRARIES})
+
 # unittest ECTransaction (Legacy)
 add_executable(unittest_ec_transaction_l
   test_ec_transaction_l.cc
@@ -317,6 +325,7 @@ set(OSD_UNITTESTS
   unittest_osdscrub
   unittest_object_tracker
   unittest_peeringstate
+  unittest_pg_ops
   unittest_pg_transaction
   unittest_pglog
   unittest_scrubber_be

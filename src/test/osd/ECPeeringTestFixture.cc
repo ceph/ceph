@@ -218,6 +218,7 @@ eversion_t ECPeeringTestFixture::compute_submit_pg_committed_to() {
 }
 
 void ECPeeringTestFixture::on_primary_write_committed(const eversion_t& at_version) {
+  commit_order.push_back(at_version);
   if (!enable_log_trimming) {
     return;
   }
@@ -477,6 +478,62 @@ void ECPeeringTestFixture::inject_read_error_for_shard(const std::string& obj_na
   OsdTestFixture* osd_fixture = get_osd_fixture(shard);
   ceph_assert(osd_fixture != nullptr && osd_fixture->store != nullptr);
   osd_fixture->store->inject_read_error(ghoid, error_code);
+}
+
+void ECPeeringTestFixture::log_error_entry(const std::string& obj_name)
+{
+  const eversion_t version = get_next_version();
+  mempool::osd_pglog::list<pg_log_entry_t> entries;
+  entries.emplace_back(pg_log_entry_t::ERROR, make_test_object(obj_name),
+                       version, eversion_t(), 0, osd_reqid_t(), utime_t(),
+                       -ENOENT);
+
+  get_primary_backend()->call_write_ordered([this, entries, version] {
+    TestPG* primary = get_primary_test_pg();
+    PeeringState* ps = primary->get_peering_state();
+    const int primary_osd = primary->pg_whoami.osd;
+    const eversion_t trim_to = ps->get_pg_trim_to();
+    const eversion_t pg_committed_to = ps->get_pg_committed_to();
+
+    auto waiting_on = std::make_shared<std::set<pg_shard_t>>(
+      ps->get_acting_recovery_backfill());
+    auto committed = [this, version, waiting_on](pg_shard_t shard) {
+      waiting_on->erase(shard);
+      if (waiting_on->empty()) {
+        on_primary_write_committed(version);
+      }
+    };
+
+    for (const pg_shard_t shard : ps->get_acting_recovery_backfill()) {
+      TestPG* pg = get_test_pg(shard.osd, spg_t(pgid, shard.shard));
+      auto append = [=, this] {
+        ObjectStore::Transaction t;
+        if (pg == primary) {
+          ps->merge_new_log_entries(entries, t, trim_to, pg_committed_to);
+        } else {
+          pg->get_peering_state()->append_log_entries_update_missing(
+            entries, t, trim_to, pg_committed_to);
+        }
+        t.register_on_commit(new LambdaContext([=, this](int) {
+          if (pg == primary) {
+            committed(shard);
+          } else {
+            event_loop->schedule_osd_message(
+              shard.osd, primary_osd, [=] { committed(shard); });
+          }
+        }));
+        pg->get_backend_listener()->queue_transaction(std::move(t));
+      };
+      if (pg == primary) {
+        event_loop->run_in_pg(primary_osd, primary, append);
+      } else {
+        event_loop->schedule_osd_message(
+          primary_osd, shard.osd, [=, this] {
+            event_loop->run_in_pg(shard.osd, pg, append);
+          });
+      }
+    }
+  });
 }
 
 PeeringState* ECPeeringTestFixture::get_child_peering_state(int shard) {
