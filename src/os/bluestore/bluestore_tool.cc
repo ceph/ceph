@@ -1068,7 +1068,7 @@ int main(int argc, char **argv)
 	    int rc = bl.write_fd(fd);
 	    if (rc < 0) {
 	      cerr << "write to " << path << " failed: "
-		   << cpp_strerror(r) << std::endl;
+		   << cpp_strerror(rc) << std::endl;
 	      exit(EXIT_FAILURE);
 	    }
 	    pos += r;
