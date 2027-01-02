@@ -66,6 +66,7 @@ public:
   void init() override;
   void on_shutdown() override;
   void on_restart() override;
+  void on_active() override;
   void update_from_paxos(bool *need_bootstrap) override;
 
   version_t get_trim_to() const override;
@@ -114,6 +115,9 @@ private:
        const NvmeGroupKey& group_key, const NvmeGwId &gw_id);
   void check_beacon_timeout(ceph::coarse_mono_clock::time_point now,
        bool &propose_pending);
+  void maybe_propose_osd_blocklist();
+  bool maybe_plug_paxos();
+  void maybe_unplug_paxos(bool plugged);
 };
 
 #endif /* MON_NVMEGWMONITOR_H_ */

@@ -123,6 +123,10 @@ using NvmeAnaNonceMap = std::map <NvmeAnaGrpId, NvmeNonceVector>;
 struct Blocklist_data{
   epoch_t osd_epoch;
   bool is_failover;
+  // Nonce addresses recorded at failover time, used to check the committed
+  // OSDMap. In memory only: empty after an election, when completion relies
+  // on osd_epoch, which is committed together with the blocklist.
+  entity_addrvec_t addrs;
   Blocklist_data() {
     osd_epoch = 0;
     is_failover = true;

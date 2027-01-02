@@ -12,6 +12,7 @@
  * Foundation.  See file COPYING.
  */
 
+#include <algorithm>
 #include <boost/tokenizer.hpp>
 #include "include/stringify.h"
 #include "NVMeofGwMon.h"
@@ -173,6 +174,11 @@ int NVMeofGwMap::cfg_delete_gw(
   {
     for (auto& [created_gw_id, state]: created_gws[group_key]) {
       if (created_gw_id == gw_id) {
+        if (!osdmon_writeable()) {
+	  dout(4) << "OSDMonitor not writeable, defer delete of GW "
+		  << gw_id << dendl;
+	  return -EAGAIN;
+	}
         if (state.availability == gw_availability_t::GW_AVAILABLE) {
 		   /*prevent failover because blocklisting right now cause IO errors */
 		   dout(4) << "Delete GW: set skip-failovers for group " << gw_id
@@ -278,7 +284,10 @@ int NVMeofGwMap::cfg_admin_state_change(const NvmeGwId &gw_id,
           if (delay > std::chrono::seconds(0)) {
             skip_failovers_for_group(group_key, delay);
           }
-          process_gw_map_gw_down(gw_id, group_key, propose_pending);
+          int down_rc = process_gw_map_gw_down(gw_id, group_key, propose_pending);
+          if (down_rc == -EAGAIN) {
+            return down_rc;
+          }
         }
         st.gw_admin_state = state;
         propose_pending = true;
@@ -775,15 +784,26 @@ int NVMeofGwMap::process_gw_map_gw_down(
   if (gw_state != gws_states.end()) {
     dout(10) << "GW down " << gw_id << dendl;
     auto& st = gw_state->second;
+    if ((st.availability == gw_availability_t::GW_AVAILABLE ||
+	 st.availability == gw_availability_t::GW_DELETING) &&
+	!osdmon_writeable()) {
+      dout(4) << "OSDMonitor not writeable, defer GW down for " << gw_id
+	      << dendl;
+      return -EAGAIN;
+    }
     st.set_unavailable_state();
     st.set_last_gw_down_ts();
     st.reset_beacon_sequence();
+    // Persist namespace nonces before subsystems are cleared. Deferred
+    // failover and leader failover still need these addresses to blocklist.
+    snapshot_gw_nonces(st);
     for (auto& state_itr: created_gws[group_key][gw_id].sm_state) {
       fsm_handle_gw_down(
 	gw_id, group_key, state_itr.second,
 	state_itr.first, propose_pending);
       state_itr.second = gw_states_per_group_t::GW_STANDBY_STATE;
     }
+    created_gws[group_key][gw_id].subsystems.clear();
     propose_pending = true; // map should reflect that gw becames Unavailable
     if (propose_pending) {
       validate_gw_map(group_key);
@@ -1063,6 +1083,11 @@ void NVMeofGwMap::set_failover_gw_for_ANA_group(
     return;
   }
   int rc = blocklist_gw(failed_gw_id, group_key, ANA_groupid, epoch, true);
+  if (rc == -EAGAIN) {
+    dout(4) << "defer failover of ANA group " << (int)ANA_groupid
+	    << " until OSDMonitor is writeable" << dendl;
+    return;
+  }
   if (rc) {
     //start failover even when nonces are empty !
     gw_state.active_state(ANA_groupid);
@@ -1071,6 +1096,7 @@ void NVMeofGwMap::set_failover_gw_for_ANA_group(
       gw_states_per_group_t::GW_WAIT_BLOCKLIST_CMPL;
     gw_state.blocklist_data[ANA_groupid].osd_epoch = epoch;
     gw_state.blocklist_data[ANA_groupid].is_failover = true;
+    gw_state.blocklist_data[ANA_groupid].addrs = last_blocklist_addrs;
     // start Failover preparation timer
     start_timer(gw_id, group_key, ANA_groupid, 30);
   }
@@ -1216,6 +1242,13 @@ void  NVMeofGwMap::find_failover_candidate(
     dout(4) << "gw " << gw_id << " skip-failovers is set " << dendl;
     return;
   }
+  entity_addrvec_t nonce_addrs;
+  if (collect_gw_nonce_addrs(gw_state->second, nonce_addrs) &&
+      !osdmon_writeable()) {
+    dout(4) << "defer failover candidate search for GW " << gw_id
+	    << " until OSDMonitor is writeable" << dendl;
+    return;
+  }
   // this GW may handle several ANA groups and  for each
   // of them need to found the candidate GW
   if ((gw_state->second.sm_state[grpid] ==
@@ -1268,7 +1301,7 @@ void NVMeofGwMap::fsm_handle_gw_alive(
   {
     int timer_val = get_timer(gw_id, group_key, grpid);
     NvmeGwMonState& gw_map = created_gws[group_key][gw_id];
-    if (gw_map.blocklist_data[grpid].osd_epoch <= last_osd_epoch) {
+    if (blocklist_complete(gw_map.blocklist_data[grpid], last_osd_epoch)) {
       dout(10) << "is-failover: " << gw_map.blocklist_data[grpid].is_failover
 	       << " osd epoch changed from "
 	       << gw_map.blocklist_data[grpid].osd_epoch
@@ -1538,28 +1571,6 @@ void NVMeofGwMap::fsm_handle_to_expired(
   }
 }
 
-struct CMonRequestProposal : public Context {
-  NVMeofGwMap *m;
-  entity_addrvec_t addr_vect;
-  utime_t expires;
-  CMonRequestProposal(
-    NVMeofGwMap *mon , entity_addrvec_t addr_vector, utime_t until)
-    : m(mon), addr_vect(addr_vector), expires (until)  {}
-  void finish(int r) {
-    dout(10) << "osdmon is  writable? "
-	     << m->mon->osdmon()->is_writeable() << dendl;
-    if (m->mon->osdmon()->is_writeable()) {
-      epoch_t epoch = m->mon->osdmon()->blocklist(addr_vect, expires);
-      dout(10) << "epoch " << epoch << dendl;
-      m->mon->nvmegwmon()->request_proposal(m->mon->osdmon());
-    } else {
-      m->mon->osdmon()->wait_for_writeable_ctx(
-	new CMonRequestProposal(m, addr_vect, expires)
-      );
-    }
-  }
-};
-
 void NVMeofGwMap::get_health_checks(health_check_map_t *checks) 
 {
   list<string> singleGatewayDetail;
@@ -1636,77 +1647,194 @@ void NVMeofGwMap::get_health_checks(health_check_map_t *checks)
   }
 }
 
+bool NVMeofGwMap::osdmon_writeable() const
+{
+  return mon && mon->osdmon()->is_writeable();
+}
+
+void NVMeofGwMap::snapshot_gw_nonces(NvmeGwMonState& gw_state) const
+{
+  for (const auto& sub: gw_state.subsystems) {
+    for (const auto& ns: sub.namespaces) {
+      auto& nonce_vec = gw_state.nonce_map[ns.anagrpid-1];
+      if (std::find(nonce_vec.begin(), nonce_vec.end(), ns.nonce) == nonce_vec.end())
+	nonce_vec.push_back(ns.nonce);
+    }
+  }
+}
+
+bool NVMeofGwMap::collect_gw_nonce_addrs(
+  const NvmeGwMonState& gw_state, entity_addrvec_t& addr_vect) const
+{
+  NvmeNonceVector nonces;
+  NvmeAnaNonceMap nonce_map;
+  for (const auto& sub: gw_state.subsystems) {
+    for (const auto& ns: sub.namespaces) {
+      auto& nonce_vec = nonce_map[ns.anagrpid-1];
+      if (std::find(nonce_vec.begin(), nonce_vec.end(), ns.nonce) == nonce_vec.end())
+	nonce_vec.push_back(ns.nonce);
+    }
+  }
+  if (nonce_map.empty()) {
+    nonce_map = gw_state.nonce_map;
+  }
+  for (const auto& state_itr: gw_state.sm_state) {
+    auto it = nonce_map.find(state_itr.first);
+    if (it != nonce_map.end()) {
+      nonces.insert(nonces.end(), it->second.begin(), it->second.end());
+    }
+  }
+  if (nonces.empty()) {
+    for (const auto& kv : gw_state.nonce_map) {
+      nonces.insert(nonces.end(), kv.second.begin(), kv.second.end());
+    }
+  }
+  if (nonces.empty()) {
+    return false;
+  }
+  std::string str = "[";
+  for (auto &it: nonces) {
+    if (str != "[") str += ",";
+    str += it;
+  }
+  str += "]";
+  bool success = addr_vect.parse(&str[0]);
+  dout(10) << str << " parse success " << success
+	   << " network vector: " << addr_vect
+	   << " " << addr_vect.size() << dendl;
+  return success && addr_vect.size() > 0;
+}
+
+bool NVMeofGwMap::gw_nonces_blocklisted(const NvmeGwMonState& gw_state) const
+{
+  if (!mon) {
+    return false;
+  }
+  entity_addrvec_t addr_vect;
+  if (!collect_gw_nonce_addrs(gw_state, addr_vect)) {
+    return false;
+  }
+  return mon->osdmon()->osdmap.is_blocklisted(addr_vect);
+}
+
+bool NVMeofGwMap::blocklist_complete(
+  const Blocklist_data& data, epoch_t last_osd_epoch) const
+{
+  if (!mon || data.osd_epoch == 0 || data.osd_epoch > last_osd_epoch) {
+    return false;
+  }
+  const OSDMap& osdmap = mon->osdmon()->osdmap;
+  if (osdmap.get_epoch() < data.osd_epoch) {
+    return false;
+  }
+  if (data.addrs.size()) {
+    return osdmap.is_blocklisted(data.addrs);
+  }
+  // The addresses are not persisted, so they are unknown after an election.
+  // The wait state and the OSDMap that carries the blocklist are committed in
+  // one Paxos transaction, so reaching that epoch proves the blocklist.
+  return true;
+}
+
 int NVMeofGwMap::blocklist_gw(
   const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
   NvmeAnaGrpId grpid, epoch_t &epoch, bool failover)
 {
-  // find_already_created_gw(gw_id, group_key);
   NvmeGwMonState& gw_map = created_gws[group_key][gw_id];
-  NvmeNonceVector nonces;
+  entity_addrvec_t addr_vect;
 
-  NvmeAnaNonceMap nonce_map;
-  for (const auto& sub: gw_map.subsystems) { // recreate nonce map from subsystems
-    for (const auto& ns: sub.namespaces) {
-	  auto& nonce_vec = nonce_map[ns.anagrpid-1]; //Converting  ana groups to offsets
-	  if (std::find(nonce_vec.begin(), nonce_vec.end(), ns.nonce) == nonce_vec.end())
-	    nonce_vec.push_back(ns.nonce);
+  if (!collect_gw_nonce_addrs(gw_map, addr_vect)) {
+    // A previous ANA group of this same GW may already have recorded the
+    // blocklist for this pending failover.
+    if (osd_blocklist_pending && last_blocklist_gw == gw_id &&
+	last_blocklist_addrs.size()) {
+      epoch = last_blocklist_epoch;
+      return 0;
     }
-  }
-  for (auto& state_itr: gw_map.sm_state) {
-    // to make blocklist on all clusters of the failing GW
-    nonces.insert(nonces.end(), nonce_map[state_itr.first].begin(),
-        nonce_map[state_itr.first].end());
-  }
-  gw_map.subsystems.clear();
-  if (nonces.size() > 0) {
-    NvmeNonceVector &nonce_vector = nonces;
-    std::string str = "[";
-    entity_addrvec_t addr_vect;
-
-    double d = g_conf().get_val<double>("mon_osd_blocklist_default_expire");
-    utime_t expires = ceph_clock_now();
-    expires += d;
-    dout(10) << " blocklist timestamp " << expires << dendl;
-    for (auto &it: nonce_vector ) {
-      if (str != "[") str += ",";
-      str += it;
-    }
-    str += "]";
-    bool success = addr_vect.parse(&str[0]);
-    dout(10) << str << " parse success " << success <<  " network vector: " << addr_vect
-	     << " " << addr_vect.size() << dendl;
-    if (!success) {
-      return 1;
-    }
-
-    if (!mon->osdmon()->is_writeable()) {
-      dout(10) << "osdmon is not writable, waiting, epoch = " << epoch << dendl;
-      mon->osdmon()->wait_for_writeable_ctx(
-	new CMonRequestProposal(this, addr_vect, expires)
-      );
-      // return false;
-    } else {
-      epoch = mon->osdmon()->blocklist(addr_vect, expires);
-      if (!mon->osdmon()->is_writeable()) {
-	dout(10) << "osdmon is not writable after blocklist is "
-		 << "done, waiting, epoch = " << epoch << dendl;
-	mon->osdmon()->wait_for_writeable_ctx(
-	  new CMonRequestProposal(this, addr_vect, expires)
-	);
-        // return false;
-      } else {
-	mon->nvmegwmon()->request_proposal(mon->osdmon());
-      }
-    }
-    dout(10) << str << " mon->osdmon()->blocklist: epoch : " << epoch
-	     << " address vector: " << addr_vect << " "
-	     << addr_vect.size() << dendl;
-  } else {
+    last_blocklist_addrs = entity_addrvec_t();
+    last_blocklist_gw.clear();
+    last_blocklist_epoch = 0;
     dout(4) << "Error: No nonces context present for gw: "
 	    << gw_id  << " ANA group: " << grpid << dendl;
     return 1;
   }
+
+  if (!osdmon_writeable()) {
+    dout(4) << "osdmon is not writable, defer blocklist of GW " << gw_id
+	    << dendl;
+    return -EAGAIN;
+  }
+
+  double d = g_conf().get_val<double>("mon_osd_blocklist_default_expire");
+  utime_t expires = ceph_clock_now();
+  expires += d;
+  dout(10) << " blocklist timestamp " << expires << dendl;
+
+  epoch = mon->osdmon()->blocklist(addr_vect, expires);
+  last_blocklist_addrs = addr_vect;
+  last_blocklist_gw = gw_id;
+  last_blocklist_epoch = epoch;
+  osd_blocklist_pending = true;
+  dout(10) << " mon->osdmon()->blocklist: epoch : " << epoch
+	   << " address vector: " << addr_vect << " "
+	   << addr_vect.size() << dendl;
   return 0;
+}
+
+bool NVMeofGwMap::reconcile_committed_blocklist(bool &propose_pending)
+{
+  bool modified = false;
+  if (!mon) {
+    return false;
+  }
+
+  for (auto& [group_key, gws_states] : created_gws) {
+    for (auto& [gw_id, state] : gws_states) {
+      if (state.availability == gw_availability_t::GW_AVAILABLE &&
+	  gw_nonces_blocklisted(state)) {
+	dout(1) << "reconcile: GW " << gw_id
+		<< " is AVAILABLE but nonce addresses are blocklisted"
+		<< dendl;
+	if (process_gw_map_gw_down(gw_id, group_key, propose_pending) == 0) {
+	  modified = true;
+	}
+      }
+    }
+
+    for (auto& [gw_id, state] : gws_states) {
+      for (auto& [grpid, sm] : state.sm_state) {
+	if (sm != gw_states_per_group_t::GW_WAIT_BLOCKLIST_CMPL) {
+	  continue;
+	}
+	auto& data = state.blocklist_data[grpid];
+	if (data.addrs.size() == 0) {
+	  // Unknown after an election; blocklist_complete() uses the epoch.
+	  continue;
+	}
+	if (data.osd_epoch != 0 &&
+	    mon->osdmon()->osdmap.get_epoch() >= data.osd_epoch &&
+	    mon->osdmon()->osdmap.is_blocklisted(data.addrs)) {
+	  continue;
+	}
+	if (!osdmon_writeable()) {
+	  dout(4) << "reconcile: cannot reissue blocklist yet for GW "
+		  << gw_id << dendl;
+	  continue;
+	}
+	double d = g_conf().get_val<double>("mon_osd_blocklist_default_expire");
+	utime_t expires = ceph_clock_now();
+	expires += d;
+	data.osd_epoch = mon->osdmon()->blocklist(data.addrs, expires);
+	osd_blocklist_pending = true;
+	propose_pending = true;
+	modified = true;
+	dout(1) << "reconcile: reissued blocklist for GW " << gw_id
+		<< " ANA group " << grpid
+		<< " epoch " << data.osd_epoch << dendl;
+      }
+    }
+  }
+  return modified;
 }
 
 void  NVMeofGwMap::validate_gw_map(const NvmeGroupKey& group_key)
