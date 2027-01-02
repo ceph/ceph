@@ -1,0 +1,7 @@
+# Sparse reads that came back as zeros when another read on the same OSD was
+# cancelled: kernel client, sparseread mount, O_DIRECT readers killed.
+tasks:
+- workunit:
+    clients:
+      client.0:
+        - fs/kclient_sparse_read_cancel.sh
