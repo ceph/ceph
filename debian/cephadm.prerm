@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+
+# The executable is still available on remove, including a direct purge.
+if [ "$1" = remove ]; then
+    (cd / && PYTHONPATH=/usr/sbin/cephadm /usr/bin/python3 -s -m cephadmlib.logrotate remove-cephadm /etc/logrotate.d) \
+        || echo "Unable to update log rotation. Verify /var/log/ceph/cephadm.log rotation after removal." >&2
+fi
+
+#DEBHELPER#

@@ -7,10 +7,12 @@ import logging.handlers
 import os
 import sys
 
+from pathlib import Path
 from typing import List, Any, Dict, Optional, cast
 
 from .context import CephadmContext
 from .constants import QUIET_LOG_LEVEL, LOG_DIR
+from . import logrotate
 
 from cephadmlib.file_utils import write_new
 
@@ -242,13 +244,18 @@ def cephadm_init_logging(
     logger.debug('%s\ncephadm %s' % ('-' * 80, args))
 
 
-def write_cephadm_logrotate_config(ctx: CephadmContext) -> None:
-    if not os.path.exists(ctx.logrotate_dir + '/cephadm'):
-        with open(ctx.logrotate_dir + '/cephadm', 'w') as f:
-            cephadm_logrotate_config = templating.render(
-                ctx, templating.Templates.cephadm_logrotate_config
-            )
-            f.write(cephadm_logrotate_config)
+def write_cephadm_logrotate_config(
+    ctx: CephadmContext, *, cleanup: bool = False
+) -> None:
+    action = logrotate.Action.CLEANUP if cleanup else logrotate.Action.CEPHADM
+    try:
+        logrotate.reconcile(Path(ctx.logrotate_dir), action)
+    except (OSError, logrotate.OwnershipError) as err:
+        logging.getLogger().warning(
+            'Unable to configure log rotation in %s: %s',
+            ctx.logrotate_dir,
+            err,
+        )
 
 
 def write_cluster_logrotate_config(ctx: CephadmContext, fsid: str) -> None:
