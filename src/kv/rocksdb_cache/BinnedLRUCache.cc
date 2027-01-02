@@ -149,6 +149,7 @@ void BinnedLRUCacheShard::EraseUnRefEntries() {
       old->SetInCache(false);
       Unref(old);
       usage_ -= old->charge;
+      stats[l_elems]--;
       ceph_assert(!old->next);
       old->next = deleted;
       deleted = old;
@@ -445,7 +446,6 @@ rocksdb::Status BinnedLRUCacheShard::Insert(const rocksdb::Slice& key, uint32_t 
 
   {
     std::lock_guard<std::mutex> l(mutex_);
-    stats[l_elems]++;
     stats[l_inserts]++;
     // Free the space following strict LRU policy until enough space
     // is freed or the lru list is empty
@@ -470,10 +470,14 @@ rocksdb::Status BinnedLRUCacheShard::Insert(const rocksdb::Slice& key, uint32_t 
       // space was freed
       BinnedLRUHandle* old = table_.Insert(e);
       usage_ += e->charge;
+      // count only an entry that is kept: a refused insert above frees or
+      // deletes it without Release(), so nothing would count it down
+      stats[l_elems]++;
       if (old != nullptr) {
         old->SetInCache(false);
         if (Unref(old)) {
           usage_ -= old->charge;
+          stats[l_elems]--;
           // old is on LRU because it's in cache and its reference count
           // was just 1 (Unref returned 0)
           LRU_Remove(old);
@@ -557,12 +561,13 @@ void BinnedLRUCacheShard::Erase(const rocksdb::Slice& key, uint32_t hash) {
   bool last_reference = false;
   {
     std::lock_guard<std::mutex> l(mutex_);
-    stats[l_elems]--;
     e = table_.Remove(key, hash);
     if (e != nullptr) {
       last_reference = Unref(e);
       if (last_reference) {
         usage_ -= e->charge;
+        // a held entry is counted down by the Release() that frees it
+        stats[l_elems]--;
       }
       if (last_reference && e->InCache()) {
         LRU_Remove(e);
