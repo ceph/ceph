@@ -819,6 +819,9 @@ def get_iam_access_key():
 def get_iam_secret_key():
     return config.iam_secret_key
 
+def get_iam_user_id():
+    return config.iam_user_id
+
 def get_iam_root_user_id():
     return config.iam_root_user_id
 

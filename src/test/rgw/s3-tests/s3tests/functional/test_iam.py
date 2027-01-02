@@ -26,6 +26,10 @@ from . import (
     get_alt_iam_client,
     get_alt_user_id,
     get_sts_client,
+    get_client,
+    get_iam_access_key,
+    get_iam_secret_key,
+    get_iam_user_id,
 )
 from .utils import _get_status, _get_status_and_error_code
 from .iam import iam_root, iam_alt_root
@@ -2297,6 +2301,104 @@ def test_cross_account_role_policy_allow(iam_root, iam_alt_root):
     # the policy may take a bit to start working. retry until it returns
     # something other than AccessDenied
     retry_on('AccessDenied', 10, s3.list_objects, Bucket=bucket_name)
+
+# a role outside of any account and an account's role have the same name. a
+# bucket policy that names one of them, or one of its sessions, applies to
+# that role only
+@pytest.mark.iam_account
+@pytest.mark.iam_tenant
+@pytest.mark.iam_role
+@pytest.mark.role_policy
+def test_account_role_and_tenant_role_of_same_name(iam_root):
+    path = get_iam_path_prefix()
+    role_name = make_iam_name('SameName')
+    session_name = 'MySession'
+
+    main = get_client()
+    bucket_name = get_new_bucket(main)
+    main.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+
+    def allow(principal):
+        main.put_bucket_policy(Bucket=bucket_name, Policy=json.dumps({
+            'Version': '2012-10-17',
+            'Statement': [{
+                'Effect': 'Allow',
+                'Principal': {'AWS': principal},
+                'Action': 's3:GetObject',
+                'Resource': f'arn:aws:s3:::{bucket_name}/*'
+                }]
+            }))
+
+    def trust(principal):
+        return json.dumps({
+            'Version': '2012-10-17',
+            'Statement': [{
+                'Effect': 'Allow',
+                'Action': 'sts:AssumeRole',
+                'Principal': {'AWS': principal}
+                }]
+            })
+
+    # the [iam] user's role, outside of any account, in the [iam] user's tenant
+    tenant_iam = get_iam_client()
+    tenant_role = tenant_iam.create_role(RoleName=role_name, Path=path,
+            AssumeRolePolicyDocument=trust('*'))['Role']
+    try:
+        tenant = tenant_role['Arn'].split(':')[4]
+        user_id = get_iam_user_id().split('$')[-1]
+        tenant_iam.update_assume_role_policy(RoleName=role_name,
+                PolicyDocument=trust(f'arn:aws:iam::{tenant}:user/{user_id}'))
+
+        # the account's role, with the same path and name
+        root_arn = iam_root.get_user()['User']['Arn']
+        account_id = root_arn.split(':')[4]
+        account_role = iam_root.create_role(RoleName=role_name, Path=path,
+                AssumeRolePolicyDocument=trust(root_arn))['Role']
+        iam_root.put_role_policy(RoleName=role_name, PolicyName='AllowGetObject',
+                PolicyDocument=json.dumps({
+                    'Version': '2012-10-17',
+                    'Statement': [{
+                        'Effect': 'Allow',
+                        'Action': 's3:GetObject',
+                        'Resource': '*'
+                        }]
+                    }))
+
+        def session(sts, role_arn):
+            response = retry_on(('InvalidClientTokenId', 'AccessDenied'), 10,
+                                sts.assume_role, RoleArn=role_arn,
+                                RoleSessionName=session_name)
+            creds = response['Credentials']
+            s3 = get_iam_s3client(aws_access_key_id=creds['AccessKeyId'],
+                                  aws_secret_access_key=creds['SecretAccessKey'],
+                                  aws_session_token=creds['SessionToken'])
+            return s3, response['AssumedRoleUser']['Arn']
+
+        tenant_s3, _ = session(get_sts_client(aws_access_key_id=get_iam_access_key(),
+                                              aws_secret_access_key=get_iam_secret_key()),
+                               tenant_role['Arn'])
+        account_s3, account_session_arn = session(get_iam_root_client(service_name='sts'),
+                                                  account_role['Arn'])
+
+        def denied(s3):
+            e = assert_raises(ClientError, s3.get_object, Bucket=bucket_name, Key='foo')
+            status, error_code = _get_status_and_error_code(e.response)
+            assert status == 403
+            assert error_code == 'AccessDenied'
+
+        for principal in (tenant_role['Arn'],
+                          f'arn:aws:sts::{tenant}:assumed-role/{role_name}/{session_name}'):
+            allow(principal)
+            retry_on('AccessDenied', 10, tenant_s3.get_object, Bucket=bucket_name, Key='foo')
+            denied(account_s3)
+
+        for principal in (account_role['Arn'], account_session_arn,
+                          f'arn:aws:sts::{account_id}:assumed-role/{role_name}/{session_name}'):
+            allow(principal)
+            retry_on('AccessDenied', 10, account_s3.get_object, Bucket=bucket_name, Key='foo')
+            denied(tenant_s3)
+    finally:
+        tenant_iam.delete_role(RoleName=role_name)
 
 # alt account user assumes main account role to create a bucket
 @pytest.mark.iam_account
