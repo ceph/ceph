@@ -1,0 +1,13 @@
+release-notes:
+  section:
+    nvmeof:
+      notes:
+        - |
+          The Monitor client now gets beacon subsystem state from the
+          gateway SPDK JSON-RPC socket. See
+          [issue 85712](https://tracker.ceph.com/issues/85712).
+        - |
+          The new options `nvmeof_mon_client_spdk_rpc_timeout` and
+          `nvmeof_mon_client_spdk_fetch_failures` set the SPDK beacon
+          fetch timeout and the number of consecutive fetch failures
+          before the Monitor client reports the gateway unavailable.

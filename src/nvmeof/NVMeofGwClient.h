@@ -32,7 +32,6 @@ class NVMeofGwClient {
   NVMeofGwClient(std::shared_ptr<Channel> channel)
       : stub_(Gateway::NewStub(channel)) {}
 
-  bool get_subsystems(subsystems_info& reply);
   bool set_ana_state(const ana_info& info);
 
  private:

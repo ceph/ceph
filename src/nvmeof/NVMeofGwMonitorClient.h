@@ -27,10 +27,14 @@
 #include "osdc/Objecter.h"
 #include "messages/MNVMeofGwMap.h"
 
+#include "NVMeofSpdkRpcClient.h"
+
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/security/credentials.h>
 
 #include <atomic>
+#include <chrono>
+#include <memory>
 
 class NVMeofGwMonitorClient: public Dispatcher,
 		   public md_config_obs_t {
@@ -40,6 +44,14 @@ private:
   std::string group;
   std::string gateway_address;
   std::string monitor_address;
+  std::string spdk_rpc_socket;
+  std::chrono::milliseconds spdk_rpc_timeout{0};
+  unsigned spdk_fetch_failures{0};
+  bool config_observer_registered = false;
+  std::unique_ptr<NVMeofSpdkRpcClient> spdk_rpc_client;
+  BeaconSubsystems last_spdk_subsystems;
+  bool have_spdk_snapshot = false;
+  unsigned consecutive_spdk_fetch_failures = 0;
   std::string server_cert;
   std::string client_key;
   std::string client_cert;
@@ -92,6 +104,7 @@ protected:
 
   void send_config_beacon(); 
   void send_beacon();
+  void apply_spdk_rpc_config();
 
   // Timer management for exact frequency
   void schedule_next_tick();
@@ -108,11 +121,9 @@ public:
   bool ms_handle_refused(Connection *con) override { return false; };
 
   // config observer bits
-  std::vector<std::string> get_tracked_keys() const noexcept override {
-    return {};
-  }
+  std::vector<std::string> get_tracked_keys() const noexcept override;
   void handle_conf_change(const ConfigProxy& conf,
-			  const std::set<std::string> &changed) override {};
+			  const std::set<std::string> &changed) override;
 
   int init();
   void shutdown();

@@ -14,15 +14,6 @@
 
 #include "NVMeofGwClient.h"
 
-bool NVMeofGwClient::get_subsystems(subsystems_info& reply) {
-  get_subsystems_req request;
-  ClientContext context;
-
-  Status status = stub_->get_subsystems(&context, request, &reply);
-
-  return status.ok();
-}
-
 bool NVMeofGwClient::set_ana_state(const ana_info& info) {
   req_status reply;
   ClientContext context;

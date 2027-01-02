@@ -1191,7 +1191,8 @@ if(WITH_NVMEOF_GATEWAY_MONITOR_CLIENT)
     nvmeof/NVMeofGwClient.cc
     nvmeof/NVMeofGwUtils.cc
     nvmeof/NVMeofGwMonitorGroupClient.cc
-    nvmeof/NVMeofGwMonitorClient.cc)
+    nvmeof/NVMeofGwMonitorClient.cc
+    nvmeof/NVMeofSpdkRpcClient.cc)
   add_executable(ceph-nvmeof-monitor-client ${ceph_nvmeof_monitor_client_srcs})
   # Own target: Ninja runs protoc without waiting for the client's deps.
   add_custom_target(nvmeof_protos
