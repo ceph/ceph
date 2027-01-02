@@ -934,7 +934,9 @@ int ErasureCodeLrc::encode_chunks(const set<int> &want_to_encode,
        ++i) {
     --top;
     if (includes(i->chunks_as_set.begin(), i->chunks_as_set.end(),
-		 want_to_encode.begin(), want_to_encode.end()))
+		 want_to_encode.begin(), want_to_encode.end()) &&
+	!reads_lower_coding(top, [&](int c) {
+	  return want_to_encode.count(c) > 0; }))
       break;
   }
 
@@ -990,7 +992,9 @@ int ErasureCodeLrc::encode_chunks(const shard_id_map<bufferptr> &in,
 
   for (vector<Layer>::reverse_iterator i = layers.rbegin(); i != layers.rend(); ++i) {
     --top;
-    if (i->chunks_as_shard_set.includes(all_shards)) {
+    if (i->chunks_as_shard_set.includes(all_shards) &&
+        !reads_lower_coding(top, [&](int c) {
+          return out.contains(shard_id_t(c)); })) {
       break;
     }
   }
