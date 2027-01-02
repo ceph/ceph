@@ -442,6 +442,18 @@ def test_node_proxy_unmanaged():
     ServiceSpec.from_json(spec.to_json())
 
 
+def test_mgmt_gateway_unmanaged():
+    mgmt_gateway_spec = {"placement": {"count": 1},
+                         "service_name": "mgmt-gateway",
+                         "service_type": "mgmt-gateway",
+                         "unmanaged": True}
+
+    spec = ServiceSpec.from_json(mgmt_gateway_spec)
+    assert isinstance(spec, MgmtGatewaySpec)
+    assert spec.unmanaged is True
+    assert ServiceSpec.from_json(spec.to_json()).unmanaged is True
+
+
 @pytest.mark.parametrize("y",
 """service_type: crash
 service_name: crash
