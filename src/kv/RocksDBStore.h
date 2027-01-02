@@ -567,6 +567,15 @@ err:
     return nullptr;
   }
 
+  int64_t get_cache_capacity(const std::string& prefix) const override {
+    auto it = cf_bbt_opts.find(prefix);
+    if (it == cf_bbt_opts.end() || !it->second.block_cache ||
+        it->second.block_cache == bbt_opts.block_cache) {
+      return 0;
+    }
+    return static_cast<int64_t>(it->second.block_cache->GetCapacity());
+  }
+
   WholeSpaceIterator get_wholespace_iterator(IteratorOpts opts = 0) override;
 private:
   WholeSpaceIterator get_default_cf_iterator();

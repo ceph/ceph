@@ -485,6 +485,25 @@ TEST_P(KVTest, ShardingRMRange) {
   fini();
 }
 
+// get_cache_capacity() gives the capacity of the block cache that a column
+// family has of its own, whatever its type, and 0 when it shares the default
+// block cache or has none
+TEST_P(KVTest, RocksDBColumnFamilyBlockCacheCapacity) {
+  if (string(GetParam()) != "rocksdb")
+    return;
+  ASSERT_EQ(0, db->init(g_conf()->bluestore_rocksdb_options));
+  ASSERT_EQ(0, db->create_and_open(cout,
+				   "O(3,0-13)=block_cache={type=binned_lru;size=24M} "
+				   "P=block_cache={type=lru;size=8M} "
+				   "L=block_cache={block_size=16384} m"));
+  ASSERT_EQ(db->get_cache_capacity("O"), 24 << 20);
+  ASSERT_EQ(db->get_cache_capacity("P"), 8 << 20);
+  ASSERT_EQ(db->get_cache_capacity("L"), 0);
+  ASSERT_EQ(db->get_cache_capacity("m"), 0);
+  ASSERT_EQ(db->get_cache_capacity("X"), 0);
+  fini();
+}
+
 
 TEST_P(KVTest, RocksDBColumnFamilyTest) {
   if(string(GetParam()) != "rocksdb")
