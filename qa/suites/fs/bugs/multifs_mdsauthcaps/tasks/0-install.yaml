@@ -1,20 +1,15 @@
-teuthology:
-  postmerge:
-    - |
-      if not (yaml.os_type == "centos" and yaml.os_version == "9.stream") then
-        -- reject kclient distro overrides
-        reject()
-      end
 meta:
 - desc: |
-   install ceph/squid v19.2.2
+   install ceph/tentacle v20.2.3
 tasks:
+# v20.2.3 has rocky 10 builds (from v20.2.2 on) and predates aes256k key
+# support (v20.2.4), so the client node still needs legacy aes keys.
 - install:
-    tag: v19.2.2
+    tag: v20.2.3
     exclude_packages:
       - ceph-osd-classic
       - ceph-osd-crimson
-- print: "**** done installing squid v19.2.2"
+- print: "**** done installing tentacle v20.2.3"
 - install.upgrade:
     # upgrade the single ceph cluster node, which runs all
     # the mon/mds/osd/mgr daemons except client node.
