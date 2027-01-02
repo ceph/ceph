@@ -32,12 +32,17 @@
 #include "global/pidfile.h"
 #include "log/Log.h"
 
+#include <atomic>
+#include <climits>
+#include <cstdint>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sstream>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <type_traits>
 #include "common/errno.h"
 #if defined(_AIX)
 extern char *sys_siglist[]; 
@@ -450,46 +455,223 @@ string get_name_by_pid(pid_t pid)
  *
  *  http://evbergen.home.xs4all.nl/unix-signals.html
  *
- * Features:
- *   - no unsafe work is done in the signal handler itself
- *   - callbacks are called from a regular thread
- *   - signals are not lost, unless multiple instances of the same signal
- *     are sent twice in quick succession.
+ * The signal handler writes one record into a pipe. The thread
+ * "signal_handler" reads the records and calls the registered
+ * callbacks.
+ *
+ * Rules for the signal handler:
+ *   - It uses only static storage that has a trivial destructor. The
+ *     data that two threads use is in lock-free atomics.
+ *   - It does not read the registry, the SignalHandler object or
+ *     g_signal_handler.
+ *   - It saves and restores errno. It does not lock, allocate, log or
+ *     assert.
+ *   - It does not block: the pipe is non-blocking. When the pipe is
+ *     full, the handler sets the bit of the signal in a pending set.
+ *     The signal is then merged with other instances of the same
+ *     signal, as the kernel does for a standard signal.
+ *
+ * Rules for a callback:
+ *   - It runs on the signal thread, with no lock held.
+ *   - It can register and unregister callbacks, also for its own signal.
+ *   - It must not call shutdown_async_signal_handler().
+ *   - unregister_async_signal_handler() in a different thread waits
+ *     until the callback returns.
  */
-struct SignalHandler : public Thread {
-  /// to kick the thread, for shutdown, new handlers, etc.
-  int pipefd[2];  // write to [1], read from [0]
 
-  /// to signal shutdown
-  bool stop = false;
+namespace {
 
-  /// for an individual signal
-  struct safe_handler {
+/// The number of signals that the registry holds.
+constexpr int num_signals = 32;
 
-    safe_handler() {
-      memset(pipefd, 0, sizeof(pipefd));
-      memset(&handler, 0, sizeof(handler));
-      memset(&info_t, 0, sizeof(info_t));    
+/// One signal, as the handler writes it into the pipe.
+struct signal_record {
+  /// The signal number. 0 only wakes the signal thread.
+  int signum;
+  siginfo_t info;
+};
+static_assert(std::is_trivially_copyable_v<signal_record>);
+// A write of PIPE_BUF bytes or less into a pipe is atomic.
+static_assert(sizeof(signal_record) <= PIPE_BUF);
+
+/// A record that only wakes the signal thread.
+constexpr signal_record wake_record = {};
+
+/// The pipe of all signals: the handler writes into [1], the thread reads
+/// from [0]. The process opens the pipe at the first
+/// init_async_signal_handler() and never closes it, because a handler in
+/// a different thread can be between its load of the descriptor and its
+/// write. A child of fork() opens its own pipe at its first start.
+std::atomic<int> signal_pipe_read{-1};
+std::atomic<int> signal_pipe_write{-1};
+
+/// The process that opened the pipe. A child of fork() has a different
+/// PID. It must not write into the pipe of its parent.
+std::atomic<pid_t> signal_pipe_owner{0};
+
+/// The signals that did not go into the pipe. Bit n is signal n.
+std::atomic<uint32_t> pending_signals{0};
+
+static_assert(std::atomic<int>::is_always_lock_free);
+static_assert(std::atomic<pid_t>::is_always_lock_free);
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+static_assert(num_signals <= 32);
+
+/// Write one record into the pipe. Return false if the write fails, for
+/// example because the pipe is full. This function is async-signal-safe.
+bool write_record(int fd, const signal_record& rec)
+{
+  for (;;) {
+    ssize_t r = ::write(fd, &rec, sizeof(rec));
+    if (r == (ssize_t)sizeof(rec)) {
+      return true;
     }
+    if (r < 0 && errno == EINTR) {
+      continue;
+    }
+    return false;
+  }
+}
 
-    siginfo_t info_t;
-    int pipefd[2];  // write to [1], read from [0]
-    signal_handler_t handler;
-  };
+/**
+ * Send one record to the signal thread. This function is
+ * async-signal-safe.
+ *
+ * If the pipe is full, set the bit of the signal in pending_signals, and
+ * then write a wake record. The thread examines pending_signals each time
+ * it finds the pipe empty, so no wake-up is lost:
+ *   - If the wake record goes into the pipe, the thread reads it. Then it
+ *     finds the pipe empty and examines pending_signals.
+ *   - If the wake record does not go into the pipe, the pipe holds data
+ *     that the thread did not read. The thread can find the pipe empty
+ *     only after it reads that data, thus after the bit was set.
+ */
+void post_record(const signal_record& rec)
+{
+  const int fd = signal_pipe_write.load();
+  if (write_record(fd, rec)) {
+    return;
+  }
+  if (rec.signum > 0 && rec.signum < num_signals) {
+    pending_signals.fetch_or(1u << rec.signum);
+  }
+  write_record(fd, wake_record);
+}
 
-  /// all handlers
-  safe_handler *handlers[32] = {nullptr};
+/// Read and drop all records in the pipe.
+void drain_signal_pipe()
+{
+  const int fd = signal_pipe_read.load();
+  signal_record records[16];
+  for (;;) {
+    ssize_t r = ::read(fd, records, sizeof(records));
+    if (r > 0 || (r < 0 && errno == EINTR)) {
+      continue;
+    }
+    break;
+  }
+  pending_signals.store(0);
+}
 
-  /// to protect the handlers array
+/// Open the pipe at the first start in this process. At a later start,
+/// drop the records that the last signal thread did not read.
+void open_signal_pipe()
+{
+  const pid_t pid = getpid();
+  if (signal_pipe_owner.load() == pid) {
+    drain_signal_pipe();
+    return;
+  }
+
+  // This is the first start in this process. A child of fork() does not
+  // close its copies of the pipe of the parent: the child can have closed
+  // them already, and then the numbers can belong to different files.
+  // The copies have O_CLOEXEC, so exec() closes them.
+  int fds[2];
+  int r = pipe_cloexec(fds, 0);
+  ceph_assert(r == 0);
+  r = fcntl(fds[0], F_SETFL, O_NONBLOCK);
+  ceph_assert(r == 0);
+  r = fcntl(fds[1], F_SETFL, O_NONBLOCK);
+  ceph_assert(r == 0);
+
+  signal_pipe_read.store(fds[0]);
+  signal_pipe_write.store(fds[1]);
+  // Store the PID last. A handler that sees this PID then also sees the
+  // new descriptors. A handler that sees the old PID does not write.
+  signal_pipe_owner.store(pid);
+  pending_signals.store(0);
+}
+
+/// The siginfo_t of a signal that has no siginfo_t: a queued signal or a
+/// pending bit. All fields are zero, and si_code is SI_USER. SI_USER is 0
+/// on Linux but not on each platform, so the log line is the same on
+/// each platform.
+siginfo_t queued_siginfo()
+{
+  siginfo_t info;
+  memset(&info, 0, sizeof(info));
+  info.si_code = SI_USER;
+  return info;
+}
+
+/// Set the default action of a signal. Do not call in a signal handler.
+void set_default_action(int signum)
+{
+  struct sigaction act;
+  memset(&act, 0, sizeof(act));
+  act.sa_handler = SIG_DFL;
+  sigemptyset(&act.sa_mask);
+  int ret = sigaction(signum, &act, nullptr);
+  ceph_assert(ret == 0);
+}
+
+/// The signal handler of all registered signals.
+void handler_signal_hook(int signum, siginfo_t *siginfo, void *)
+{
+  const int saved_errno = errno;
+  if (getpid() != signal_pipe_owner.load()) {
+    // This process is a child of fork() that did not call exec(), for
+    // example SubProcess between fork() and exec(). Set the default
+    // action and send the signal again. The signal stays blocked until
+    // the handler returns. Then the default action occurs.
+    struct sigaction act;
+    memset(&act, 0, sizeof(act));
+    act.sa_handler = SIG_DFL;
+    sigemptyset(&act.sa_mask);
+    sigaction(signum, &act, nullptr);
+    raise(signum);
+  } else {
+    signal_record rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.signum = signum;
+    if (siginfo) {
+      rec.info = *siginfo;
+    }
+    post_record(rec);
+  }
+  errno = saved_errno;
+}
+
+} // anonymous namespace
+
+struct SignalHandler : public Thread {
+  /// to signal shutdown. The thread examines it after each wake-up.
+  std::atomic<bool> stop{false};
+
+  /// to protect handlers and dispatching
   ceph::mutex lock = ceph::make_mutex("SignalHandler::lock");
 
-  SignalHandler() {
-    // create signal pipe
-    int r = pipe_cloexec(pipefd, 0);
-    ceph_assert(r == 0);
-    r = fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
-    ceph_assert(r == 0);
+  /// notified when dispatching becomes false
+  ceph::condition_variable cond;
 
+  /// the callback of each signal
+  signal_handler_t handlers[num_signals] = {nullptr};
+
+  /// true while the thread calls a callback
+  bool dispatching = false;
+
+  SignalHandler() {
     // create thread
     create("signal_handler");
   }
@@ -498,110 +680,149 @@ struct SignalHandler : public Thread {
     shutdown();
   }
 
-  void signal_thread() {
-    int r = write(pipefd[1], "\0", 1);
-    ceph_assert(r == 1);
-  }
-
   void shutdown() {
     stop = true;
-    signal_thread();
+    // If the pipe is full, this write fails. The thread then has data to
+    // read, and it examines stop after it wakes up.
+    write_record(signal_pipe_write.load(), wake_record);
     join();
+
+    // Do not keep a handler without a thread.
+    std::lock_guard l(lock);
+    for (int signum = 0; signum < num_signals; ++signum) {
+      if (handlers[signum]) {
+        set_default_action(signum);
+        handlers[signum] = nullptr;
+      }
+    }
   }
 
   // thread entry point
   void *entry() override {
+    const int fd = signal_pipe_read.load();
+    signal_record records[16];
     while (!stop) {
-      // build fd list
-      struct pollfd fds[33];
-
-      lock.lock();
-      int num_fds = 0;
-      fds[num_fds].fd = pipefd[0];
-      fds[num_fds].events = POLLIN | POLLERR;
-      fds[num_fds].revents = 0;
-      ++num_fds;
-      for (unsigned i=0; i<32; i++) {
-	if (handlers[i]) {
-	  fds[num_fds].fd = handlers[i]->pipefd[0];
-	  fds[num_fds].events = POLLIN | POLLERR;
-	  fds[num_fds].revents = 0;
-	  ++num_fds;
-	}
+      struct pollfd pfd;
+      pfd.fd = fd;
+      pfd.events = POLLIN;
+      pfd.revents = 0;
+      int r = poll(&pfd, 1, -1);
+      if (r < 0) {
+        // EINTR: a signal ran its handler on this thread. Another error
+        // would repeat in a tight loop, so stop the process.
+        if (errno == EINTR) {
+          continue;
+        }
+        ceph_abort_msg("poll on the signal pipe failed");
       }
-      lock.unlock();
 
-      // wait for data on any of those pipes
-      int r = poll(fds, num_fds, -1);
-      if (stop)
-	break;
-      if (r > 0) {
-	char v;
+      // Read and dispatch the records until the pipe is empty.
+      for (;;) {
+        if (stop) {
+          return NULL;
+        }
+        ssize_t n = ::read(fd, records, sizeof(records));
+        if (n < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
+          ceph_assert(errno == EAGAIN || errno == EWOULDBLOCK);
+          break;
+        }
+        // Each write is one whole record, and each read takes whole
+        // records.
+        ceph_assert(n > 0);
+        ceph_assert(n % sizeof(signal_record) == 0);
+        for (size_t i = 0; i < n / sizeof(signal_record); ++i) {
+          if (stop) {
+            return NULL;
+          }
+          dispatch(records[i].signum, records[i].info);
+        }
+      }
 
-	// consume byte from signal socket, if any.
-	TEMP_FAILURE_RETRY(read(pipefd[0], &v, 1));
-
-	lock.lock();
-	for (unsigned signum=0; signum<32; signum++) {
-	  if (handlers[signum]) {
-	    r = read(handlers[signum]->pipefd[0], &v, 1);
-	    if (r == 1) {
-	      siginfo_t * siginfo = &handlers[signum]->info_t;
-              ostringstream message;
-              message << "received  signal: " << sig_str(signum);
-              switch (siginfo->si_code) {
-                case SI_USER:
-                  message << " from " << get_name_by_pid(siginfo->si_pid);
-                  // If PID is undefined, it doesn't have a meaning to be displayed
-                  if (siginfo->si_pid) {
-                    message << " (PID: " << siginfo->si_pid << ")";
-                  } else {
-                    message << " ( Could be generated by pthread_kill(), raise(), abort(), alarm() )";
-                  }
-                  message << " UID: " << siginfo->si_uid;
-                  break;
-                default:
-                  /* As we have a not expected signal, let's report the structure to help debugging */
-                  message << ", si_code : " << siginfo->si_code;
-                  message << ", si_value (int): " << siginfo->si_value.sival_int;
-                  message << ", si_value (ptr): " << siginfo->si_value.sival_ptr;
-                  message << ", si_errno: " << siginfo->si_errno;
-                  message << ", si_pid : " << siginfo->si_pid;
-                  message << ", si_uid : " << siginfo->si_uid;
-                  message << ", si_addr" << siginfo->si_addr;
-                  message << ", si_status" << siginfo->si_status;
-                  break;
-              }
-              derr << message.str() << dendl;
-              handlers[signum]->handler(signum);
-	    }
-	  }
-	}
-	lock.unlock();
-      } 
+      // The pipe was empty. Dispatch the signals that did not go into
+      // the pipe. They have no siginfo_t.
+      const uint32_t pending = pending_signals.exchange(0);
+      const siginfo_t no_info = queued_siginfo();
+      for (int signum = 1; signum < num_signals; ++signum) {
+        if (stop) {
+          return NULL;
+        }
+        if (pending & (1u << signum)) {
+          dispatch(signum, no_info);
+        }
+      }
     }
     return NULL;
   }
 
-  void queue_signal(int signum) {
-    // If this signal handler is registered, the callback must be
-    // defined.  We can do this without the lock because we will never
-    // have the signal handler defined without the handlers entry also
-    // being filled in.
-    ceph_assert(handlers[signum]);
-    int r = write(handlers[signum]->pipefd[1], " ", 1);
-    ceph_assert(r == 1);
+  /// Call the callback of a signal without the lock. Drop a signal that
+  /// has no callback.
+  void dispatch(int signum, const siginfo_t& siginfo) {
+    if (signum <= 0 || signum >= num_signals) {
+      return;
+    }
+    signal_handler_t handler;
+    {
+      std::lock_guard l(lock);
+      handler = handlers[signum];
+      if (!handler) {
+        return;
+      }
+      dispatching = true;
+    }
+
+    log_signal(signum, siginfo);
+    handler(signum);
+
+    std::lock_guard l(lock);
+    dispatching = false;
+    cond.notify_all();
   }
 
-  void queue_signal_info(int signum, siginfo_t *siginfo, void * content) {
-    // If this signal handler is registered, the callback must be
-    // defined.  We can do this without the lock because we will never
-    // have the signal handler defined without the handlers entry also
-    // being filled in.
-    ceph_assert(handlers[signum]);
-    memcpy(&handlers[signum]->info_t, siginfo, sizeof(siginfo_t));
-    int r = write(handlers[signum]->pipefd[1], " ", 1);
-    ceph_assert(r == 1);
+  void log_signal(int signum, const siginfo_t& siginfo) {
+    ostringstream message;
+    message << "received  signal: " << sig_str(signum);
+    switch (siginfo.si_code) {
+      case SI_USER:
+        message << " from " << get_name_by_pid(siginfo.si_pid);
+        // If PID is undefined, it doesn't have a meaning to be displayed
+        if (siginfo.si_pid) {
+          message << " (PID: " << siginfo.si_pid << ")";
+        } else {
+          message << " ( Could be generated by pthread_kill(), raise(), abort(), alarm() )";
+        }
+        message << " UID: " << siginfo.si_uid;
+        break;
+      default:
+        /* As we have a not expected signal, let's report the structure to help debugging */
+        message << ", si_code : " << siginfo.si_code;
+        message << ", si_value (int): " << siginfo.si_value.sival_int;
+        message << ", si_value (ptr): " << siginfo.si_value.sival_ptr;
+        message << ", si_errno: " << siginfo.si_errno;
+        message << ", si_pid : " << siginfo.si_pid;
+        message << ", si_uid : " << siginfo.si_uid;
+        message << ", si_addr" << siginfo.si_addr;
+        message << ", si_status" << siginfo.si_status;
+        break;
+    }
+    derr << message.str() << dendl;
+  }
+
+  void queue_signal(int signum) {
+    ceph_assert(signum >= 0 && signum < num_signals);
+    {
+      // The signal must have a callback.
+      std::lock_guard l(lock);
+      ceph_assert(handlers[signum]);
+    }
+    // A queued signal has no siginfo_t. The log line shows zero values.
+    signal_record rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.signum = signum;
+    rec.info = queued_siginfo();
+    post_record(rec);
   }
 
   void register_handler(int signum, signal_handler_t handler, bool oneshot);
@@ -610,62 +831,48 @@ struct SignalHandler : public Thread {
 
 static SignalHandler *g_signal_handler = NULL;
 
-static void handler_signal_hook(int signum, siginfo_t * siginfo, void * content) {
-  g_signal_handler->queue_signal_info(signum, siginfo, content);
-}
-
 void SignalHandler::register_handler(int signum, signal_handler_t handler, bool oneshot)
 {
-  int r;
+  ceph_assert(signum >= 0 && signum < num_signals);
 
-  ceph_assert(signum >= 0 && signum < 32);
+  std::lock_guard l(lock);
+  // A second registration replaces the callback of the first one.
+  handlers[signum] = handler;
 
-  safe_handler *h = new safe_handler;
-
-  r = pipe_cloexec(h->pipefd, 0);
-  ceph_assert(r == 0);
-  r = fcntl(h->pipefd[0], F_SETFL, O_NONBLOCK);
-  ceph_assert(r == 0);
-
-  h->handler = handler;
-  lock.lock();
-  handlers[signum] = h;
-  lock.unlock();
-
-  // signal thread so that it sees our new handler
-  signal_thread();
-  
   // install our handler
-  struct sigaction oldact;
   struct sigaction act;
   memset(&act, 0, sizeof(act));
 
-  act.sa_handler = (signal_handler_t)handler_signal_hook;
+  act.sa_sigaction = handler_signal_hook;
   sigfillset(&act.sa_mask);  // mask all signals in the handler
+  // No SA_RESTART: callers depend on EINTR. For example, RGW interrupts
+  // a system call with pthread_kill(SIGUSR1). With SA_RESETHAND, a second
+  // signal has the default action, for example a second SIGTERM ends a
+  // daemon that hangs in its shutdown.
   act.sa_flags = SA_SIGINFO | (oneshot ? SA_RESETHAND : 0);
-  int ret = sigaction(signum, &act, &oldact);
+  int ret = sigaction(signum, &act, nullptr);
   ceph_assert(ret == 0);
 }
 
 void SignalHandler::unregister_handler(int signum, signal_handler_t handler)
 {
-  ceph_assert(signum >= 0 && signum < 32);
-  safe_handler *h = handlers[signum];
-  ceph_assert(h);
-  ceph_assert(h->handler == handler);
+  ceph_assert(signum >= 0 && signum < num_signals);
+  std::unique_lock l(lock);
+  ceph_assert(handlers[signum]);
+  ceph_assert(handlers[signum] == handler);
 
   // restore to default
-  signal(signum, SIG_DFL);
+  set_default_action(signum);
 
-  // _then_ remove our handlers entry
-  lock.lock();
-  handlers[signum] = NULL;
-  lock.unlock();
+  // _then_ remove our handlers entry. The thread drops a record of this
+  // signal that is still in the pipe.
+  handlers[signum] = nullptr;
 
-  // this will wake up select() so that worker thread sees our handler is gone
-  close(h->pipefd[0]);
-  close(h->pipefd[1]);
-  delete h;
+  // Wait until no callback runs. Then the caller can free what the
+  // callback uses. The signal thread cannot wait for itself.
+  if (!am_self()) {
+    cond.wait(l, [this] { return !dispatching; });
+  }
 }
 
 
@@ -674,6 +881,7 @@ void SignalHandler::unregister_handler(int signum, signal_handler_t handler)
 void init_async_signal_handler()
 {
   ceph_assert(!g_signal_handler);
+  open_signal_pipe();
   g_signal_handler = new SignalHandler;
 }
 
