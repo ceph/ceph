@@ -314,7 +314,9 @@ auto SysReqApplier<T>::load_acct_info(const DoutPrefixProvider* dpp) const -> st
     return user;
   }
 
-  is_system = user->get_info().system;
+  // the system flag is the user's: a key below full control (a subuser's,
+  // or a session token issued to one) makes no system request
+  is_system = user->get_info().system && !is_limited_key(*this);
   if (is_system) {
     //ldpp_dout(dpp, 20) << "system request" << dendl;
 

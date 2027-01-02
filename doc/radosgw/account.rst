@@ -30,6 +30,20 @@ Account owners are encouraged to use this account root user for management
 only, and create users and roles with fine-grained permissions for specific
 applications.
 
+A subuser of the account root user with the ``full`` access level has the
+root's permissions. A subuser below ``full`` has the root's default permissions
+only for the operations its access level covers. It needs a policy that allows
+them for IAM actions and session tokens. It cannot assume a role. The same
+holds for a session token issued to such a subuser.
+
+No subuser below ``full`` of any user of the account can assume a role with its
+own credentials. Those are its keys and the session tokens issued to it. The
+policies of an account user apply to its subusers too. If they let the user
+create or update its own access keys, such a subuser can obtain a key of the
+user, which carries no access level. To keep a subuser of an account user
+limited, do not let the user manage its own access keys. Otherwise, give that
+user no subuser below ``full``.
+
 .. warning:: While the account root user does not require IAM policy to
    access resources within the account, it is possible to add policy that
    denies their access explicitly. Use Deny statements with caution.

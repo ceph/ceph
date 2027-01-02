@@ -983,7 +983,7 @@ public:
     return caps.check_cap("mdlog", RGW_CAP_READ);
   }
   int verify_permission(optional_yield) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
   void execute(optional_yield y) override;
   void send_response() override;
@@ -1022,7 +1022,7 @@ public:
     return caps.check_cap("bilog", RGW_CAP_READ);
   }
   int verify_permission(optional_yield y) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
   void execute(optional_yield y) override;
   void send_response() override;
@@ -1221,7 +1221,7 @@ public:
     return caps.check_cap("datalog", RGW_CAP_READ);
   }
   int verify_permission(optional_yield y) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
   void execute(optional_yield y) override ;
   void send_response() override;

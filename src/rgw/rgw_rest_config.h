@@ -28,7 +28,7 @@ public:
     return caps.check_cap("zone", RGW_CAP_READ);
   }
   int verify_permission(optional_yield) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
   void execute(optional_yield) override {} /* driver already has the info we need, just need to send response */
   void send_response() override ;

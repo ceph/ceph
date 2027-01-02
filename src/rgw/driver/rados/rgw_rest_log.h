@@ -36,7 +36,7 @@ public:
     return caps.check_cap("bilog", RGW_CAP_READ);
   }
   int verify_permission(optional_yield y) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
   void send_response() override;
   virtual void send_response(std::list<rgw_bi_log_entry>& entries, std::string& marker);
@@ -64,7 +64,7 @@ public:
     return caps.check_cap("bilog", RGW_CAP_READ);
   }
   int verify_permission(optional_yield y) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
   void send_response() override;
   void execute(optional_yield y) override;
@@ -99,7 +99,7 @@ public:
     return caps.check_cap("mdlog", RGW_CAP_READ);
   }
   int verify_permission(optional_yield y) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
   void execute(optional_yield y) override;
   void send_response() override;
@@ -119,7 +119,7 @@ public:
     return caps.check_cap("mdlog", RGW_CAP_READ);
   }
   int verify_permission(optional_yield y) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
   void execute(optional_yield y) override;
   void send_response() override;
@@ -138,7 +138,7 @@ public:
     return caps.check_cap("mdlog", RGW_CAP_READ);
   }
   int verify_permission(optional_yield y) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
   void execute(optional_yield y) override;
   void send_response() override;
@@ -218,7 +218,7 @@ public:
     return caps.check_cap("datalog", RGW_CAP_READ);
   }
   int verify_permission(optional_yield y) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
   void execute(optional_yield y) override;
   void send_response() override;
@@ -237,7 +237,7 @@ public:
     return caps.check_cap("datalog", RGW_CAP_READ);
   }
   int verify_permission(optional_yield y) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
   void execute(optional_yield y) override;
   void send_response() override;
@@ -256,7 +256,7 @@ public:
     return caps.check_cap("datalog", RGW_CAP_READ);
   }
   int verify_permission(optional_yield y) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
   void execute(optional_yield y) override;
   void send_response() override;

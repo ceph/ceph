@@ -168,7 +168,10 @@ void RGWMetadataSearchOp::execute(optional_yield y)
 
   list<pair<string, string> > conds;
 
-  if (!s->user->get_info().system) {
+  // the system flag is the user's: a key below full control (a subuser's, or
+  // a session token issued to one) searches only what its user may read
+  if (!s->user->get_info().system ||
+      rgw::auth::is_limited_key(*s->auth.identity)) {
     conds.push_back(make_pair("permissions", s->user->get_id().to_str()));
   }
 

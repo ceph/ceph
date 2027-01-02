@@ -375,13 +375,19 @@ inline int op_to_perm(std::uint64_t op) {
   case s3vectorsPutVectorBucketPolicy:
     return RGW_PERM_WRITE_ACP;
 
+  // a topic is notification configuration, as a bucket's notification
+  // configuration is: reading or changing it takes the ACP permissions that
+  // s3:GetBucketNotification and s3:PutBucketNotification take. Publishing
+  // events to it is a write.
   case snsGetTopicAttributes:
   case snsListTopics:
-    return RGW_PERM_READ;
+    return RGW_PERM_READ_ACP;
 
   case snsCreateTopic:
   case snsSetTopicAttributes:
   case snsDeleteTopic:
+    return RGW_PERM_WRITE_ACP;
+
   case snsPublish:
     return RGW_PERM_WRITE;
 

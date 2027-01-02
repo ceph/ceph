@@ -61,7 +61,7 @@ class RGWOp_Period_Get : public RGWOp_Period_Base {
     return caps.check_cap("zone", RGW_CAP_READ);
   }
   int verify_permission(optional_yield) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
   const char* name() const override { return "get_period"; }
 };
@@ -89,7 +89,7 @@ class RGWOp_Period_Post : public RGWOp_Period_Base {
     return caps.check_cap("zone", RGW_CAP_WRITE);
   }
   int verify_permission(optional_yield) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
 
   const char* name() const override { return "post_period"; }
@@ -286,7 +286,7 @@ public:
     return caps.check_cap("zone", RGW_CAP_READ);
   }
   int verify_permission(optional_yield) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
   void execute(optional_yield y) override;
   void send_response() override;
@@ -332,7 +332,7 @@ public:
     return caps.check_cap("zone", RGW_CAP_READ);
   }
   int verify_permission(optional_yield) override {
-    return check_caps(s->user->get_caps());
+    return check_caps(get_request_caps(s));
   }
   void execute(optional_yield y) override;
   void send_response() override;

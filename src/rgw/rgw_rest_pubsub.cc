@@ -188,6 +188,18 @@ bool verify_topic_permission(const DoutPrefixProvider* dpp, req_state* s,
                                    rgw::IAM::op_to_perm(op));
   }
 
+  // A subuser below full control, or a session token of one, reaches a topic
+  // through the ownership and publish/legacy default-allows below only within
+  // its perm_mask; a policy Allow (handled above) can still grant more.
+  if (is_capped_local_identity(s->perm_mask, *s->auth.identity)) {
+    const uint32_t perm = rgw::IAM::op_to_perm(op);
+    if ((perm & s->perm_mask) != perm) {
+      ldpp_dout(dpp, 10) << __func__ << ": denied by the subuser's access level"
+                         << dendl;
+      return false;
+    }
+  }
+
   if (s->auth.identity->get_account()) {
     // enforce implicit deny for account users
     return false;
