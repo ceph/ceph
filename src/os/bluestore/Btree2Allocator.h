@@ -99,12 +99,14 @@ public:
     uint64_t unit,
     uint64_t max_alloc_size,
     int64_t  hint,
+    alloc_tag_t tag,
     PExtentVector* extents) override;
 
   void release(const release_set_t& release_set) override;
 
   int64_t claim_range(uint64_t offset, uint64_t length,
-                       PExtentVector *extents) override;
+                      alloc_tag_t tag,
+                      PExtentVector *extents) override;
 
   uint64_t get_free() override {
     return num_free;
@@ -233,6 +235,7 @@ protected:
     uint64_t unit,
     uint64_t max_alloc_size,
     int64_t  hint,
+    alloc_tag_t tag,
     PExtentVector* extents);
 
   void _release(const release_set_t& release_set);
@@ -257,6 +260,7 @@ protected:
     uint64_t unit,
     uint64_t max_alloc_size,
     int64_t  hint,
+    alloc_tag_t tag,
     PExtentVector* extents) {
     // this should be overriden when range count cap is present,
     // i.e. (range_count_cap > 0)
@@ -270,7 +274,8 @@ protected:
   void _try_remove_from_tree(uint64_t start, uint64_t size,
     std::function<void(uint64_t offset, uint64_t length, bool found)> cb);
   int64_t _claim_range(uint64_t offset, uint64_t length,
-                        PExtentVector *extents);
+                       alloc_tag_t tag,
+                       PExtentVector *extents);
   bool has_cache() const {
     return !!cache;
   }
@@ -293,6 +298,7 @@ private:
   int64_t __allocate(size_t bucket0,
     uint64_t size,
     uint64_t unit,
+    alloc_tag_t tag,
     PExtentVector* extents);
 
   inline range_size_tree_t::iterator _pick_block(int distance,

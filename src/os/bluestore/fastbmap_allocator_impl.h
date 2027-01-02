@@ -770,6 +770,7 @@ public:
   int64_t claim_range_internal(
     uint64_t offset,
     uint64_t length,
+    alloc_tag_t tag,
     PExtentVector* extents)
   {
     const uint64_t alloc_size = get_min_alloc_size();
