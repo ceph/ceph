@@ -2320,6 +2320,8 @@ protected:
   bool status_dumped;
   bool bypass_perm;
   bool bypass_governance_mode;
+  bool has_s3_existing_tag = false;
+  bool has_s3_resource_tag = false;
 
 public:
   RGWDeleteMultiObj() {
