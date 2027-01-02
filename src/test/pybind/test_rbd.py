@@ -18,12 +18,13 @@ from rados import (Rados,
                    LIBRADOS_SNAP_HEAD,
                    LIBRADOS_OP_FLAG_FADVISE_DONTNEED,
                    LIBRADOS_OP_FLAG_FADVISE_NOCACHE,
-                   LIBRADOS_OP_FLAG_FADVISE_RANDOM)
+                   LIBRADOS_OP_FLAG_FADVISE_RANDOM,
+                   WriteOpCtx)
 from rbd import (RBD, Group, Image, ImageNotFound, InvalidArgument, ImageExists,
                  ImageBusy, ImageHasSnapshots, ReadOnlyImage, ObjectNotFound,
                  FunctionNotSupported, ArgumentOutOfRange, ImageMemberOfGroup,
                  ECANCELED, OperationCanceled,
-                 DiskQuotaExceeded, ConnectionShutdown, PermissionError,
+                 DiskQuotaExceeded, ConnectionShutdown, IOError, PermissionError,
                  RBD_FEATURE_LAYERING, RBD_FEATURE_STRIPINGV2,
                  RBD_FEATURE_EXCLUSIVE_LOCK, RBD_FEATURE_JOURNALING,
                  RBD_FEATURE_DEEP_FLATTEN, RBD_FEATURE_FAST_DIFF,
@@ -2799,6 +2800,23 @@ class TestMirroring(object):
         eq(N + 1, len(images))
         for i in range(N):
             self.rbd.remove(ioctx, image_name + str(i))
+
+    def test_mirror_image_get_status_error(self):
+        self.rbd.mirror_mode_set(ioctx, RBD_MIRROR_MODE_DISABLED)
+
+        # an entry that can't be decoded makes the C API return an error
+        # without filling in the status
+        key = "image_" + self.image.id()
+        with WriteOpCtx() as op:
+            ioctx.set_omap(op, (key,), (b"bad",))
+            ioctx.operate_write_op(op, "rbd_mirroring")
+        try:
+            for _ in range(10):
+                assert_raises(IOError, self.image.mirror_image_get_status)
+        finally:
+            with WriteOpCtx() as op:
+                ioctx.remove_omap_keys(op, (key,))
+                ioctx.operate_write_op(op, "rbd_mirroring")
 
     def test_mirror_image_create_snapshot(self):
         assert_raises(InvalidArgument, self.image.mirror_image_create_snapshot)
