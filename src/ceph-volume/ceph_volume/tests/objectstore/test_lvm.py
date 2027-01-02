@@ -270,6 +270,11 @@ class TestLvm:
         assert self.lvm.db_device_path == '/dev/foo2'
         assert self.lvm.block_lv.set_tags.mock_calls == [call({
             'ceph.type': 'block',
+            'ceph.vdo': '0',
+            'ceph.db_uuid': 'c6798f59-01',
+            'ceph.db_device': '/dev/foo2',
+            'ceph.wal_uuid': 'c6798f59-01',
+            'ceph.wal_device': '/dev/foo1',
             })]
         assert not self.lvm.prepare_dmcrypt.called
         assert self.lvm.osd_mkfs.called
@@ -405,6 +410,9 @@ class TestLvm:
         self.lvm.setup_metadata_devices()
         m_create_lv.assert_not_called()
         m_set_tags.assert_not_called()
+        assert self.lvm.db_device_path == '/dev/foo1'
+        assert self.lvm.tags['ceph.db_uuid'] == 'c6798f59-01'
+        assert self.lvm.tags['ceph.db_device'] == '/dev/foo1'
 
     def test_get_osd_device_path_lv_block(self):
         lvs = [Volume(lv_name='lv_foo',
@@ -468,7 +476,7 @@ class TestLvm:
                      vg_name='vg_foo',
                      lv_tags='ceph.type=block,ceph.block_uuid=fake-block-uuid,ceph.db_uuid=fake-db-uuid,ceph.osd_id=0,ceph.osd_fsid=abcd,ceph.cluster_name=ceph',
                      lv_uuid='fake-block-uuid')]
-        self.lvm.get_osd_device_path(lvs, 'db')
+        assert self.lvm.get_osd_device_path(lvs, 'db') == '/dev/sda1'
 
     @patch('ceph_volume.util.disk.get_device_from_partuuid')
     def test_get_osd_device_path_phys_raises_exception(self, m_get_device_from_partuuid):
