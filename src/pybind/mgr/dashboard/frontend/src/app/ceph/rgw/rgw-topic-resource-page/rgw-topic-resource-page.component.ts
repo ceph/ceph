@@ -39,7 +39,7 @@ export class RgwTopicResourcePageComponent implements OnInit, OnDestroy {
     );
 
     this.sub.add(
-      this.route.parent?.paramMap.subscribe((pm: ParamMap) => {
+      this.route.paramMap.subscribe((pm: ParamMap) => {
         this.loadTopic(pm.get('name') ?? '');
       })
     );

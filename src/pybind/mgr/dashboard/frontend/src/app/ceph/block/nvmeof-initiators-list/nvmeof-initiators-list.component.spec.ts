@@ -71,7 +71,7 @@ describe('NvmeofInitiatorsListComponent', () => {
         {
           provide: ActivatedRoute,
           useValue: {
-            parent: { params: routeParams$.asObservable() },
+            params: routeParams$.asObservable(),
             queryParams: queryParams$.asObservable()
           }
         },

@@ -108,7 +108,7 @@ export class SmbShareFormComponent extends CdForm implements OnInit {
     this.action = this.isEdit ? this.actionLabels.EDIT : this.actionLabels.CREATE;
   }
   ngOnInit() {
-    this.clusterId = this.route.snapshot.parent?.paramMap.get('cluster_id') ?? '';
+    this.clusterId = this.route.snapshot.paramMap.get('cluster_id') ?? '';
     this.route.params.subscribe((params: { shareId?: string }) => {
       this.share_id = params.shareId;
     });

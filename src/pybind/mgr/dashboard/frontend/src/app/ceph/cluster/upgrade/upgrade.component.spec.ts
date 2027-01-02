@@ -165,6 +165,21 @@ describe('UpgradeComponent', () => {
     expect(upgradeBtn.disabled).toBeFalsy();
   });
 
+  it('should not allow upgrade when the mgr map is missing', () => {
+    upgradeInfoSpy.and.returnValue(
+      of({
+        image: 'quay.io/ceph-test/ceph',
+        registry: 'quay.io',
+        versions: ['18.1.0', '18.1.1', '18.1.2']
+      })
+    );
+    getHealthSpy.and.returnValue(of({ ...healthPayload, mgr_map: null }));
+    component.ngOnInit();
+    fixture.detectChanges();
+    const upgradeBtn = fixture.debugElement.nativeElement.querySelector('#upgrade');
+    expect(upgradeBtn.disabled).toBeTruthy();
+  });
+
   it('should show the error message when the upgrade fetch fails', () => {
     upgradeInfoSpy.and.returnValue(of(null));
     component.errorMessage = 'Failed to retrieve';

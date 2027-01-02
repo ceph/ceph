@@ -226,14 +226,13 @@ export class RgwMultisiteSyncPolicyResourcePageComponent implements OnInit, OnDe
     );
 
     this.sub.add(
-      combineLatest([
-        this.route.parent?.paramMap ?? this.route.paramMap,
-        this.route.parent?.queryParamMap ?? this.route.queryParamMap
-      ]).subscribe(([pm, queryPm]: [ParamMap, ParamMap]) => {
-        this.groupName = pm.get('groupName') || '';
-        this.bucketName = queryPm.get('bucketName') || '';
-        this.loadData();
-      })
+      combineLatest([this.route.paramMap, this.route.queryParamMap]).subscribe(
+        ([pm, queryPm]: [ParamMap, ParamMap]) => {
+          this.groupName = pm.get('groupName') || '';
+          this.bucketName = queryPm.get('bucketName') || '';
+          this.loadData();
+        }
+      )
     );
   }
 

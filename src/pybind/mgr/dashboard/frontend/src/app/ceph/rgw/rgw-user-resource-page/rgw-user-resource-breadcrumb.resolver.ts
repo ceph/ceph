@@ -8,7 +8,7 @@ import { BreadcrumbsResolver, IBreadcrumb } from '~/app/shared/models/breadcrumb
 })
 export class RgwUserResourceBreadcrumbResolver extends BreadcrumbsResolver {
   resolve(route: ActivatedRouteSnapshot): IBreadcrumb[] {
-    const uid = route.params?.uid || route.parent?.params?.uid || '';
+    const uid = route.params?.uid || '';
     const section =
       route.firstChild?.url?.[0]?.path ||
       route.params?.section ||

@@ -39,11 +39,7 @@ export class NvmeofListenersFormComponent implements OnInit {
     this.route.queryParams.subscribe((params) => {
       this.group = params?.['group'];
     });
-    // subsystem_nqn can be in route.params (create/:subsystem_nqn/listener)
-    // or route.parent.params (subsystems/:subsystem_nqn > add/listener)
-    const params = this.route.snapshot.params;
-    const parentParams = this.route.parent?.snapshot.params;
-    this.subsystemNQN = params?.['subsystem_nqn'] || parentParams?.['subsystem_nqn'];
+    this.subsystemNQN = this.route.snapshot.params?.['subsystem_nqn'];
   }
 
   onSubmit(payload: { listeners: ListenerItem[] }) {

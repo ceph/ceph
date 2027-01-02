@@ -100,7 +100,7 @@ export class HostResourcePageComponent implements OnInit, OnDestroy {
   ngOnInit(): void {
     this.section = this.route.snapshot.data['section'] ?? '';
     this.sub.add(
-      this.route.parent?.paramMap.subscribe((pm: ParamMap) => {
+      this.route.paramMap.subscribe((pm: ParamMap) => {
         this.hostname = pm.get('hostname') ?? '';
         this.loadOverview();
         // Hardware is only shown on the overview tab.

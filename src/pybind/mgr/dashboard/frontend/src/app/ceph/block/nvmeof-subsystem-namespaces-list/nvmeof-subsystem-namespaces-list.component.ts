@@ -52,7 +52,7 @@ export class NvmeofSubsystemNamespacesListComponent implements OnInit, OnDestroy
   }
 
   ngOnInit() {
-    combineLatest([this.route.parent?.params, this.route.queryParams])
+    combineLatest([this.route.params, this.route.queryParams])
       .pipe(takeUntil(this.destroy$))
       .subscribe(([params, qp]) => {
         this.subsystemNQN = params['subsystem_nqn'];

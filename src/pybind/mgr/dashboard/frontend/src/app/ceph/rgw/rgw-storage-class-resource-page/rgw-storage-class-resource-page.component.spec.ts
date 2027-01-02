@@ -27,9 +27,7 @@ describe('RgwStorageClassResourcePageComponent', () => {
     routeParamMap = new Subject<any>();
     routeData = new Subject<any>();
     route = {
-      parent: {
-        paramMap: routeParamMap.asObservable()
-      },
+      paramMap: routeParamMap.asObservable(),
       data: routeData.asObservable()
     };
 

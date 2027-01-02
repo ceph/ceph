@@ -111,7 +111,7 @@
 }
 @if (isPGStatePanelOpen) {
   <cd-side-panel
-    [headerText]="'Placement groups  (' + health?.pgs?.total + ')'"
+    [headerText]="'Placement groups  (' + (health?.pgs?.total ?? 0) + ')'"
     [expanded]="isPGStatePanelOpen"
     size="md"
     (closed)="togglePGStatesPanel()"

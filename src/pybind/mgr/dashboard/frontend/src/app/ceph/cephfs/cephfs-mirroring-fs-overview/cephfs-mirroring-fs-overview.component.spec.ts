@@ -101,9 +101,7 @@ describe('CephfsMirroringFsOverviewComponent', () => {
         {
           provide: ActivatedRoute,
           useValue: {
-            parent: {
-              paramMap: of(convertToParamMap({ fsName: 'myfs' }))
-            }
+            paramMap: of(convertToParamMap({ fsName: 'myfs' }))
           }
         },
         { provide: CephfsService, useValue: cephfsServiceMock },
@@ -173,7 +171,7 @@ describe('CephfsMirroringFsOverviewComponent helpers', () => {
       providers: [
         {
           provide: ActivatedRoute,
-          useValue: { parent: { paramMap: of(convertToParamMap({ fsName: 'myfs' })) } }
+          useValue: { paramMap: of(convertToParamMap({ fsName: 'myfs' })) }
         },
         {
           provide: CephfsService,

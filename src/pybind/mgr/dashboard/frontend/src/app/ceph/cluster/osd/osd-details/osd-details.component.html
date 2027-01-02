@@ -14,7 +14,7 @@
       >
       <ng-template ngbNavContent>
         <cd-device-list
-          [osdId]="osd?.id"
+          [osdId]="osd?.id ?? null"
           [hostname]="selection?.host?.name"
           [osdList]="true"
         ></cd-device-list>
@@ -59,7 +59,7 @@
         >Device health</a
       >
       <ng-template ngbNavContent>
-        <cd-smart-list [osdId]="osd?.id"></cd-smart-list>
+        <cd-smart-list [osdId]="osd?.id ?? null"></cd-smart-list>
       </ng-template>
     </ng-container>
     <ng-container ngbNavItem="performance-counter">

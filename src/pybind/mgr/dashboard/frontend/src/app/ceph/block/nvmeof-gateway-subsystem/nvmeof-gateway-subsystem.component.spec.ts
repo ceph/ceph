@@ -70,9 +70,7 @@ describe('NvmeofGatewaySubsystemComponent', () => {
         {
           provide: ActivatedRoute,
           useValue: {
-            parent: {
-              params: of({ group: 'group1' })
-            }
+            params: of({ group: 'group1' })
           }
         }
       ]

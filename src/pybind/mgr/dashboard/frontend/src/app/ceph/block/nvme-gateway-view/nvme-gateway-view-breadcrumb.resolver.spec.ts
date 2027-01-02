@@ -19,26 +19,8 @@ describe('NvmeGatewayViewBreadcrumbResolver', () => {
     expect(resolver).toBeTruthy();
   });
 
-  it('should resolve breadcrumb with group name from parent params', () => {
-    route.params = {};
-    Object.defineProperty(route, 'parent', {
-      value: { params: { group: 'test-group' } },
-      writable: true
-    });
-
-    spyOn(resolver, 'getFullPath').and.returnValue('full/path/test-group');
-
-    const result = resolver.resolve(route);
-
-    expect(result).toEqual([{ text: 'test-group', path: 'full/path/test-group' }]);
-  });
-
-  it('should resolve breadcrumb with group name from current params', () => {
+  it('should resolve breadcrumb with group name from route params', () => {
     route.params = { group: 'test-group' };
-    Object.defineProperty(route, 'parent', {
-      value: { params: {} },
-      writable: true
-    });
     spyOn(resolver, 'getFullPath').and.returnValue('full/path/test-group');
 
     const result = resolver.resolve(route);

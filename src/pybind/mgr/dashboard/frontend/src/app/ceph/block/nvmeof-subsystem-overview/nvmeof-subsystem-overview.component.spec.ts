@@ -42,7 +42,7 @@ describe('NvmeofSubsystemOverviewComponent', () => {
   };
 
   const defaultActivatedRoute = {
-    parent: { params: of({ subsystem_nqn: 'nqn.2016-06.io.spdk:cnode1' }) },
+    params: of({ subsystem_nqn: 'nqn.2016-06.io.spdk:cnode1' }),
     queryParams: of({ group: 'group1' })
   };
 
@@ -154,7 +154,7 @@ describe('NvmeofSubsystemOverviewComponent', () => {
 
   it('should not fetch when subsystemNQN is missing', fakeAsync(async () => {
     TestBed.resetTestingModule();
-    const noNqnRoute = { parent: { params: of({}) }, queryParams: of({ group: 'group1' }) };
+    const noNqnRoute = { params: of({}), queryParams: of({ group: 'group1' }) };
     const f = await createTestBed([], mockSubsystem, noNqnRoute);
     const newService = TestBed.inject(NvmeofService);
     expect(newService.getSubsystem).not.toHaveBeenCalled();

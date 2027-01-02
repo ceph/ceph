@@ -99,7 +99,7 @@ export class PoolResourcePageComponent implements OnInit, OnDestroy {
     this.section = this.route.snapshot.data['section'] ?? '';
 
     this.sub.add(
-      this.route.parent?.paramMap
+      this.route.paramMap
         .pipe(
           switchMap((pm: ParamMap) => {
             this.poolName = pm.get('name') ?? '';

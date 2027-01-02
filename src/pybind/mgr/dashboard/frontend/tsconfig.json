@@ -15,19 +15,22 @@
     "noImplicitThis": true,
     "noImplicitReturns": true,
     "noImplicitAny": false,
-    "ignoreDeprecations": "5.0",
+    "ignoreDeprecations": "6.0",
+    "strict": false,
     "target": "ES2022",
     "module": "ES2022",
-    "baseUrl": "./",
     "resolveJsonModule": true,
     "paths": {
-      "~/*": ["src/*"],
-      "timers": ["node_modules/timers-browserify"],
-      "stream": ["node_modules/stream-browserify"],
-      "chart.js/dist/types/utils": ["node_modules/chart.js/dist/types/utils.d.ts"]
+      "~/*": ["./src/*"],
+      "timers": ["./node_modules/timers-browserify"],
+      "stream": ["./node_modules/stream-browserify"],
+      "chart.js/dist/types/utils": ["./node_modules/chart.js/dist/types/utils.d.ts"]
     },
-    "typeRoots": ["node_modules/@types"],
+    "typeRoots": ["./node_modules/@types"],
     "allowJs": true
+  },
+  "angularCompilerOptions": {
+    "strictTemplates": false
   },
   "ts-node": {
     "compilerOptions": {

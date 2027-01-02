@@ -50,9 +50,7 @@ describe('RgwTopicResourcePageComponent', () => {
           provide: ActivatedRoute,
           useValue: {
             data: of({ section: 'overview' }),
-            parent: {
-              paramMap: of(convertToParamMap({ name: 'test-topic' }))
-            }
+            paramMap: of(convertToParamMap({ name: 'test-topic' }))
           }
         }
       ]
