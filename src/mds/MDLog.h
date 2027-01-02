@@ -72,7 +72,9 @@ class MDSRank;
 class LogSegment;
 class ESubtreeMap;
 
+class CDir;
 struct BacktraceBatch;
+struct BacktraceOp;
 
 class MDLog {
 public:
@@ -191,9 +193,16 @@ public:
   bool is_trim_slow() const;
 
   // Called from the finisher thread.
-  void queue_backtrace_batch(std::shared_ptr<BacktraceBatch> batch);
-  void backtrace_op_done(std::shared_ptr<BacktraceBatch> batch, size_t idx,
-			 int r);
+  void queue_backtrace_ops(std::vector<std::shared_ptr<BacktraceOp>>&& ops);
+  void backtrace_op_done(std::shared_ptr<BacktraceOp> bop, int r);
+
+  // Under mds_lock.
+  // Commit a directory that keeps a segment from expiring.  The upkeep
+  // thread does it, a few directories per turn of mds_lock.
+  void expire_dir(CDir *dir, MDSContext *fin, int op_prio);
+  void expire_backtraces(uint64_t seq, std::shared_ptr<BacktraceBatch> batch);
+  void backtrace_unpinned();
+  void backtrace_skipped(std::shared_ptr<BacktraceBatch> const& batch);
 
 protected:
   struct PendingEvent {
@@ -328,8 +337,15 @@ protected:
   // mds_log_expire_backtrace_max_inflight at a time, so that a segment
   // full of new files does not flood the OSDs and hold up the journal.
   // Finisher thread only.
-  std::deque<std::shared_ptr<BacktraceBatch>> backtrace_batches;
+  std::deque<std::shared_ptr<BacktraceOp>> backtrace_ops;
   uint64_t backtrace_inflight = 0;
+
+  // Inodes auth pinned for a backtrace write, and the segments that have
+  // more to pin.  The oldest segment goes first, the journal is trimmed
+  // from there.  Under mds_lock.
+  void pin_backtraces();
+  uint64_t backtrace_pins = 0;
+  std::multimap<uint64_t, std::shared_ptr<BacktraceBatch>> waiting_backtraces;
 
 private:
   friend class C_MaybeExpiredSegment;
@@ -350,7 +366,17 @@ private:
   void write_head(MDSContext *onfinish);
 
   void trim();
+  void commit_open_file_table();
+  void commit_expiring_dirs();
   void log_trim_upkeep(void);
+
+  struct ExpiringDir {
+    std::vector<MDSContext*> waiters;
+    int op_prio = 0;
+  };
+  // directories to commit, auth pinned; protected by mds_lock
+  std::map<CDir*, ExpiringDir> expiring_dirs;
+  CDir *last_expiring_dir = nullptr; // only compared, may be gone
 
   bool debug_subtrees;
   std::atomic_uint64_t event_large_threshold; // accessed by submit thread

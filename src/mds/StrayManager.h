@@ -82,7 +82,8 @@ public:
   void queue_delayed(CDentry *dn);
 
   /**
-   * Eval strays in the delayed_eval_stray list
+   * Eval strays in the delayed_eval_stray list.  Stops after a few
+   * and leaves the rest to the finisher.
    */
   void advance_delayed();
 
@@ -141,6 +142,7 @@ protected:
   friend class StrayManagerLogContext;
   friend class StrayManagerContext;
 
+  friend class C_IO_AdvanceDelayed;
   friend class C_StraysFetched;
   friend class C_RetryEnqueue;
   friend class C_PurgeStraysLogged;
@@ -238,6 +240,9 @@ protected:
 
   // Stray dentries
   uint64_t num_strays_delayed = 0;
+  // the finisher is going to call advance_delayed()
+  bool advance_delayed_queued = false;
+  void kick_delayed();
   /**
    * Entries that have entered enqueue() but not been persistently
    * recorded by PurgeQueue yet

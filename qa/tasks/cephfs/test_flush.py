@@ -116,3 +116,101 @@ class TestFlush(CephFSTestCase):
         with self.assertRaises(ObjectNotFound):
             self.fs.read_backtrace(file_ino)
         self.assertEqual(self.fs.list_dirfrag(ROOT_INO), [])
+
+    def _set_mds_config(self, opt, val):
+        self.addCleanup(self.config_rm, 'mds', opt)
+        self.config_set('mds', opt, val)
+
+    def _restart_and_list(self):
+        """
+        List the file system as the MDS finds it after a restart.
+        """
+        self.mount_a.umount_wait()
+        self.fs.fail()
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        return self._list()
+
+    def _list(self):
+        p = self.mount_a.run_shell(["find", ".", "-mindepth", "1"])
+        return sorted(p.stdout.getvalue().splitlines())
+
+    def test_flush_many_dirs(self):
+        """
+        That the directories an expiring journal segment waits for are
+        committed by the log trim thread, in more than one turn.
+        """
+        ndirs = 100
+        nfiles = 50
+
+        def get_turns():
+            perf = self.fs.rank_asok(['perf', 'dump', 'mds_phase', 'log_trim'])
+            return perf['mds_phase']['log_trim']['avgcount']
+
+        self._set_mds_config('mds_enable_phase_tracker', 'true')
+        # Leave the segments to the flush below.
+        self._set_mds_config('mds_log_max_segments', 100000)
+        self.wait_until_true(lambda: get_turns() > 0, timeout=60)
+
+        self.mount_a.run_shell_payload(
+            f"for d in $(seq {ndirs}); do mkdir d_$d && "
+            f"(cd d_$d && touch $(seq {nfiles})) || exit 1; done")
+        dir_inos = [self.mount_a.path_to_ino(f"d_{d}")
+                    for d in (1, ndirs // 2, ndirs)]
+        before = self._list()
+        self.assertEqual(len(before), ndirs * (nfiles + 1))
+
+        # Keep the periodic trim out of the way.  It adds two turns at most
+        # if it starts nevertheless.
+        self._set_mds_config('mds_log_trim_upkeep_interval', 60000)
+        last = [None]
+
+        def is_idle():
+            prev, last[0] = last[0], get_turns()
+            return prev == last[0]
+        self.wait_until_true(is_idle, timeout=60, period=4)
+
+        flush_data = self.fs.flush()
+        self.assertEqual(flush_data['return_code'], 0)
+        self.assertGreater(get_turns() - last[0], 2)
+
+        # The flush has waited for the commits.
+        for ino in dir_inos:
+            self.assertEqual(len(self.fs.list_dirfrag(ino)), nfiles)
+        self.assertEqual(self._restart_and_list(), before)
+
+    def test_change_dirs_during_trim(self):
+        """
+        That directories can be changed, renamed and removed while the log
+        trim thread has them queued for a commit, and nothing is lost.
+        """
+        # Small segments and a short journal, so that it is trimmed all the
+        # time.
+        self._set_mds_config('mds_log_events_per_segment', 10)
+        self._set_mds_config('mds_log_max_segments', 8)
+
+        def get_expired():
+            return self.fs.rank_asok(['perf', 'dump', 'mds_log',
+                                      'segex'])['mds_log']['segex']
+
+        expired = get_expired()
+        self.mount_a.run_shell_payload("""
+            set -e
+            for r in $(seq 5); do
+                for d in $(seq 40); do
+                    mkdir r${r}_$d
+                    (cd r${r}_$d && touch $(seq 20))
+                done
+                for d in $(seq 1 4 40); do rm -r r${r}_$d; done
+                for d in $(seq 2 4 40); do mv r${r}_$d moved${r}_$d; done
+                for d in $(seq 3 4 40); do rm r${r}_$d/1; touch r${r}_$d/new; done
+            done
+        """)
+        before = self._list()
+        self.assertEqual(len(before), 5 * 30 * 21)
+        self.wait_until_true(lambda: get_expired() - expired > 50, timeout=120)
+
+        self.assertEqual(self._restart_and_list(), before)
+        flush_data = self.fs.flush()
+        self.assertEqual(flush_data['return_code'], 0)

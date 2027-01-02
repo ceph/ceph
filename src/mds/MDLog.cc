@@ -14,6 +14,7 @@
  */
 
 #include "MDLog.h"
+#include "CDir.h"
 #include "MDSRank.h"
 #include "MDCache.h"
 #include "LogEvent.h"
@@ -806,19 +807,102 @@ bool MDLog::is_trim_slow() const {
   return (segments.size() > (size_t)(max_segments * log_warn_factor));
 }
 
+void MDLog::expire_dir(CDir *dir, MDSContext *fin, int op_prio)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(mds->mds_lock));
+
+  // Segments that expire together mostly wait for the same directories.
+  // One commit is enough for all of them.
+  auto [it, inserted] = expiring_dirs.try_emplace(dir);
+  if (inserted) {
+    // stays here, and ours, until it is committed
+    dir->auth_pin(this);
+  }
+  it->second.waiters.push_back(fin);
+  it->second.op_prio = std::max(it->second.op_prio, op_prio);
+  cond.notify_one();
+}
+
+void MDLog::commit_expiring_dirs()
+{
+  // Encoding the dirty dentries of a directory takes up to milliseconds.
+  static constexpr auto max_hold = std::chrono::milliseconds(1);
+
+  const auto start = std::chrono::steady_clock::now();
+  while (!expiring_dirs.empty()) {
+    // go round, so that every directory gets its turn
+    auto it = expiring_dirs.upper_bound(last_expiring_dir);
+    if (it == expiring_dirs.end())
+      it = expiring_dirs.begin();
+    auto node = expiring_dirs.extract(it);
+    CDir *dir = last_expiring_dir = node.key();
+    for (auto fin : node.mapped().waiters) {
+      if (dir->get_committed_version() >= dir->get_version()) {
+	// somebody else committed it meanwhile
+	mds->queue_waiter(fin);
+      } else {
+	dir->commit(0, fin, true, node.mapped().op_prio);
+      }
+    }
+    dir->auth_unpin(this);
+
+    if (std::chrono::steady_clock::now() - start >= max_hold)
+      break;
+  }
+}
+
+void MDLog::commit_open_file_table()
+{
+  std::unique_lock locker{submit_mutex};
+  if (!mds->mdcache->is_readonly() && !segments.empty())
+    try_to_commit_open_file_table(get_last_segment_seq());
+}
+
 void MDLog::log_trim_upkeep(void) {
   ceph_pthread_setname("mds-log-trim");
 
   dout(10) << dendl;
 
   std::unique_lock mds_lock(mds->mds_lock);
-  while (!upkeep_log_trim_shutdown.load()) {
-    if (mds->is_active() || mds->is_stopping()) {
-      MDSPhaseTracker::Timer phase_timer(&mds->phase_tracker, l_mdsp_log_trim);
-      trim();
-    }
 
-    cond.wait_for(mds_lock, g_conf().get_val<std::chrono::milliseconds>("mds_log_trim_upkeep_interval"));
+  // Every request waits while this thread has mds_lock.  Trimming the log is
+  // a lot of work: do it in parts, and leave mds_lock to the others for a
+  // multiple of the time it was held for a part.  Just to queue for it again
+  // would let in no more than a request or two between the parts.
+  using clock = std::chrono::steady_clock;
+  auto next_trim = clock::now();
+  bool behind = false;
+  auto part = [&](auto&& work) {
+    const auto start = clock::now();
+    {
+      MDSPhaseTracker::Timer phase_timer(&mds->phase_tracker, l_mdsp_log_trim);
+      work();
+    }
+    // take up to half of the time if that is not enough to keep up
+    const auto pause = (clock::now() - start) * (behind ? 1 : 4);
+    cond.wait_for(mds_lock, pause, [this] {
+      return upkeep_log_trim_shutdown.load();
+    });
+  };
+  auto can_trim = [&] { return mds->is_active() || mds->is_stopping(); };
+
+  while (!upkeep_log_trim_shutdown.load()) {
+    if (clock::now() >= next_trim) {
+      next_trim = clock::now() +
+	g_conf().get_val<std::chrono::milliseconds>("mds_log_trim_upkeep_interval");
+      // directories left from the last time?
+      behind = !expiring_dirs.empty();
+      if (can_trim())
+	part([this] { trim(); });
+      if (can_trim() && !upkeep_log_trim_shutdown.load())
+	part([this] { commit_open_file_table(); });
+    } else if (!expiring_dirs.empty()) {
+      part([this] { commit_expiring_dirs(); });
+    } else {
+      cond.wait_until(mds_lock, next_trim, [this] {
+	return upkeep_log_trim_shutdown.load() || !expiring_dirs.empty();
+      });
+    }
   }
   dout(10) << __func__ << ": finished" << dendl;
 }
@@ -930,8 +1014,6 @@ void MDLog::trim()
   }
 
   ceph_assert(locker.owns_lock());
-
-  try_to_commit_open_file_table(get_last_segment_seq());
 
   _trim_expired_segments(locker);
 }

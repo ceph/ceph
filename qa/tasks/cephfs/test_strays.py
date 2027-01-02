@@ -1640,6 +1640,38 @@ touch pin/placeholder
         self.mount_a.run_shell(["rm", "-rf", "kill_unlink_hl_test"])
         self.mount_a.run_shell(["rm", "-rf", "kill_unlink_hl_recovery"])
 
+    def test_delayed_strays_in_batches(self):
+        """
+        That all delayed strays are evaluated soon after a cache trim has
+        started on them, although it only does a small batch itself.
+        """
+        file_count = 2000
+
+        # Let the strays pile up.
+        self.addCleanup(self.config_rm, 'mds', 'mds_cache_trim_interval')
+        self.config_set('mds', 'mds_cache_trim_interval', 3600)
+
+        self.mount_a.create_n_files("delete_me/file", file_count)
+        created = self.get_mdc_stat("strays_created")
+        enqueued = self.get_mdc_stat("strays_enqueued")
+        self.mount_a.run_shell(["rm", "-rf", "delete_me"])
+        self._wait_for_counter("mds_cache", "strays_created",
+                               created + file_count + 1)
+        self.assertGreater(self.get_mdc_stat("num_strays_delayed"),
+                           file_count // 2)
+
+        # One batch per trim would take two minutes.
+        self.config_set('mds', 'mds_cache_trim_interval', 1)
+        self.wait_until_true(
+            lambda: self.get_mdc_stat("num_strays_delayed") == 0,
+            timeout=60)
+
+        # The files are purged, and the MDS still works.
+        self._wait_for_counter("mds_cache", "strays_enqueued",
+                               enqueued + file_count + 1)
+        self._wait_for_counter("mds_cache", "num_strays", 0)
+        self.mount_a.run_shell(["touch", "after"])
+
 
 class TestStrayRenameRace(CephFSTestCase):
     CLIENTS_REQUIRED = 4
