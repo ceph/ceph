@@ -2996,9 +2996,9 @@ void CInode::add_waiter(uint64_t tag, MDSContext *c)
   MDSCacheObject::add_waiter(tag, c);
 }
 
-void CInode::take_waiting(uint64_t mask, MDSContext::vec& ls)
+void CInode::take_waiting(waitmask_t mask, MDSContext::vec& ls)
 {
-  if ((mask & WAIT_DIR) && !waiting_on_dir.empty()) {
+  if ((mask & waitmask_t(WAIT_DIR)).any() && !waiting_on_dir.empty()) {
     // take all dentry waiters
     while (!waiting_on_dir.empty()) {
       auto it = waiting_on_dir.begin();

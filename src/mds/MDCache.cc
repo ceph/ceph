@@ -3204,8 +3204,10 @@ void MDCache::handle_mds_recovery(mds_rank_t who)
   dout(7) << "handle_mds_recovery mds." << who << dendl;
 
   // exclude all discover waiters. kick_discovers() will do the job
-  static const uint64_t i_mask = CInode::WAIT_ANY_MASK & ~CInode::WAIT_DIR;
-  static const uint64_t d_mask = CDir::WAIT_ANY_MASK & ~CDir::WAIT_DENTRY;
+  static const auto i_mask =
+    CInode::WAIT_ANY_MASK & ~MDSCacheObject::waitmask_t(CInode::WAIT_DIR);
+  static const auto d_mask =
+    CDir::WAIT_ANY_MASK & ~MDSCacheObject::waitmask_t(CDir::WAIT_DENTRY);
 
   MDSContext::vec waiters;
 
@@ -3260,6 +3262,8 @@ void MDCache::handle_mds_recovery(mds_rank_t who)
   kick_find_ino_peers(who);
 
   // queue them up.
+  dout(10) << "handle_mds_recovery mds." << who << " woke " << waiters.size()
+	   << " waiters" << dendl;
   mds->queue_waiters(waiters);
 }
 

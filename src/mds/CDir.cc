@@ -1363,9 +1363,9 @@ void CDir::add_waiter(uint64_t tag, MDSContext *c)
 
 
 /* NOTE: this checks dentry waiters too */
-void CDir::take_waiting(uint64_t mask, MDSContext::vec& ls)
+void CDir::take_waiting(waitmask_t mask, MDSContext::vec& ls)
 {
-  if ((mask & WAIT_DENTRY) && !waiting_on_dentry.empty()) {
+  if ((mask & waitmask_t(WAIT_DENTRY)).any() && !waiting_on_dentry.empty()) {
     // take all dentry waiters
     for (const auto &p : waiting_on_dentry) {
       dout(10) << "take_waiting dentry " << p.first.name
