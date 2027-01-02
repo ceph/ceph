@@ -22,6 +22,196 @@ Tentacle is the 20th stable release of Ceph.
    when it shipped -- v19.2.6 postdates v20.2.3, so v19.2.6 to v20.2.3 was never
    a tested combination.
 
+v20.2.7 Tentacle
+================
+
+This is the seventh minor release in the Tentacle series. We recommend that all clusters running an earlier release update to this release.
+
+Release Date
+------------
+
+TBD
+
+Notable Changes
+---------------
+
+RADOS / OSD / BlueStore
+-----------------------
+
+* Erasure coding: fixed a bug in pools with ``allow_ec_optimizations`` that could return zeros in place of written data, with no error and nothing reported by deep scrub. Clusters that use this option should upgrade.
+* Erasure coding: fixed a second bug in pools with ``allow_ec_optimizations``. If an OSD failure caused the rollback of a truncate to a size that is not aligned to 4 KiB, zeros could be restored in place of the original data or parity, with no error at the time.
+* BlueFS: fixed an assert that aborted OSDs at startup on hosts with a page size larger than 4 KiB, such as 16 KiB or 64 KiB aarch64 kernels. The regression was introduced in v20.2.3.
+* BlueFS: fixed a race that could lose a file's metadata update although ``fsync`` returned success. At the next start, the OSD could fail with the RocksDB error ``Corruption: file is too short``.
+* New pools with the PG autoscaler on now start with ``osd_pool_default_pg_num`` placement groups instead of 1. Pool creation fails if the new pool would exceed ``mon_max_pg_per_osd``; the new flag ``--force-pg-limit`` overrides this check.
+* Fixed several SnapMapper issues, including clones left without snap mapper entries, which scrub reported as errors, and slow rescans of purged snapshots.
+* OSD and MDS daemons no longer drop and re-establish their Manager sessions every ``ms_connection_idle_timeout``.
+* Fixed a Monitor crash when ``allow_standby_replay`` is set within ``ceph fs new``.
+* Fixed the offline PG check in the Manager, which could skip PGs whose last acting OSD was not in the checked set.
+* Fixed false "stuck peering" warnings.
+
+RGW (RADOS Gateway)
+-----------------------
+
+* ``CopyObject`` now applies the default encryption of the destination bucket, and can re-encrypt an object in place.
+* Added support for ``BlockedEncryptionTypes`` in the bucket encryption configuration, which can block new SSE-C uploads. The new option ``rgw_s3_block_sse_c_by_default`` applies this to new buckets.
+* The Beast frontend can now reload SSL certificates without a restart. Set the new ``ssl_reload`` option to an interval in seconds. It is off by default.
+* Lua scripting: added a ``postAuth`` hook that runs after authorization, and access to bucket tags.
+* Authenticated cross-origin requests are now verified against the CORS rules, and a crash in CORS preflight handling is fixed.
+* Backported fixes for restoring objects from cloud storage.
+* Fixed ``DeleteObjectTagging`` resetting the modification time of an object.
+* Fixed the sync status of a period during multisite failover and failback, a regression introduced in v20.2.2.
+* Fixed several issues in ``radosgw-admin bucket radoslist`` and ``rgw-gap-list``.
+
+CephFS
+-----------------------
+
+* Subvolume group pins can now be set on the default group, ``_nogroup``.
+* MDS: fixed an MDS that could stay in ``up:rejoin`` when a directory object is missing, and a rank that could stay in ``up:stopping`` because of stray reintegration requests.
+* MDS: fixed several aborts with multiple active ranks.
+* Fixed a client hang when stale sessions are closed.
+* Fixed ``ceph_readdirplus_r()`` skipping a directory entry at a fragment boundary.
+* Backported bug fixes for ``cephfs-mirror``.
+
+RBD
+-----------------------
+
+* Setting and removing image metadata no longer requires the exclusive lock, unless journaling is enabled.
+* Updates to removed group snapshots are now rejected.
+
+cephadm / ceph-volume
+-----------------------
+
+* OSD and MDS keyrings are now rotated during an upgrade when a health warning reports an insecure key type for the daemon.
+* When cephadm redeploys or reconfigures an OSD on its own, it now checks first that the OSD is safe to stop. Actions that the user schedules are not blocked.
+* Fixed staggered upgrades.
+* OSD specs with ``method: raw`` and encryption now require ``tpm2: true``. Use ``method: lvm`` for encryption without TPM2.
+* The node-proxy endpoints of the cephadm agent now require a node-proxy keyring.
+* ``ceph-volume`` no longer deadlocks when it writes many debug logs.
+
+Dashboard
+-----------------------
+
+* The CRUSH map viewer now uses the same order as ``ceph osd tree`` and keeps its expanded state on refresh.
+
+Platform and Packaging
+-----------------------
+
+* The release notes now come with Ceph: run ``man ceph-news`` on a host with the ``ceph-common`` package. This man page is not available on EL9.
+* The ISA erasure code plugin is now enabled for ppc64le.
+
+Changelog
+---------
+
+* bluefs: assert in append_try_flush aborts OSDs on 16K page-size hosts (`pr#72073 <https://github.com/ceph/ceph/pull/72073>`_, Ming Lei)
+* ceph-volume: fix deadlock when a lot of debug logs are generated (`pr#74292 <https://github.com/ceph/ceph/pull/74292>`_, Manuel Federanko)
+* ceph-volume: read ceph.conf as UTF-8 regardless of locale (`pr#74940 <https://github.com/ceph/ceph/pull/74940>`_, Abraham Pérez)
+* ceph.spec.in,cmake: do not build ceph-news(7) on EL9 (`pr#76115 <https://github.com/ceph/ceph/pull/76115>`_, Yuri Weinstein)
+* cephadm: don't exec the osd key rotation helper from /tmp (`pr#74472 <https://github.com/ceph/ceph/pull/74472>`_, Matthew N. Heler)
+* cephadm: fix staggered upgrade (`pr#69725 <https://github.com/ceph/ceph/pull/69725>`_, Guillaume Abrioux)
+* cephadm: reject raw encrypted OSD specs without TPM2 (`pr#73436 <https://github.com/ceph/ceph/pull/73436>`_, Guillaume Abrioux)
+* cephfs_mirror: A few bug fix backports (`pr#70945 <https://github.com/ceph/ceph/pull/70945>`_, Kotresh HR, Venky Shankar, Emmanuel Ferdman, Jos Collin)
+* client: advance the iterator in _kick_stale_sessions (`pr#73610 <https://github.com/ceph/ceph/pull/73610>`_, Anthony D'Atri)
+* cls/2pc_queue: skip NO_ID when the reservation id wraps (`pr#73872 <https://github.com/ceph/ceph/pull/73872>`_, Matthew N. Heler)
+* cls/rbd: reject updates to removed group snapshots (`pr#73532 <https://github.com/ceph/ceph/pull/73532>`_, Prasanna Kumar Kalever)
+* common/options: clarify osd_max_backfills vs osd_recovery_max_active (`pr#73112 <https://github.com/ceph/ceph/pull/73112>`_, Anthony D'Atri)
+* common/options: fix typos and improve language; mon: harmonize options fmt_desc with long_desc (`pr#73461 <https://github.com/ceph/ceph/pull/73461>`_, Anthony D'Atri, Ville Ojamo)
+* doc/cephfs: describe automatic reconnection after eviction (`pr#74575 <https://github.com/ceph/ceph/pull/74575>`_, Anthony D'Atri)
+* doc/rados/api: generate the librados Python reference from the classes (`pr#74482 <https://github.com/ceph/ceph/pull/74482>`_, Anthony D'Atri)
+* doc/rados/configuration: Remove wpq recommendation warning for EC clusters (`pr#72785 <https://github.com/ceph/ceph/pull/72785>`_, Sridhar Seshasayee)
+* erasure-code: Enable isa for ppc64le target (`pr#67848 <https://github.com/ceph/ceph/pull/67848>`_, T K Chandra Hasan)
+* handle presigned SigV2 requests (`pr#72387 <https://github.com/ceph/ceph/pull/72387>`_, Nithya Balachandran)
+* libcephfs/client: ceph_readdirplus_r() skips entry at a dirfrag hash boundary (`pr#71796 <https://github.com/ceph/ceph/pull/71796>`_, Md Mahamudur Rahaman Sajib)
+* librbd: relax exclusive lock requirement for image-meta set/rm (`pr#73284 <https://github.com/ceph/ceph/pull/73284>`_, Ilya Dryomov)
+* mds: add heartbeat_reset in open_undef_inodes_dirfrags (`pr#73025 <https://github.com/ceph/ceph/pull/73025>`_, Xiubo Li)
+* mds: clear `batch_op_map` when the batch op is released (`pr#71793 <https://github.com/ceph/ceph/pull/71793>`_, Max Kellermann)
+* mds: compute ephemeral split floor before requeuing pins (`pr#73863 <https://github.com/ceph/ceph/pull/73863>`_, Venky Shankar)
+* mds: do not advance snap_purged_thru on a partial dirfrag fetch (`pr#73861 <https://github.com/ceph/ceph/pull/73861>`_, Venky Shankar)
+* mds: do not let a newer openfiles header shrink the table on load (`pr#73865 <https://github.com/ceph/ceph/pull/73865>`_, Venky Shankar)
+* mds: do not replicate an xlocked dentry whose linkage is projected (`pr#73624 <https://github.com/ceph/ceph/pull/73624>`_, Xiubo Li, Anthony D'Atri)
+* mds: don't ack dirfrag replicas whose inode isn't replicated to the peer (`pr#74387 <https://github.com/ceph/ceph/pull/74387>`_, Anthony D'Atri)
+* mds: drop stray reintegration requests that will get no reply (`pr#74091 <https://github.com/ceph/ceph/pull/74091>`_, Anthony D'Atri)
+* mds: fix rejoin hang when dirfrag object is missing on disk (`pr#73027 <https://github.com/ceph/ceph/pull/73027>`_, Xiubo Li)
+* mds: reset heartbeat in cache-wide walks during resolve and rejoin (`pr#73074 <https://github.com/ceph/ceph/pull/73074>`_, Venky Shankar)
+* mds: take waiting flock on unlock if owner itself is waiting (`pr#71790 <https://github.com/ceph/ceph/pull/71790>`_, Max Kellermann)
+* mds: tolerate stale version in CDir::mark_dirty (`pr#71679 <https://github.com/ceph/ceph/pull/71679>`_, Xiubo Li)
+* mgr/cephadm: require a node-proxy keyring on agent GET endpoints (`pr#73101 <https://github.com/ceph/ceph/pull/73101>`_, Guillaume Abrioux)
+* mgr/cephadm: rotate OSD/MDS keyrings at upgrade time and based off health warnings (`pr#72755 <https://github.com/ceph/ceph/pull/72755>`_, Adam King)
+* mgr/cephadm: validate mgmt-gateway virtual_ip (`pr#72087 <https://github.com/ceph/ceph/pull/72087>`_, Redouane Kachach)
+* mgr/DaemonServer: _check_offlines_pgs must not skip PGs whose last acting OSD is not in the set (`pr#73230 <https://github.com/ceph/ceph/pull/73230>`_, Frédéric Nass)
+* mgr/dashboard : Carbonize configuration form (`pr#70466 <https://github.com/ceph/ceph/pull/70466>`_, Naman Munet, Abhishek Desai)
+* mgr/dashboard: fix dashboard and cephadm e2e CI failures (`pr#75886 <https://github.com/ceph/ceph/pull/75886>`_, Afreen Misbah, Naman Munet, David Galloway, Pedro Gonzalez Gomez, Aashish Sharma, Kefu Chai, Nizamudeen A, Abhishek Desai)
+* mgr/dashboard: order CRUSH map viewer like `ceph osd tree` (`pr#73451 <https://github.com/ceph/ceph/pull/73451>`_, Martin Vobruba)
+* mgr/dashboard: preserve CRUSH tree expanded state on refresh (`pr#73454 <https://github.com/ceph/ceph/pull/73454>`_, Martin Vobruba)
+* mgr/MgrClient: send keepalives on the mgr session (`pr#73343 <https://github.com/ceph/ceph/pull/73343>`_, Anthony D'Atri)
+* mgr/nfs: reuse CephfsClient for path checks and earmark resolver (`pr#72293 <https://github.com/ceph/ceph/pull/72293>`_, Shweta Bhosale)
+* mgr/orchestrator: accept device paths that contain colons (`pr#73437 <https://github.com/ceph/ceph/pull/73437>`_, Guillaume Abrioux)
+* mgr/progress: compare up set instead of acting set (`pr#68433 <https://github.com/ceph/ceph/pull/68433>`_, Kamoltat Sirivadhna)
+* mgr/prometheus: iterate over a copy of the rbd_stats pool ids (`pr#73158 <https://github.com/ceph/ceph/pull/73158>`_, Anthony D'Atri)
+* mgr/snap_schedule: do not assume wall clock does not tick (`pr#71752 <https://github.com/ceph/ceph/pull/71752>`_, Kefu Chai)
+* mgr: leave read balance scores out of the osd_map getter (`pr#74009 <https://github.com/ceph/ceph/pull/74009>`_, Anthony D'Atri)
+* mgr: lock DaemonState::lock, not ActivePyModules::lock, when reading daemon metadata (`pr#72721 <https://github.com/ceph/ceph/pull/72721>`_, Nitzan Mordechai)
+* mgr: take DaemonState::lock in get_daemon_health_metrics() (`pr#72540 <https://github.com/ceph/ceph/pull/72540>`_, Liang Zheng)
+* mon/OSDMonitor: keep size and bucket target for a pool created in degraded stretch mode (`pr#73122 <https://github.com/ceph/ceph/pull/73122>`_, Alex Ainscow)
+* mon: Avoid false stuck peering warning (`pr#71776 <https://github.com/ceph/ceph/pull/71776>`_, Mohit Agrawal)
+* mon: do not ack osd new until cephx can auth as osd.N (`pr#71968 <https://github.com/ceph/ceph/pull/71968>`_, Alexander Indenbaum)
+* mon: fix mon crash when using 'set allow_standby_replay' within 'fs new' (`pr#72613 <https://github.com/ceph/ceph/pull/72613>`_, Igor Fedotov)
+* Mon: Prevent pool creation if it will exceed mon_max_pg_per_osd (`pr#71034 <https://github.com/ceph/ceph/pull/71034>`_, Casey Bodley, Eric Zhang)
+* mon: simplify discard queue health warning (`pr#72854 <https://github.com/ceph/ceph/pull/72854>`_, Jaya Prakash)
+* monitoring/ceph-mixin/dashboards_out: Correct panel title in ceph-cluster-advanced.json (`pr#73085 <https://github.com/ceph/ceph/pull/73085>`_, Anthony D'Atri)
+* monitoring/ceph-mixin: scope test queries per dashboard (`pr#73253 <https://github.com/ceph/ceph/pull/73253>`_, Kefu Chai)
+* Ok to stop check for osd redeploy or reconfig (`pr#72033 <https://github.com/ceph/ceph/pull/72033>`_, Dan van der Ster, Shweta Bhosale)
+* os/bluestore/BlueFS: reserve the log-extension seq before releasing dirty.lock (`pr#71593 <https://github.com/ceph/ceph/pull/71593>`_, Igor Fedotov, Igro Fedotov, Ming Lei)
+* os/bluestore: Skip unconfigured allocators in free-score (`pr#71219 <https://github.com/ceph/ceph/pull/71219>`_, Manya Dogra)
+* osd/ECTransaction: do not re-clone data a truncate has already backed up (`pr#73988 <https://github.com/ceph/ceph/pull/73988>`_, Alex Ainscow)
+* osd/ECUtil: zero the gap between extents that share a page (`pr#73832 <https://github.com/ceph/ceph/pull/73832>`_, Alex Ainscow)
+* osd/PrimaryLogPG: mark omap dirty when copy_from replaces an object (`pr#73156 <https://github.com/ceph/ceph/pull/73156>`_, Alex Ainscow, Matty Williams)
+* osd/SnapMapper: fix SnapMapper::Scrubber shard parsing (`pr#73806 <https://github.com/ceph/ceph/pull/73806>`_, Matan Breizman, ethanwu)
+* osd/SnapMapper: stop rescanning purged_snaps per mapping key (`pr#74456 <https://github.com/ceph/ceph/pull/74456>`_, Ante Kuspilic)
+* osd/SnapMapper::update_snaps() to handle a missing OBJ\_ record (`pr#73804 <https://github.com/ceph/ceph/pull/73804>`_, Ronen Friedman)
+* osd: fix PrimaryLogPG op ordering during laggy state (`pr#72688 <https://github.com/ceph/ceph/pull/72688>`_, Dror Guy)
+* pybind/mgr/volumes: allow setting pins on the default group (`pr#74246 <https://github.com/ceph/ceph/pull/74246>`_, Neeraj Pratap Singh)
+* qa/cephadm: fix test_set_mon_crush_locations test (`pr#72454 <https://github.com/ceph/ceph/pull/72454>`_, Adam King)
+* qa/rgw: point the java s3tests at a Maven Central mirror (`pr#73589 <https://github.com/ceph/ceph/pull/73589>`_, Adam C. Emerson)
+* qa/rgw: remove ragweed from multifs subsuite (`pr#73299 <https://github.com/ceph/ceph/pull/73299>`_, Casey Bodley)
+* qa/tasks/mgr/dashboard: write non-zero data in test_copy (`pr#73390 <https://github.com/ceph/ceph/pull/73390>`_, David Galloway)
+* qa/tasks/rebuild_mondb: preserve client and mgr keys across rebuild (`pr#72042 <https://github.com/ceph/ceph/pull/72042>`_, Nitzan Mordechai)
+* qa: fixing missed switch for alternatice auth config (`pr#71975 <https://github.com/ceph/ceph/pull/71975>`_, Igor Fedotov)
+* ReleaseNotes: a new format for easier backports (`pr#75607 <https://github.com/ceph/ceph/pull/75607>`_, Patrick Donnelly)
+* rgw/iam: emit ResponseMetadata after the Result element (`pr#73964 <https://github.com/ceph/ceph/pull/73964>`_, Benoît Knecht)
+* rgw/jcksum: attach trust-all HTTP client to S3Client in PutObjects (`pr#72623 <https://github.com/ceph/ceph/pull/72623>`_, Christopher Smith)
+* rgw/lc: don't report a canceled transition as transitioned (`pr#73260 <https://github.com/ceph/ceph/pull/73260>`_, Oguzhan Ozmen)
+* rgw/lua: Add new Lua postAuth hook that is being run after authorization (`pr#71618 <https://github.com/ceph/ceph/pull/71618>`_, Emin Sunacoglu, Yuval Lifshitz)
+* rgw/rados: fix DeleteObjectTagging resetting object mtime to epoch (`pr#73392 <https://github.com/ceph/ceph/pull/73392>`_, Matthew N. Heler)
+* rgw/rados: fix init/shutdown order for RGWIndexCompletionManager (`pr#66520 <https://github.com/ceph/ceph/pull/66520>`_, Casey Bodley)
+* rgw/rgw-gap-list: drop the locator from rados ls output (`pr#72630 <https://github.com/ceph/ceph/pull/72630>`_, Matthew N. Heler)
+* rgw/s3: reject malformed POST attribute indices (`pr#74976 <https://github.com/ceph/ceph/pull/74976>`_, Matthew N. Heler)
+* rgw/s3: support BlockedEncryptionTypes in bucket encryption configuration (`pr#72633 <https://github.com/ceph/ceph/pull/72633>`_, Matthew N. Heler)
+* rgw/test_multi: Include missing thread import (`pr#73590 <https://github.com/ceph/ceph/pull/73590>`_, Adam C. Emerson)
+* rgw/testing: allow maven and gradle repos to be specified (`pr#73001 <https://github.com/ceph/ceph/pull/73001>`_, J. Eric Ivancich)
+* rgw: Add Bucket tags attribute for Lua scripts (`pr#68564 <https://github.com/ceph/ceph/pull/68564>`_, Emin Sunacoglu, Emin Mert Sunacoglu)
+* rgw: add minimums for gc, lc, usage and get_obj options (`pr#73940 <https://github.com/ceph/ceph/pull/73940>`_, Matthew N. Heler)
+* rgw: beast add ssl hot-reload (`pr#66290 <https://github.com/ceph/ceph/pull/66290>`_, Anthony D'Atri, Yuval Lifshitz, Henry Richter)
+* rgw: cloud-restore related backports (`pr#69613 <https://github.com/ceph/ceph/pull/69613>`_, Soumya Koduri)
+* rgw: fix period's sync_status during failover/failback (`pr#72687 <https://github.com/ceph/ceph/pull/72687>`_, Shilpa Jagannath)
+* rgw: let CopyObject re-encrypt objects (`pr#74053 <https://github.com/ceph/ceph/pull/74053>`_, Matthew N. Heler)
+* rgw: radoslist --rgw-obj-fs lists the objects of open uploads (`pr#72625 <https://github.com/ceph/ceph/pull/72625>`_, Matthew N. Heler)
+* rgw: radoslist prints the tenant with the bucket name (`pr#72626 <https://github.com/ceph/ceph/pull/72626>`_, Matthew N. Heler)
+* rgw: radoslist skips the head stat of delete markers (`pr#72627 <https://github.com/ceph/ceph/pull/72627>`_, Matthew N. Heler)
+* rgw: radoslist stats the olh of a versioned key starting with '_' (`pr#72692 <https://github.com/ceph/ceph/pull/72692>`_, Matthew N. Heler)
+* rgw: resolve multipart part head in its storage class pool (`pr#73219 <https://github.com/ceph/ceph/pull/73219>`_, Oguzhan Ozmen)
+* rgw: return AccountAlreadyExists when account modify hits a taken name (`pr#73875 <https://github.com/ceph/ceph/pull/73875>`_, Matthew N. Heler)
+* rgw: stop leaving refcount tags behind on shared tails (`pr#72824 <https://github.com/ceph/ceph/pull/72824>`_, Matthew N. Heler)
+* rgw: verify non-preflight authenticated cross origin requests, fix CORS preflight crash (`pr#75214 <https://github.com/ceph/ceph/pull/75214>`_, Dominik Raddatz, Ali Masarwa)
+* rgw:remove redundant ls in log message (`pr#73396 <https://github.com/ceph/ceph/pull/73396>`_, qiuxinyidian)
+* rgw_file: Return actual error code for extended attribute methods (`pr#72682 <https://github.com/ceph/ceph/pull/72682>`_, Vinit Agnihotri)
+* script/buildcontainer-setup: fix package install on debian trixie (`pr#73161 <https://github.com/ceph/ceph/pull/73161>`_, David Galloway)
+* SimpleRADOSStriper: ensure all AIO completions are awaited in shrink_alloc error path (`pr#71905 <https://github.com/ceph/ceph/pull/71905>`_, Patrick Donnelly)
+* SimpleRADOSStriper: fix incorrect variable usage in allocation growth calculation (`pr#71903 <https://github.com/ceph/ceph/pull/71903>`_, Patrick Donnelly)
+* SimpleRADOSStriper: retrieve AIO return values with get_return_value() (`pr#71908 <https://github.com/ceph/ceph/pull/71908>`_, Patrick Donnelly)
+* src/common/options: add descriptions to mgr messenger throttle options (`pr#73268 <https://github.com/ceph/ceph/pull/73268>`_, Anthony D'Atri)
+* test/ceph-helpers: add timeout to ceph pg query (`pr#73339 <https://github.com/ceph/ceph/pull/73339>`_, Nitzan Mordechai)
+* test/rgw/multisite: replace removed ConfigParser.readfp() (`pr#73243 <https://github.com/ceph/ceph/pull/73243>`_, Oguzhan Ozmen)
+
 v20.2.6 Tentacle
 ================
 
