@@ -41,30 +41,36 @@
         </div>
         <div class="card-body">
           @if (selectedDir.path !== '/') {
-            <legend i18n>Quotas</legend>
-            <cd-table
-              [data]="settings"
-              [columns]="quota.columns"
-              [limit]="0"
-              [footer]="false"
-              selectionType="single"
-              (updateSelection)="quota.updateSelection($event)"
-              [onlyActionHeader]="true"
-              identifier="quotaKey"
-              [forceIdentifier]="true"
-              [toolHeader]="false"
-            >
-              <cd-table-actions
-                class="only-table-actions"
-                [permission]="permission"
-                [selection]="quota.selection"
-                [tableActions]="quota.tableActions"
+            <div class="cds-mb-5">
+              <cd-table
+                headerTitle="Quotas"
+                i18n-headerTitle
+                [data]="settings"
+                [columns]="quota.columns"
+                [limit]="0"
+                [footer]="false"
+                selectionType="single"
+                (updateSelection)="quota.updateSelection($event)"
+                [onlyActionHeader]="true"
+                identifier="quotaKey"
+                [forceIdentifier]="true"
+                [toolHeader]="false"
               >
-              </cd-table-actions>
-            </cd-table>
+                <cd-table-actions
+                  class="only-table-actions"
+                  [permission]="permission"
+                  [selection]="quota.selection"
+                  [tableActions]="quota.tableActions"
+                >
+                </cd-table-actions>
+              </cd-table>
+            </div>
           }
-          <legend i18n>Snapshots</legend>
           <cd-table
+            headerTitle="Snapshots"
+            i18n-headerTitle
+            headerDescription="Create and manage snapshots for the selected directory."
+            i18n-headerDescription
             [data]="selectedDir.snapshots"
             [columns]="snapshot.columns"
             identifier="name"
