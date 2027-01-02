@@ -3,6 +3,7 @@ import os
 import pathlib
 import unittest
 from unittest import mock
+import pytest
 
 from .fixtures import (
     cephadm_fs,
@@ -615,8 +616,99 @@ def test_deploy_ceph_osd_keyring_key_changed_triggers_bluestore_update(cephadm_f
     # The new keyring must be written to disk
     with open(basedir / 'keyring') as f:
         assert f.read() == NEW_KEYRING
-    # rotate_osd_lv_keyring MUST have been called because the key itself changed
+    # rotate_osd_lv_keyring MUST have been called because the key itself
+    # changed, and must leave starting the OSD to deploy_daemon_units()
     _rotate.assert_called_once()
+    assert _rotate.call_args.kwargs['start_unit'] is False
+
+
+def test_reconfig_ceph_osd_key_changed_starts_rotated_osd(cephadm_fs, funkypatch):
+    """A reconfig does not rewrite or restart the unit, so the key rotation
+    itself has to start the OSD again."""
+    from cephadmlib.daemons.ceph import OSD
+
+    mocks = _common_patches(funkypatch)
+    fsid = 'b01dbeef-701d-9abe-0000-e1e5a47004a7'
+
+    OLD_KEYRING = '[osd.4]\nkey = AQAb9J9qhylHBBAAb6cTQ0KqWZMCI/6ray1Umg==\n'
+    NEW_KEYRING = '[osd.4]\nkey = AQAf9J9q/JuvFhAAts2n0E559zSx9hu2K8v9Fg==\n'
+
+    basedir = pathlib.Path(f'/var/lib/ceph/{fsid}/osd.4')
+    basedir.mkdir(parents=True, exist_ok=True)
+    (basedir / 'keyring').write_text(OLD_KEYRING)
+
+    with mock.patch.object(OSD, 'rotate_osd_lv_keyring') as _rotate:
+        with with_cephadm_ctx([]) as ctx:
+            ctx.container_engine = mock_podman()
+            ctx.fsid = fsid
+            ctx.name = 'osd.4'
+            ctx.image = 'quay.io/ceph/ceph:latest'
+            ctx.reconfig = True
+            ctx.allow_ptrace = False
+            ctx.osd_fsid = '00000000-0000-0000-0000-000000000000'
+            ctx.config_blobs = {
+                'config': 'XXXXXXX',
+                'keyring': NEW_KEYRING,
+            }
+            ctx.limit_core_infinity = False
+            _cephadm._common_deploy(ctx)
+
+    _rotate.assert_called_once()
+    assert _rotate.call_args.kwargs['start_unit'] is True
+
+
+@pytest.mark.parametrize('start_unit', [True, False])
+def test_rotate_osd_lv_keyring_start_unit(cephadm_fs, start_unit):
+    """The OSD unit is started after the label update only when asked to."""
+    from cephadmlib.daemon_identity import DaemonIdentity
+    from cephadmlib.daemons.ceph import OSD
+
+    fsid = 'b01dbeef-701d-9abe-0000-e1e5a47004a7'
+    keyring_path = f'/var/lib/ceph/{fsid}/osd.4/keyring'
+    cephadm_fs.create_file(
+        keyring_path,
+        contents='[osd.4]\nkey = AQAf9J9q/JuvFhAAts2n0E559zSx9hu2K8v9Fg==\n',
+    )
+    lvm_list = {
+        '4': [
+            {
+                'type': 'block',
+                'lv_path': '/dev/ceph-vg/osd-block-lv',
+                'tags': {
+                    'ceph.encrypted': '0',
+                    'ceph.osd_fsid': '00000000-0000-0000-0000-000000000000',
+                },
+            }
+        ]
+    }
+
+    def _call(ctx, cmd, *args, **kwargs):
+        if 'lvm' in cmd and 'list' in cmd:
+            return json.dumps(lvm_list), '', 0
+        return '', '', 0
+
+    with with_cephadm_ctx([]) as ctx:
+        ctx.container_engine = mock_podman()
+        ctx.fsid = fsid
+        ctx.image = 'quay.io/ceph/ceph:latest'
+        ident = DaemonIdentity(fsid, 'osd', '4')
+        osd = OSD(
+            ctx,
+            ident,
+            osd_fsid='00000000-0000-0000-0000-000000000000',
+        )
+        with mock.patch('cephadmlib.daemons.ceph.call') as _call_mock:
+            _call_mock.side_effect = _call
+            osd.rotate_osd_lv_keyring(ctx, keyring_path, start_unit=start_unit)
+
+    cmds = [c.args[1] for c in _call_mock.call_args_list]
+    # the label is updated either way
+    assert any('set-label-key' in cmd for cmd in cmds)
+    starts = [cmd for cmd in cmds if cmd[:2] == ['systemctl', 'start']]
+    if start_unit:
+        assert starts == [['systemctl', 'start', ident.unit_name]]
+    else:
+        assert starts == []
 
 
 def test_rotate_osd_lv_keyring_encrypted_noexec_tmp(cephadm_fs):

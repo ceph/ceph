@@ -490,7 +490,10 @@ class OSD(Ceph):
         return candidates[0] if candidates else None
 
     def rotate_osd_lv_keyring(
-        self, ctx: CephadmContext, keyring_path: str
+        self,
+        ctx: CephadmContext,
+        keyring_path: str,
+        start_unit: bool = True,
     ) -> None:
         keyring_content = read_file([keyring_path])
         if not keyring_content or keyring_content == 'Unknown':
@@ -739,6 +742,12 @@ echo "$DM_CRYPT_KEY" | cryptsetup luksOpen $LV_PATH $DEV_NAME
                     f'Err:{err}'
                 )
 
+        # A deploy or redeploy goes on to rewrite the unit files and
+        # restarts the unit itself. Starting it here as well would start the
+        # OSD twice, with the unit's stop hanging until TimeoutStopSec while
+        # the first start is still activating the OSD.
+        if not start_unit:
+            return
         call(
             ctx,
             ['systemctl', 'reset-failed', self.identity.unit_name],
