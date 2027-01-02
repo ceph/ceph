@@ -200,7 +200,24 @@ void MDBalancer::handle_rank_mask(void)
   }
 }
 
-void MDBalancer::handle_export_pins(void)
+void MDBalancer::expedite_export_pin(CInode *in)
+{
+  if (!mds->is_active())
+    return;
+  // one pass for all the pins changed by the events journaled together
+  if (expedited_pins.empty()) {
+    mds->queue_waiter(new MDSInternalContextWrapper(mds,
+      new LambdaContext([this](int) {
+	auto pins = std::move(expedited_pins);
+	expedited_pins.clear();
+	if (mds->is_active())
+	  handle_export_pin_queue(&pins);
+      })));
+  }
+  expedited_pins.insert(in);
+}
+
+void MDBalancer::handle_export_pin_queue(const std::set<CInode*> *only)
 {
   const mds_rank_t max_mds = mds->mdsmap->get_max_mds();
   auto mdcache = mds->mdcache;
@@ -211,6 +228,8 @@ void MDBalancer::handle_export_pins(void)
   while (it != q.end()) {
     auto cur = it++;
     CInode *in = *cur;
+    if (only && !only->count(in))
+      continue;
     ceph_assert(in->is_dir());
 
     mds_rank_t export_pin = in->get_export_pin(false);
@@ -302,6 +321,13 @@ void MDBalancer::handle_export_pins(void)
       q.erase(cur);
     }
   }
+}
+
+void MDBalancer::handle_export_pins(void)
+{
+  auto mdcache = mds->mdcache;
+
+  handle_export_pin_queue();
 
   std::vector<CDir*> authsubs = mdcache->get_auth_subtrees();
   bool print_auth_subtrees = true;

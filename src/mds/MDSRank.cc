@@ -667,6 +667,16 @@ void MDSRank::hit_export_target(mds_rank_t rank, double amount)
   counter.hit(amount);
   if (em.second) {
     dout(15) << "hit export target (new) is " << counter << dendl;
+    // the export waits for the target to be in the map; one update for all
+    // the exports started together
+    if (!targets_update_queued) {
+      targets_update_queued = true;
+      queue_waiter(new MDSInternalContextWrapper(this,
+	new LambdaContext([this](int) {
+	  targets_update_queued = false;
+	  update_targets();
+	})));
+    }
   } else {
     dout(15) << "hit export target is " << counter << dendl;
   }

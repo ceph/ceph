@@ -7137,6 +7137,9 @@ void Server::handle_client_setvxattr(const MDRequestRef& mdr, CInode *cur)
   mdcache->journal_dirty_inode(mdr.get(), &le->metablob, cur);
   auto* c = new C_MDS_inode_update_finish(this, mdr, cur, false, false, adjust_realm);
   journal_and_reply(mdr, cur, dn, le, c);
+  // the pin takes effect once it is journaled
+  if (name.starts_with("ceph.dir.pin"))
+    mdlog->flush();
   return;
 }
 
