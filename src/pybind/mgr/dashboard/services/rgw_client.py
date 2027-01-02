@@ -646,6 +646,69 @@ class RgwClient(RestClient):
         return [bucket['Name'] for bucket in response[1]]
 
     @RestClient.api_get('/{bucket_name}')
+    def list_objects(self, bucket_name, prefix=None, delimiter=None,
+                     max_keys=1000, continuation_token=None, request=None):
+        """
+        List the objects of a bucket using the S3 ListObjectsV2 API.
+        S3 always returns the keys in ascending lexicographic order, there is
+        no server-side sorting.
+        :param bucket_name: The S3 name of the bucket ([<tenant>:]<bucket>).
+        :param prefix: Only return keys starting with this prefix.
+        :param delimiter: Group keys sharing the prefix up to the delimiter
+            into common prefixes.
+        :param max_keys: Maximum number of entries (keys + common prefixes).
+        :param continuation_token: Token returned by a previous truncated call.
+        :return: A dict with the keys 'objects', 'common_prefixes',
+            'is_truncated', 'key_count', 'prefix' and
+            'next_continuation_token'.
+        """
+        # pylint: disable=unused-argument
+        # RGW's XML listing cannot represent control characters (e.g. U+0001)
+        # in object keys, so the JSON listing is used instead.
+        params = {'list-type': 2, 'max-keys': max_keys, 'format': 'json'}
+        if prefix:
+            params['prefix'] = prefix
+        if delimiter:
+            params['delimiter'] = delimiter
+        if continuation_token:
+            params['continuation-token'] = continuation_token
+
+        try:
+            content = request(params=params, raw_content=True).decode()  # type: ignore
+        except RequestException as e:
+            raise DashboardException(msg=str(e), http_status_code=e.status_code or 500,
+                                     component='rgw')
+
+        def collect_entries(pairs):
+            # RGW repeats the 'Contents' and 'CommonPrefixes' keys once per
+            # entry, and dumps the fields of each entry as a positional array.
+            result: Dict[str, Any] = {}
+            for name, value in pairs:
+                if name in ('Contents', 'CommonPrefixes'):
+                    result.setdefault(name, []).append(value)
+                else:
+                    result[name] = value
+            return result
+
+        result = json.loads(content, object_pairs_hook=collect_entries)
+
+        # Fields of a 'Contents' entry: Key, LastModified, ETag, Size, StorageClass, ...
+        return {
+            'objects': [{
+                'key': obj[0],
+                'size': int(obj[3] or 0),
+                'last_modified': obj[1],
+                'etag': (obj[2] or '').strip('"'),
+                'storage_class': obj[4],
+            } for obj in result.get('Contents', [])],
+            'common_prefixes': [p[0] for p in result.get('CommonPrefixes', [])],
+            'is_truncated': str_to_bool(result.get('IsTruncated', 'false')),
+            'key_count': int(result.get('KeyCount') or 0),
+            'prefix': result.get('Prefix') or '',
+            'next_continuation_token': result.get('NextContinuationToken'),
+        }
+
+    @RestClient.api_get('/{bucket_name}')
     def bucket_exists(self, bucket_name, userid, request=None):
         """
         Check if the specified bucket exists for this user.
