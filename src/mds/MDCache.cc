@@ -6260,10 +6260,19 @@ void MDCache::open_snaprealms()
 	if (r->second.snap_follows > 0) {
 	  if (r->second.snap_follows < child->first - 1) {
 	    rebuild_need_snapflush(child, realm, r->first, r->second.snap_follows);
-	  } else if (r->second.snapflush) {
-	    // When processing a cap flush message that is re-sent, it's possble
-	    // that the sender has already released all WR caps. So we should
-	    // force MDCache::cow_inode() to setup CInode::client_need_snapflush.
+	  }
+	  // When processing a cap flush message that is re-sent, it's possible
+	  // that the sender has already released all WR caps. So we should
+	  // force MDCache::cow_inode() to setup CInode::client_need_snapflush.
+	  //
+	  // rebuild_need_snapflush() above only covers the snapshots that were
+	  // already split from the head inode. snap_follows is the client's
+	  // realm seq, which can be far below first - 1 because first comes
+	  // from the global snaprealm, so the re-sent flush may still be for
+	  // a snapshot that the head inode covers.
+	  if (r->second.snapflush &&
+	      (r->second.snap_follows >= child->first - 1 ||
+	       realm->has_snaps_in_range(child->first, realm->get_newest_seq()))) {
 	    cap->mark_needsnapflush();
 	  }
 	}
