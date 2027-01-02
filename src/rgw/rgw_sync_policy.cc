@@ -638,6 +638,8 @@ void rgw_sync_pipe_params::dump(Formatter *f) const
   if (user) {
     encode_json("user", *user, f);
   }
+  encode_json("role_arn", role_arn, f);
+  encode_json("role_id", role_id, f);
 }
 
 void rgw_sync_pipe_params::decode_json(JSONObj *obj)
@@ -653,6 +655,8 @@ void rgw_sync_pipe_params::decode_json(JSONObj *obj)
     mode = MODE_USER;
   }
   JSONDecoder::decode_json("user", user, obj);
+  JSONDecoder::decode_json("role_arn", role_arn, obj);
+  JSONDecoder::decode_json("role_id", role_id, obj);
 }
 
 void rgw_sync_bucket_entities::dump(Formatter *f) const
