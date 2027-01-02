@@ -1,0 +1,119 @@
+# Names the build image for a commit and looks for it in the registry, so a
+# run builds it only when it is missing. The name changes when the base
+# image, the build arguments or the files that go into the image change,
+# and once a week.
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: ceph-builder-image
+spec:
+  description: Name the build image for a commit and look it up.
+  params:
+    - name: git-url
+      type: string
+      default: ""
+    - name: revision
+      type: string
+      default: ""
+    - name: base-image
+      type: string
+      description: Distro image the build image starts from.
+      default: ""
+    - name: build-args
+      type: array
+      description: Build arguments for Dockerfile.build.
+      default: []
+    - name: ociStorage
+      type: string
+      description: registry/repository:tag; build images go in that repository.
+      default: ""
+    - name: name
+      type: string
+      description: Start of the tag, for example builder-rocky10.
+      default: builder
+    - name: image
+      type: string
+      description: Look this image up and skip naming one.
+      default: ""
+  results:
+    - name: image
+      description: The build image, as registry/repository:tag.
+    - name: exists
+      description: "true when the image is in the registry."
+    - name: ref
+      description: The image by digest; empty when it is missing.
+    - name: base-image
+      description: The base image by digest.
+  steps:
+    - name: lookup
+      image: quay.io/konflux-ci/task-runner:5.0.0@sha256:dc396062b050229b8dd43964b7c6653146f1ad5936c98b8d8914c5422ca7186f
+      env:
+        - name: GIT_URL
+          value: $(params.git-url)
+        - name: REVISION
+          value: $(params.revision)
+        - name: BASE_IMAGE
+          value: $(params.base-image)
+        - name: OCI_STORAGE
+          value: $(params.ociStorage)
+        - name: NAME
+          value: $(params.name)
+        - name: IMAGE
+          value: $(params.image)
+      args:
+        - $(params.build-args[*])
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        digest() {
+          select-oci-auth "$1" > "$HOME/auth.json"
+          skopeo inspect --authfile "$HOME/auth.json" --no-tags \
+            --format '{{.Digest}}' "docker://$1"
+        }
+        BASE=
+        NAMED=$IMAGE
+        if [ -z "$IMAGE" ]; then
+          BASE=$BASE_IMAGE
+          case "$BASE" in
+            *@sha256:*) ;;
+            *) BASE="${BASE%:*}@$(digest "$BASE")" ;;
+          esac
+          git init -q /tmp/src
+          cd /tmp/src
+          git remote add origin "$GIT_URL"
+          git fetch -q --depth 1 --filter=blob:none origin "$REVISION"
+          # build-with-container.py lists the files Dockerfile.build copies
+          git show FETCH_HEAD:src/script/build-with-container.py > /tmp/bwc.py
+          python3 - > /tmp/sources <<'PY'
+        import ast
+        for node in ast.parse(open("/tmp/bwc.py").read()).body:
+            if isinstance(node, ast.Assign) and \
+                    getattr(node.targets[0], "id", "") == "_CONTAINER_SOURCES":
+                print("\n".join(ast.literal_eval(node.value)))
+        PY
+          test -s /tmp/sources
+          KEY=$({
+            echo "$BASE"
+            echo "$*"
+            while read -r path; do
+              git rev-parse "FETCH_HEAD:$path"
+            done < /tmp/sources
+          } | sha256sum | cut -c1-12)
+          IMAGE="${OCI_STORAGE%:*}:$NAME-$(date -u +%Gw%V)-$KEY"
+        fi
+        if DIGEST=$(digest "$IMAGE" 2>/dev/null); then
+          EXISTS=true
+          REF="${IMAGE%:*}@$DIGEST"
+        else
+          EXISTS=false
+          REF=
+          if [ -n "$NAMED" ]; then
+            echo "$IMAGE is not in the registry" >&2
+            exit 1
+          fi
+        fi
+        echo "image=$IMAGE exists=$EXISTS ref=$REF base=$BASE"
+        echo -n "$IMAGE" > "$(results.image.path)"
+        echo -n "$EXISTS" > "$(results.exists.path)"
+        echo -n "$REF" > "$(results.ref.path)"
+        echo -n "$BASE" > "$(results.base-image.path)"

@@ -1,0 +1,215 @@
+# Builds Ceph RPMs or DEBs from a source tarball with
+# src/script/build-with-container.py --no-container, inside the Ceph build
+# image, and pushes them with an SBOM to an OCI registry as one artifact.
+#
+# The task holds no site-specific names: registry, compiler cache and build
+# options are all parameters.
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: ceph-build-packages
+spec:
+  description: Build Ceph packages from a source tarball in the build image.
+  params:
+    - name: DIST_ARTIFACT
+      type: string
+      description: Trusted Artifact from ceph-source-dist.
+    - name: builder-image
+      type: string
+      description: Ceph build image for the target distro, pinned by digest.
+    - name: distro
+      type: string
+      description: The -d value for build-with-container.py, for example rocky10 or ubuntu24.04.
+    - name: package-type
+      type: string
+      description: rpm or deb.
+    - name: bwc-args
+      type: string
+      description: Extra build-with-container.py arguments, for example -R--with=tcmalloc.
+      default: ""
+    - name: build-env
+      type: string
+      description: KEY=VALUE lines for the build environment, for example CEPH_EXTRA_CMAKE_ARGS.
+      default: ""
+    - name: sccache
+      type: string
+      description: >-
+        "true" compiles through sccache with the S3 bucket below. Objects then
+        come from earlier builds, so keep it "false" for release builds.
+      default: "false"
+    - name: sccache-bucket
+      type: string
+      default: ""
+    - name: sccache-endpoint
+      type: string
+      description: S3 endpoint as host:port.
+      default: ""
+    - name: sccache-use-ssl
+      type: string
+      default: "true"
+    - name: sccache-secret
+      type: string
+      description: Secret with AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for the bucket.
+      default: ceph-sccache
+    - name: ociStorage
+      type: string
+      description: Where to push the packages, as registry/repository:tag.
+  results:
+    - name: IMAGE_URL
+      description: Repository and tag of the pushed package artifact.
+    - name: IMAGE_DIGEST
+      description: Digest of the pushed package artifact.
+    - name: SBOM_BLOB_URL
+      description: Reference to the SBOM blob.
+  volumes:
+    - name: workdir
+      emptyDir: {}
+    - name: sccache
+      secret:
+        secretName: $(params.sccache-secret)
+        optional: true
+  stepTemplate:
+    volumeMounts:
+      - name: workdir
+        mountPath: /var/workdir
+  steps:
+    - name: use-trusted-artifact
+      image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:93ffa0e7bd692d2fd05f007b7d5992a55e62fb739a8172fb7f3705f8c0d6535a
+      args:
+        - use
+        - $(params.DIST_ARTIFACT)=/var/workdir/dist
+    - name: build
+      image: $(params.builder-image)
+      workingDir: /var/workdir
+      volumeMounts:
+        - name: sccache
+          mountPath: /sccache
+      # The compile uses every CPU it can see; raise these per site.
+      computeResources:
+        requests:
+          cpu: "8"
+          memory: 32Gi
+      env:
+        - name: PARAM_DISTRO
+          value: $(params.distro)
+        - name: PARAM_PACKAGE_TYPE
+          value: $(params.package-type)
+        - name: PARAM_BWC_ARGS
+          value: $(params.bwc-args)
+        - name: PARAM_BUILD_ENV
+          value: $(params.build-env)
+        - name: PARAM_SCCACHE
+          value: $(params.sccache)
+        - name: PARAM_SCCACHE_BUCKET
+          value: $(params.sccache-bucket)
+        - name: PARAM_SCCACHE_ENDPOINT
+          value: $(params.sccache-endpoint)
+        - name: PARAM_SCCACHE_USE_SSL
+          value: $(params.sccache-use-ssl)
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+
+        case "$PARAM_PACKAGE_TYPE" in
+          rpm) STEP=rpm ;;
+          deb) STEP=debs ;;
+          *) echo "package-type must be rpm or deb, got '$PARAM_PACKAGE_TYPE'"; exit 1 ;;
+        esac
+        if [ "$PARAM_SCCACHE" = "true" ] && [ ! -e /sccache/AWS_ACCESS_KEY_ID ]; then
+          echo "sccache is on but the sccache secret is missing" >&2
+          exit 1
+        fi
+
+        VERSION=$(cat dist/version)
+        tar -xjf "dist/ceph-$VERSION.tar.bz2"
+        # A path without the version, as /ceph is in a build container: a
+        # compiler cache only hits when paths are the same in every build.
+        mv "ceph-$VERSION" ceph
+        mv "dist/ceph-$VERSION.tar.bz2" ceph/
+        cd ceph
+        SRC=$PWD
+
+        ARGS="--no-container -d $PARAM_DISTRO --ceph-version $VERSION --env-file=$SRC/.env"
+        (
+          umask 077
+          {
+            printf '%s\n' "$PARAM_BUILD_ENV"
+            if [ "$PARAM_SCCACHE" = "true" ]; then
+              echo "SCCACHE=true"
+              echo "SCCACHE_CONF=$SRC/sccache.conf"
+              echo "SCCACHE_ERROR_LOG=$SRC/sccache_log.txt"
+              echo "CEPH_BUILD_NORMALIZE_PATHS=true"
+              # Each sccache client otherwise starts a thread per CPU, and
+              # a parallel build then exceeds the pod's process limit.
+              echo "TOKIO_WORKER_THREADS=4"
+              echo "AWS_ACCESS_KEY_ID=$(cat /sccache/AWS_ACCESS_KEY_ID)"
+              echo "AWS_SECRET_ACCESS_KEY=$(cat /sccache/AWS_SECRET_ACCESS_KEY)"
+            fi
+          } | sed '/^$/d' > .env
+        )
+        if [ "$PARAM_SCCACHE" = "true" ]; then
+          cat > sccache.conf <<EOF
+        [cache.s3]
+        bucket = "$PARAM_SCCACHE_BUCKET"
+        endpoint = "$PARAM_SCCACHE_ENDPOINT"
+        use_ssl = $PARAM_SCCACHE_USE_SSL
+        key_prefix = ""
+        server_side_encryption = false
+        no_credentials = false
+        region = "auto"
+        EOF
+          if [ "$PARAM_PACKAGE_TYPE" = "rpm" ]; then
+            ARGS="$ARGS -R--with=sccache"
+          fi
+        fi
+
+        echo "== build-with-container.py $ARGS $PARAM_BWC_ARGS -e $STEP"
+        # A clean environment, as a container would have: the build reads
+        # variables such as DISTRO and SCCACHE_BUCKET, and must only see
+        # what the env file sets.
+        # shellcheck disable=SC2086
+        env -i PATH="$PATH" HOME="$HOME" \
+          python3 src/script/build-with-container.py $ARGS $PARAM_BWC_ARGS -e "$STEP"
+        rm -f .env
+
+        mkdir -p /var/workdir/results
+        if [ "$PARAM_PACKAGE_TYPE" = "rpm" ]; then
+          mkdir -p rpmbuild/SRPMS
+          cp -n ceph-*.src.rpm rpmbuild/SRPMS/
+          (cd rpmbuild && find RPMS SRPMS -name '*.rpm' -print0 | xargs -0 cp --parents -t /var/workdir/results)
+        else
+          (cd debs && find . -type f -not -path '*/WORKDIR/*' -not -path '*/db/*' \
+            -not -path '*/conf/*' -not -path '*/lists/*' -print0 | xargs -0 cp --parents -t /var/workdir/results)
+        fi
+        echo "$(find /var/workdir/results -type f | wc -l) files to publish"
+    - name: sbom
+      image: quay.io/konflux-ci/task-runner:5.0.0@sha256:dc396062b050229b8dd43964b7c6653146f1ad5936c98b8d8914c5422ca7186f
+      workingDir: /var/workdir/results
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        syft dir:. --output spdx-json=/var/workdir/sbom.spdx.json
+        jq '{name: .name, packages: (.packages | length)}' /var/workdir/sbom.spdx.json
+    - name: push
+      image: quay.io/konflux-ci/task-runner:5.0.0@sha256:dc396062b050229b8dd43964b7c6653146f1ad5936c98b8d8914c5422ca7186f
+      workingDir: /var/workdir/results
+      env:
+        - name: IMAGE_URL
+          value: $(params.ociStorage)
+        - name: PACKAGE_TYPE
+          value: $(params.package-type)
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        select-oci-auth "$IMAGE_URL" > "$HOME/auth.json"
+        find . -type f | sed 's|^\./||' | sort > /var/workdir/files.txt
+        # shellcheck disable=SC2046
+        oras push --registry-config "$HOME/auth.json" \
+          --artifact-type "application/vnd.$PACKAGE_TYPE.build.v0" \
+          "$IMAGE_URL" $(cat /var/workdir/files.txt) | tee /tmp/oras.log
+        DIGEST=$(awk '/^Digest:/{print $2}' /tmp/oras.log)
+        REPO=${IMAGE_URL%:*}
+        cosign attach sbom --sbom /var/workdir/sbom.spdx.json --type spdx "$REPO@$DIGEST"
+        echo -n "$IMAGE_URL" > "$(results.IMAGE_URL.path)"
+        echo -n "$DIGEST" > "$(results.IMAGE_DIGEST.path)"
+        echo -n "$REPO@sha256:$(sha256sum /var/workdir/sbom.spdx.json | cut -d' ' -f1)" > "$(results.SBOM_BLOB_URL.path)"

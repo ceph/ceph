@@ -1,0 +1,63 @@
+# Scans an image with trivy for known flaws that have a fix. It reports and
+# never fails the run. SCAN_OUTPUT is the format the Konflux UI reads.
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: ceph-scan-image
+spec:
+  description: Scan an image for known vulnerabilities.
+  params:
+    - name: image
+      type: string
+      description: Image to scan, by digest.
+  results:
+    - name: SCAN_OUTPUT
+      description: Fixable vulnerabilities by severity.
+  volumes:
+    - name: scan
+      emptyDir: {}
+  stepTemplate:
+    volumeMounts:
+      - name: scan
+        mountPath: /scan
+  steps:
+    - name: auth
+      image: quay.io/konflux-ci/task-runner:5.0.0@sha256:dc396062b050229b8dd43964b7c6653146f1ad5936c98b8d8914c5422ca7186f
+      env:
+        - name: IMAGE
+          value: $(params.image)
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        select-oci-auth "$IMAGE" > /scan/config.json
+    - name: scan
+      image: ghcr.io/aquasecurity/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
+      env:
+        - name: IMAGE
+          value: $(params.image)
+        - name: DOCKER_CONFIG
+          value: /scan
+      computeResources:
+        requests:
+          memory: 2Gi
+      script: |
+        #!/bin/sh
+        set -eu
+        trivy image --cache-dir /scan/cache --no-progress --scanners vuln \
+          --ignore-unfixed --format json --output /scan/report.json "$IMAGE"
+    - name: report
+      image: quay.io/konflux-ci/task-runner:5.0.0@sha256:dc396062b050229b8dd43964b7c6653146f1ad5936c98b8d8914c5422ca7186f
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        jq -r '[.Results[]?.Vulnerabilities[]?] | unique_by(.VulnerabilityID + .PkgName)[] |
+          "\(.Severity) \(.PkgName) \(.InstalledVersion) -> \(.FixedVersion) \(.VulnerabilityID)"' \
+          /scan/report.json | sort
+        jq -c '[.Results[]?.Vulnerabilities[]?] | unique_by(.VulnerabilityID + .PkgName) |
+          map(.Severity) | {vulnerabilities: {
+            critical: (map(select(. == "CRITICAL")) | length),
+            high: (map(select(. == "HIGH")) | length),
+            medium: (map(select(. == "MEDIUM")) | length),
+            low: (map(select(. == "LOW")) | length),
+            unknown: (map(select(. == "UNKNOWN")) | length)}}' \
+          /scan/report.json | tee "$(results.SCAN_OUTPUT.path)"

@@ -1,0 +1,320 @@
+# Builds Ceph packages for one distro. The tasks follow the stages of the
+# ceph-dev-pipeline Jenkins job:
+#
+#   clone-repository      checkout
+#   builder-image         name the build image and look for it
+#   builder-container     the build image from Dockerfile.build, if missing
+#   source-distribution   make-dist
+#   build                 build-with-container.py -e rpm or -e debs
+#   upload-packages       publish the packages as a repository (site task)
+#
+# The Ceph container image is built from those packages by ceph-container.
+#
+# Every task runs as a pod. Run the pipeline through the Tekton git resolver
+# or from a Pipelines as Code PipelineRun. Tekton Chains signs and attests
+# the *IMAGE_URL / *IMAGE_DIGEST results.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: ceph-build
+  labels:
+    # Policies can allow or refuse a build by this name.
+    build.appstudio.redhat.com/pipeline: ceph-build
+    pipelines.appstudio.openshift.io/type: build
+spec:
+  params:
+    - name: git-url
+      type: string
+      description: Ceph git repository to build.
+    - name: revision
+      type: string
+      description: Commit to build.
+    - name: branch
+      type: string
+      description: Base branch of that commit, for example main or tentacle.
+      default: main
+    - name: distro
+      type: string
+      description: The -d value for build-with-container.py, for example rocky10.
+    - name: package-type
+      type: string
+      description: rpm or deb.
+    - name: base-image
+      type: string
+      description: >-
+        Distro image the build image starts from. A tag is resolved to a
+        digest when the run starts.
+    - name: ociStorage
+      type: string
+      description: >-
+        registry/repository:tag for everything the build stores. Suffixes are
+        added to the tag: .git, .dist, .packages. Build images go in the
+        same repository as builder-<distro>-<week>-<hash>.
+    - name: builder-build-args
+      type: array
+      description: >-
+        Extra build arguments for Dockerfile.build. Add "WITH_CRIMSON=" for
+        branches that do not build crimson packages.
+      default:
+        - FOR_MAKE_CHECK=false
+    - name: bwc-args
+      type: string
+      default: ""
+    - name: build-env
+      type: string
+      default: ""
+    - name: sccache
+      type: string
+      description: Use "true" for development builds only.
+      default: "false"
+    - name: sccache-bucket
+      type: string
+      default: ""
+    - name: sccache-endpoint
+      type: string
+      default: ""
+    - name: sccache-use-ssl
+      type: string
+      default: "true"
+    - name: sccache-secret
+      type: string
+      default: ceph-sccache
+    - name: tags-url
+      type: string
+      description: Repository to fetch release tags from; empty skips it.
+      default: https://github.com/ceph/ceph.git
+    - name: tasks-url
+      type: string
+      description: Repository to read this pipeline's own tasks from.
+      default: https://github.com/ceph/ceph.git
+    - name: tasks-revision
+      type: string
+      description: Revision to read this pipeline's own tasks from.
+      default: main
+    # upload-packages is supplied by the site: where packages are published
+    # differs everywhere. It is a Task installed in the cluster that takes
+    # the params passed below and sets the results REPO_URL and
+    # REPO_FILE_URL (a .repo file, for RPMs).
+    - name: upload-task
+      type: string
+      description: Name of the site's upload Task. Empty skips upload-packages.
+      default: ""
+    - name: upload-task-namespace
+      type: string
+      description: Namespace of that Task.
+      default: ""
+    - name: force
+      type: string
+      description: >-
+        "true" republishes a commit that is already published. Passed to the
+        upload Task.
+      default: "false"
+  results:
+    - name: IMAGE_URL
+      value: $(tasks.build.results.IMAGE_URL)
+    - name: IMAGE_DIGEST
+      value: $(tasks.build.results.IMAGE_DIGEST)
+    - name: SBOM_BLOB_URL
+      value: $(tasks.build.results.SBOM_BLOB_URL)
+    - name: BUILDER_IMAGE_URL
+      value: $(tasks.builder-container.results.IMAGE_URL)
+    - name: BUILDER_IMAGE_DIGEST
+      value: $(tasks.builder-container.results.IMAGE_DIGEST)
+    - name: REPO_URL
+      value: $(tasks.upload-packages.results.REPO_URL)
+    - name: CHAINS-GIT_URL
+      value: $(tasks.clone-repository.results.url)
+    - name: CHAINS-GIT_COMMIT
+      value: $(tasks.clone-repository.results.commit)
+  tasks:
+    - name: clone-repository
+      params:
+        - name: url
+          value: $(params.git-url)
+        - name: revision
+          value: $(params.revision)
+        # make-dist derives the version from git describe: full history.
+        - name: depth
+          value: "0"
+        - name: fetchTags
+          value: "true"
+        - name: ociStorage
+          value: $(params.ociStorage).git
+      taskRef:
+        resolver: bundles
+        params:
+          - name: name
+            value: git-clone-oci-ta
+          - name: bundle
+            value: quay.io/konflux-ci/tekton-catalog/task-git-clone-oci-ta:0.2.7@sha256:caceec8ef86520059d7ab86b283df07421b47f43071cb5b7c9a43419a74104c9
+          - name: kind
+            value: task
+
+    - name: builder-image
+      params:
+        - name: git-url
+          value: $(params.git-url)
+        - name: revision
+          value: $(params.revision)
+        - name: base-image
+          value: $(params.base-image)
+        - name: build-args
+          value:
+            - CEPH_BASE_BRANCH=$(params.branch)
+            - $(params.builder-build-args[*])
+        - name: ociStorage
+          value: $(params.ociStorage)
+        - name: name
+          value: builder-$(params.distro)
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.tasks-url)
+          - name: revision
+            value: $(params.tasks-revision)
+          - name: pathInRepo
+            value: .tekton/tasks/ceph-builder-image.yaml
+
+    - name: builder-container
+      runAfter:
+        - clone-repository
+      when:
+        - input: $(tasks.builder-image.results.exists)
+          operator: in
+          values: ["false"]
+      params:
+        - name: IMAGE
+          value: $(tasks.builder-image.results.image)
+        - name: DOCKERFILE
+          value: Dockerfile.build
+        - name: CONTEXT
+          value: .
+        - name: BUILD_ARGS
+          value:
+            - DISTRO=$(tasks.builder-image.results.base-image)
+            - CEPH_BASE_BRANCH=$(params.branch)
+            - $(params.builder-build-args[*])
+        - name: COMMIT_SHA
+          value: $(tasks.clone-repository.results.commit)
+        - name: SOURCE_ARTIFACT
+          value: $(tasks.clone-repository.results.SOURCE_ARTIFACT)
+        # The context is the whole source tree, which says nothing about
+        # what is in the image.
+        - name: SBOM_SOURCE_SCAN_ENABLED
+          value: "false"
+      taskRef:
+        resolver: bundles
+        params:
+          - name: name
+            value: buildah-oci-ta
+          - name: bundle
+            value: quay.io/konflux-ci/tekton-catalog/task-buildah-oci-ta:0.16.1@sha256:96ca0d6abad87d3800141592e5f872c50b8836cb2d33f2e1dd12e2ffa964a12c
+          - name: kind
+            value: task
+
+    # Runs whether builder-container built the image or was skipped.
+    - name: builder-image-ref
+      runAfter:
+        - builder-container
+      params:
+        - name: image
+          value: $(tasks.builder-image.results.image)
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.tasks-url)
+          - name: revision
+            value: $(params.tasks-revision)
+          - name: pathInRepo
+            value: .tekton/tasks/ceph-builder-image.yaml
+
+    - name: source-distribution
+      params:
+        - name: SOURCE_ARTIFACT
+          value: $(tasks.clone-repository.results.SOURCE_ARTIFACT)
+        - name: builder-image
+          value: $(tasks.builder-image-ref.results.ref)
+        - name: tags-url
+          value: $(params.tags-url)
+        - name: ociStorage
+          value: $(params.ociStorage).dist
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.tasks-url)
+          - name: revision
+            value: $(params.tasks-revision)
+          - name: pathInRepo
+            value: .tekton/tasks/ceph-source-dist.yaml
+
+    - name: build
+      timeout: 12h
+      params:
+        - name: DIST_ARTIFACT
+          value: $(tasks.source-distribution.results.DIST_ARTIFACT)
+        - name: builder-image
+          value: $(tasks.builder-image-ref.results.ref)
+        - name: distro
+          value: $(params.distro)
+        - name: package-type
+          value: $(params.package-type)
+        - name: bwc-args
+          value: $(params.bwc-args)
+        - name: build-env
+          value: $(params.build-env)
+        - name: sccache
+          value: $(params.sccache)
+        - name: sccache-bucket
+          value: $(params.sccache-bucket)
+        - name: sccache-endpoint
+          value: $(params.sccache-endpoint)
+        - name: sccache-use-ssl
+          value: $(params.sccache-use-ssl)
+        - name: sccache-secret
+          value: $(params.sccache-secret)
+        - name: ociStorage
+          value: $(params.ociStorage).packages
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.tasks-url)
+          - name: revision
+            value: $(params.tasks-revision)
+          - name: pathInRepo
+            value: .tekton/tasks/ceph-build-packages.yaml
+
+    - name: upload-packages
+      when:
+        - input: $(params.upload-task)
+          operator: notin
+          values: [""]
+      params:
+        - name: packages-url
+          value: $(tasks.build.results.IMAGE_URL)
+        - name: packages-digest
+          value: $(tasks.build.results.IMAGE_DIGEST)
+        - name: package-type
+          value: $(params.package-type)
+        - name: distro
+          value: $(params.distro)
+        - name: branch
+          value: $(params.branch)
+        - name: sha1
+          value: $(tasks.clone-repository.results.commit)
+        - name: version
+          value: $(tasks.source-distribution.results.version)
+        - name: force
+          value: $(params.force)
+      taskRef:
+        resolver: cluster
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: $(params.upload-task)
+          - name: namespace
+            value: $(params.upload-task-namespace)
