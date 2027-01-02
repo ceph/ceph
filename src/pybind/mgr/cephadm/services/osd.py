@@ -19,7 +19,7 @@ from ceph.utils import datetime_now
 from orchestrator import OrchestratorError, DaemonDescription, DaemonDescriptionStatus
 from mgr_module import MonCommandFailed
 
-from cephadm.services.cephadmservice import CephadmDaemonDeploySpec, CephService, DaemonDeployContext
+from cephadm.services.cephadmservice import CephService, DaemonDeployContext
 from .service_registry import register_cephadm_service
 from cephadm.utils import build_ceph_volume_cmd
 
@@ -182,9 +182,19 @@ class OSDService(CephService):
         return await self.deploy_osd_daemons_for_existing_osds(host, drive_group,
                                                                replace_osd_ids, post_create_cfg=post_create_cfg)
 
-    async def deploy_osd_daemons_for_existing_osds(self, host: str, spec: DriveGroupSpec,
-                                                   replace_osd_ids: Optional[List[str]] = None,
-                                                   post_create_cfg: Optional[dict[str, str]] = None) -> str:
+    def _activation_spec(self, affinity: Optional[str]) -> DriveGroupSpec:
+        service_name = f'osd.{affinity}'
+        if affinity and service_name in self.mgr.spec_store:
+            desc = self.mgr.spec_store[service_name]
+            if desc.deleted is None:
+                return cast(DriveGroupSpec, desc.spec)
+        # Keep supporting OSDs without a tag or a matching service.
+        return DriveGroupSpec(service_id='')
+
+    async def deploy_osd_daemons_for_existing_osds(
+            self, host: str, spec: Optional[DriveGroupSpec] = None,
+            replace_osd_ids: Optional[List[str]] = None,
+            post_create_cfg: Optional[dict[str, str]] = None) -> str:
 
         if replace_osd_ids is None:
             replace_osd_ids = OsdIdClaims(self.mgr).filtered_by_host(host)
@@ -210,15 +220,34 @@ class OSDService(CephService):
         before_osd_uuid_map = self.mgr.get_osd_uuid_map(only_up=True)
         fsid = self.mgr._cluster_fsid
         osd_uuid_map = self.mgr.get_osd_uuid_map()
-        created = []
+        created: List[str] = []
+
+        async def deploy(osd_id: str, affinity: Optional[str]) -> None:
+            # A host-wide activation can span several drive groups.
+            drive_group = spec if spec is not None else self._activation_spec(affinity)
+            daemon_spec = self.make_daemon_spec(
+                spec=drive_group,
+                daemon_id=osd_id,
+                host=host,
+                daemon_type='osd',
+                network='',
+            )
+            daemon_spec.final_config, daemon_spec.deps = self.generate_config(
+                DaemonDeployContext(daemon_spec, drive_group))
+            self._apply_osd_config_to_daemon(osd_id, post_create_cfg or {})
+            await CephadmServe(self.mgr)._create_daemon(
+                daemon_spec, osd_uuid_map=osd_uuid_map)
+            created.append(osd_id)
+
         for osd_id, osds in osds_elems.items():
             for osd in osds:
-                if osd['type'] == 'db':
+                if osd['type'] not in ('block', 'data'):
                     continue
                 if osd['tags']['ceph.cluster_fsid'] != fsid:
                     logger.debug('mismatched fsid, skipping %s' % osd)
                     continue
-                if spec.service_id and osd['tags']['ceph.osdspec_affinity'] != spec.service_id:
+                affinity = osd['tags'].get('ceph.osdspec_affinity')
+                if spec and spec.service_id and affinity != spec.service_id:
                     logger.debug('mismatched service id, skipping %s' % osd)
                     continue
                 if osd_id in before_osd_uuid_map and osd_id not in replace_osd_ids:
@@ -238,21 +267,7 @@ class OSDService(CephService):
                                      osd['tags']['ceph.osd_fsid']))
                     continue
 
-                created.append(osd_id)
-                daemon_spec: CephadmDaemonDeploySpec = self.make_daemon_spec(
-                    spec=spec,
-                    daemon_id=str(osd_id),
-                    host=host,
-                    daemon_type='osd',
-                    network='',  # required arg but only really needed for mons
-                )
-                daemon_spec.final_config, daemon_spec.deps = self.generate_config(
-                    DaemonDeployContext(daemon_spec, spec))
-                self._apply_osd_config_to_daemon(str(osd_id), post_create_cfg or {})
-
-                await CephadmServe(self.mgr)._create_daemon(
-                    daemon_spec,
-                    osd_uuid_map=osd_uuid_map)
+                await deploy(osd_id, affinity)
 
         # check result: raw
         raw_elems = await CephadmServe(self.mgr)._run_cephadm_json(
@@ -281,20 +296,7 @@ class OSDService(CephService):
             if osd_id in created:
                 continue
 
-            created.append(osd_id)
-            daemon_spec = self.make_daemon_spec(
-                spec=spec,
-                daemon_id=osd_id,
-                host=host,
-                daemon_type='osd',
-                network='',  # required arg but only really needed for mons
-            )
-            daemon_spec.final_config, daemon_spec.deps = self.generate_config(
-                DaemonDeployContext(daemon_spec, spec))
-            self._apply_osd_config_to_daemon(osd_id, post_create_cfg or {})
-            await CephadmServe(self.mgr)._create_daemon(
-                daemon_spec,
-                osd_uuid_map=osd_uuid_map)
+            await deploy(osd_id, osd.get('osdspec_affinity'))
 
         if created:
             self.mgr.cache.invalidate_host_devices(host)
