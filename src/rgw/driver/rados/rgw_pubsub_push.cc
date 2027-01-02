@@ -17,6 +17,7 @@
 #include "rgw_common.h"
 #include "rgw_data_sync.h"
 #include "rgw_pubsub.h"
+#include "rgw_url.h"
 #include "acconfig.h"
 #ifdef WITH_RADOSGW_AMQP_ENDPOINT
 #include "rgw_amqp.h"
@@ -410,6 +411,12 @@ RGWPubSubEndpoint::Ptr RGWPubSubEndpoint::create(const std::string& endpoint,
     const std::string& topic, 
     const RGWHTTPArgs& args,
     CephContext* cct) {
+  // check again here, since the list can change after the topic is created
+  const auto allowed = cct->_conf.get_val<std::string>("rgw_notif_allowed_endpoints");
+  if (!allowed.empty() &&
+      !match_url_hosts(endpoint, args.get("kafka-brokers"), allowed)) {
+    throw configuration_error("endpoint is not in rgw_notif_allowed_endpoints for topic: " + topic);
+  }
   const auto& schema = get_schema(endpoint);
   if (schema == WEBHOOK_SCHEMA) {
     return std::make_unique<RGWPubSubHTTPEndpoint>(endpoint, args, cct);

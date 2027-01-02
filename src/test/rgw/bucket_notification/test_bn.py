@@ -1177,6 +1177,122 @@ def test_notification_configuration_admin():
     notification_configuration(True)
 
 
+def assert_invalid_argument(func, *args):
+    with pytest.raises(ClientError) as e:
+        func(*args)
+    assert e.value.response['Error']['Code'] == 'InvalidArgument'
+
+
+def topic_allowed_endpoints(persistent):
+    """ test that topics can only use the hosts in rgw_notif_allowed_endpoints """
+    conn = connection()
+    zonegroup = get_config_zonegroup()
+    bucket_name = gen_bucket_name()
+    topic_name = bucket_name + TOPIC_SUFFIX
+    rgw_client = f'client.rgw.{get_config_port()}'
+
+    host = get_ip()
+    port = random.randint(10000, 20000)
+    http_server = HTTPServerWithEvents((host, port))
+    endpoint = f'http://{host}:{port}'
+
+    def set_allowed(value):
+        _, rc = set_rgw_config_option(rgw_client, 'rgw_notif_allowed_endpoints', value, get_config_cluster())
+        assert rc == 0
+        time.sleep(2)
+
+    def upload(key_name):
+        bucket.new_key(key_name).set_contents_from_string('x')
+
+    def received_keys():
+        return [record['s3']['object']['key']
+                for event in http_server.get_and_reset_events() for record in event['Records']]
+
+    def wait_for_key(key_name):
+        for _ in range(30):
+            keys = received_keys()
+            if keys:
+                assert keys == [key_name]
+                return
+            time.sleep(1)
+        assert False, f'no event for {key_name}'
+
+    def queued_entries():
+        return get_stats_persistent_topic(topic_name)['Topic Stats']['Entries']
+
+    bucket = conn.create_bucket(bucket_name)
+    topic_conf = PSTopicS3(conn, topic_name, zonegroup,
+                           endpoint_args=f'push-endpoint={endpoint}&persistent={str(persistent).lower()}')
+    kafka_conf = PSTopicS3(conn, topic_name+'-kafka', zonegroup,
+                           endpoint_args='push-endpoint=kafka://other.example.com&kafka-brokers=other.example.com')
+    topic_confs = [topic_conf, kafka_conf]
+    s3_notification_conf = None
+    try:
+        # any endpoint is allowed by default
+        kafka_conf.set_config()
+        topic_arn = topic_conf.set_config()
+        s3_notification_conf = PSNotificationS3(conn, bucket_name, [
+            {'Id': bucket_name + NOTIFICATION_SUFFIX, 'TopicArn': topic_arn,
+             'Events': ['s3:ObjectCreated:*']}])
+        _, status = s3_notification_conf.set_config()
+        assert status/100 == 2
+        upload('before')
+        wait_for_key('before')
+
+        # a topic cannot be created with, or changed to, an endpoint that is not allowed
+        set_allowed('allowed.example.com')
+        for endpoint_args in [
+                'push-endpoint='+endpoint,
+                'push-endpoint=kafka://allowed.example.com&kafka-brokers=other.example.com']:
+            other_conf = PSTopicS3(conn, topic_name+'-other', zonegroup, endpoint_args=endpoint_args)
+            topic_confs.append(other_conf)
+            assert_invalid_argument(other_conf.set_config)
+        assert_invalid_argument(topic_conf.set_attributes, 'push-endpoint', endpoint)
+        # the brokers that the topic already has must be allowed too
+        assert_invalid_argument(kafka_conf.set_attributes, 'push-endpoint', 'kafka://allowed.example.com')
+
+        # an existing topic stops sending when its endpoint is not allowed
+        upload('blocked')
+        time.sleep(5)
+        assert received_keys() == []
+        if persistent:
+            assert queued_entries() == 1
+
+        # and sends again, without a change to the topic, when it is allowed
+        set_allowed(f'allowed.example.com,{host}:{port}')
+        if persistent:
+            wait_for_key('blocked')
+        upload('after')
+        wait_for_key('after')
+
+        # the brokers do not matter when the endpoint is not kafka
+        kafka_conf.set_attributes('push-endpoint', endpoint)
+    finally:
+        _, rc = ceph_admin(['config', 'rm', rgw_client, 'rgw_notif_allowed_endpoints'], get_config_cluster())
+        if s3_notification_conf:
+            s3_notification_conf.del_config()
+        for conf in topic_confs:
+            if conf.topic_arn:
+                conf.del_config()
+        for key in bucket.list():
+            key.delete()
+        conn.delete_bucket(bucket_name)
+        http_server.close()
+        assert rc == 0
+
+
+@pytest.mark.manual_test
+def test_topic_allowed_endpoints():
+    """ test the allowed endpoints of a topic that is not persistent """
+    topic_allowed_endpoints(False)
+
+
+@pytest.mark.manual_test
+def test_persistent_topic_allowed_endpoints():
+    """ test the allowed endpoints of a persistent topic """
+    topic_allowed_endpoints(True)
+
+
 @pytest.mark.not_implemented
 def test_topic_with_secret():
     """ test topics with secret set/get/delete """
@@ -1191,11 +1307,6 @@ def test_topic_credential_pair():
     topic_name = gen_bucket_name() + TOPIC_SUFFIX
     host = '127.0.0.1:9092'
 
-    def assert_invalid(func, *args):
-        with pytest.raises(ClientError) as e:
-            func(*args)
-        assert e.value.response['Error']['Code'] == 'InvalidArgument'
-
     try:
         for endpoint_args in [
                 'push-endpoint=kafka://'+host+'&user-name=alice',
@@ -1203,13 +1314,13 @@ def test_topic_credential_pair():
                 'push-endpoint=kafka://alice@'+host,
                 'push-endpoint=kafka://alice:alice-secret@'+host+'&password=']:
             topic_conf = PSTopicS3(conn, topic_name, zonegroup, endpoint_args=endpoint_args)
-            assert_invalid(topic_conf.set_config)
+            assert_invalid_argument(topic_conf.set_config)
 
         # a url with only a user is rejected when set on an existing topic
         topic_conf = PSTopicS3(conn, topic_name, zonegroup,
                                endpoint_args='push-endpoint=kafka://'+host)
         topic_conf.set_config()
-        assert_invalid(topic_conf.set_attributes, 'push-endpoint', 'kafka://alice@'+host)
+        assert_invalid_argument(topic_conf.set_attributes, 'push-endpoint', 'kafka://alice@'+host)
     finally:
         if topic_conf.topic_arn:
             topic_conf.del_config()

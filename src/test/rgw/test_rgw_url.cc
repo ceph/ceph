@@ -195,3 +195,58 @@ TEST(TestURL, HostPortInvalid)
   EXPECT_FALSE(parse_url_host_port("https:///", host, port, 443));
   EXPECT_FALSE(parse_url_host_port("not a url", host, port, 443));
 }
+
+TEST(TestURL, MatchHosts)
+{
+  const std::string patterns = "kafka1.example.com:9092, *.events.example.com,10.0.0.1";
+  EXPECT_TRUE(match_url_hosts("kafka://kafka1.example.com:9092", "", patterns));
+  EXPECT_TRUE(match_url_hosts("kafka://user:pass@KAFKA1.example.com:9092", "", patterns));
+  EXPECT_TRUE(match_url_hosts("https://a.events.example.com/path?x=1", "", patterns));
+  EXPECT_TRUE(match_url_hosts("amqp://a.events.example.com:5672/vhost", "", patterns));
+  EXPECT_TRUE(match_url_hosts("http://10.0.0.1:8080", "", patterns));
+  EXPECT_TRUE(match_url_hosts("http://other.com", "", "*"));
+
+  EXPECT_FALSE(match_url_hosts("kafka://kafka1.example.com:9093", "", patterns));
+  EXPECT_FALSE(match_url_hosts("kafka://kafka1.example.com", "", patterns));
+  EXPECT_FALSE(match_url_hosts("http://events.example.com", "", patterns));
+  EXPECT_FALSE(match_url_hosts("http://10.0.0.10", "", patterns));
+  EXPECT_FALSE(match_url_hosts("http://10.0.0.1@other.com", "", patterns));
+  EXPECT_FALSE(match_url_hosts("http://other.com/10.0.0.1", "", patterns));
+  EXPECT_FALSE(match_url_hosts("http://other.com:80/@10.0.0.1", "", patterns));
+  EXPECT_FALSE(match_url_hosts("http:///path", "", "*"));
+  EXPECT_FALSE(match_url_hosts("not a url", "", "*"));
+}
+
+TEST(TestURL, MatchHostsBrokers)
+{
+  const std::string patterns = "10.0.0.1,*.example.com";
+  EXPECT_TRUE(match_url_hosts("kafka://10.0.0.1", "a.example.com:9092, b.example.com", patterns));
+  EXPECT_TRUE(match_url_hosts("kafka://a.example.com,b.example.com:9092", "", patterns));
+  // only kafka uses the brokers
+  EXPECT_TRUE(match_url_hosts("http://10.0.0.1", "other.com", patterns));
+  EXPECT_TRUE(match_url_hosts("amqp://10.0.0.1", "other.com", patterns));
+
+  EXPECT_FALSE(match_url_hosts("kafka://10.0.0.1", "other.com", patterns));
+  EXPECT_FALSE(match_url_hosts("kafka://10.0.0.1", "a.example.com,other.com", patterns));
+  EXPECT_FALSE(match_url_hosts("kafka://10.0.0.1,other.com:9092", "", patterns));
+  EXPECT_FALSE(match_url_hosts("kafka://10.0.0.1%2Cother.com:9092", "", patterns));
+  // hosts that a client library could read as other.com
+  EXPECT_FALSE(match_url_hosts("kafka://10.0.0.1", "PLAINTEXT://other.com/.example.com", patterns));
+  EXPECT_FALSE(match_url_hosts("kafka://10.0.0.1", "other.com/.example.com", patterns));
+  EXPECT_FALSE(match_url_hosts("kafka://10.0.0.1", "other.com:9092.example.com", patterns));
+  EXPECT_FALSE(match_url_hosts("kafka://10.0.0.1", std::string("other.com\0.example.com", 22), patterns));
+  EXPECT_FALSE(match_url_hosts("http://other.com%2F.example.com", "", patterns));
+}
+
+TEST(TestURL, MatchHostsIPv6)
+{
+  EXPECT_TRUE(match_url_hosts("http://[fe80::1]:8080", "", "[FE80::1]"));
+  EXPECT_TRUE(match_url_hosts("http://[fe80::1]:8080", "", "[fe80::1]:8080"));
+  EXPECT_FALSE(match_url_hosts("http://[fe80::1]:8081", "", "[fe80::1]:8080"));
+  EXPECT_FALSE(match_url_hosts("http://[fe80::2]", "", "[fe80::1]"));
+  // wildcards are not supported here
+  EXPECT_FALSE(match_url_hosts("http://[fe80::1]:8080", "", "[fe80::1]:80??"));
+  EXPECT_FALSE(match_url_hosts("http://[fe80::1]", "", "[fe80::*]"));
+  EXPECT_FALSE(match_url_hosts("http://1", "", "[fe80::1]"));
+  EXPECT_FALSE(match_url_hosts("kafka://[fe80::1]", "[fe80::1", "[fe80::1]"));
+}

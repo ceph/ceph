@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Added `rgw_notif_allowed_endpoints`, a list of the hosts that bucket
+          notification topics may use as push endpoints. The default is empty, which
+          allows any host. See [issue 85481](https://tracker.ceph.com/issues/85481).

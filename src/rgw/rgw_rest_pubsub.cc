@@ -33,10 +33,12 @@ bool verify_transport_security(CephContext *cct, const RGWEnv& env) {
 }
 
 // make sure that endpoint is a valid URL
+// make sure that its hosts are in rgw_notif_allowed_endpoints, if that is set
 // make sure that if user/password are passed inside URL, it is over secure connection
 // update rgw_pubsub_dest to indicate that a password is stored in the URL
 bool validate_and_update_endpoint_secret(rgw_pubsub_dest& dest, CephContext *cct,
-                                         const req_info& ri, std::string& message)
+                                         const req_info& ri, const std::string& kafka_brokers,
+                                         std::string& message)
 {
   if (dest.push_endpoint.empty()) {
     return true;
@@ -49,6 +51,13 @@ bool validate_and_update_endpoint_secret(rgw_pubsub_dest& dest, CephContext *cct
   }
 
   const auto& args=ri.args;
+  const auto allowed = cct->_conf.get_val<std::string>("rgw_notif_allowed_endpoints");
+  if (!allowed.empty() &&
+      !rgw::match_url_hosts(dest.push_endpoint, kafka_brokers, allowed)) {
+    message = "The host of push-endpoint or kafka-brokers is not allowed";
+    return false;
+  }
+
   auto topic_user_name=args.get_optional("user-name");
   auto topic_password=args.get_optional("password");
 
@@ -269,7 +278,8 @@ class RGWPSCreateTopicOp : public RGWOp {
     s->info.args.get_int("max_retries", reinterpret_cast<int *>(&dest.max_retries), rgw::notify::DEFAULT_GLOBAL_VALUE);
     s->info.args.get_int("retry_sleep_duration", reinterpret_cast<int *>(&dest.retry_sleep_duration), rgw::notify::DEFAULT_GLOBAL_VALUE);
 
-    if (!validate_and_update_endpoint_secret(dest, s->cct, s->info, s->err.message)) {
+    if (!validate_and_update_endpoint_secret(dest, s->cct, s->info,
+                                             s->info.args.get("kafka-brokers"), s->err.message)) {
       return -EINVAL;
     }
     // Store topic Policy.
@@ -786,7 +796,10 @@ class RGWPSSetTopicAttributesOp : public RGWOp {
                            rgw::notify::DEFAULT_GLOBAL_VALUE);
     } else if (attribute_name == "push-endpoint") {
       dest.push_endpoint = s->info.args.get("AttributeValue");
-      if (!validate_and_update_endpoint_secret(dest, s->cct, s->info, s->err.message)) {
+      // the brokers are not in this request, but were stored by CreateTopic
+      const RGWHTTPArgs endpoint_args(dest.push_endpoint_args, this);
+      if (!validate_and_update_endpoint_secret(dest, s->cct, s->info,
+                                               endpoint_args.get("kafka-brokers"), s->err.message)) {
         return -EINVAL;
       }
     } else if (attribute_name == "Policy") {
