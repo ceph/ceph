@@ -305,6 +305,14 @@ int main(int argc, const char* argv[])
           should_stop.wait().get();
           INFO("crimson shutting down");
           osd.stop().get();
+        } catch (const std::system_error &e) {
+          logger().error("startup failed: {}", std::current_exception());
+          if (config.count("mkfs") && e.code().value() == EWOULDBLOCK) {
+            // The device is locked. As in the classic OSD: ceph-volume
+            // repeats an mkfs that failed with this exit code.
+            return EWOULDBLOCK;
+          }
+          return EXIT_FAILURE;
         } catch (...) {
           logger().error("startup failed: {}", std::current_exception());
           return EXIT_FAILURE;
