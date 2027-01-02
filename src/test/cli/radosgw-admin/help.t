@@ -123,6 +123,7 @@
     zonegroup placement default      set a zonegroup's default placement target
     zone create                      create a new zone
     zone delete                      remove a zone
+    zone default                     set default zone
     zone get                         show zone cluster params
     zone modify                      modify an existing zone
     zone set                         set zone cluster params (requires infile)
