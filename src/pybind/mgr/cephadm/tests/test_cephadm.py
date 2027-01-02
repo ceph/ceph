@@ -1941,42 +1941,63 @@ class TestCephadm(object):
             out = cephadm_module.validate_device('test', dg)
             assert 'empty' in out.lower()
 
-    def test_create_osd_default_spec_includes_db_wal_journal(self, cephadm_module):
-        with mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}')):
-            with mock.patch("cephadm.module.CephadmOrchestrator.apply") as mock_apply:
-                with with_host(cephadm_module, 'test'):
-                    dg = DriveGroupSpec(
-                        placement=PlacementSpec(host_pattern='test'),
-                        data_devices=DeviceSelection(paths=['/dev/lv1']),
-                        db_devices=DeviceSelection(paths=['/dev/vdk']),
-                        wal_devices=DeviceSelection(paths=['/dev/vdw']),
-                        journal_devices=DeviceSelection(paths=['/dev/sdz']),
-                        service_id='default',
-                    )
-                    cephadm_module.create_osd_default_spec(dg)
-                    saved = cephadm_module.spec_store.all_specs['osd.default']
-                    assert [d.path for d in saved.data_devices.paths] == ['/dev/lv1']
-                    assert [d.path for d in saved.db_devices.paths] == ['/dev/vdk']
-                    assert [d.path for d in saved.wal_devices.paths] == ['/dev/vdw']
-                    assert [d.path for d in saved.journal_devices.paths] == ['/dev/sdz']
-                    mock_apply.assert_called_once()
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    def test_create_osd_default_spec_survives_reload(self, cephadm_module):
+        with with_host(cephadm_module, 'test'):
+            dg = DriveGroupSpec(
+                placement=PlacementSpec(host_pattern='test'),
+                service_id='default',
+                data_devices=DeviceSelection(paths=[
+                    {'path': '/dev/sdb', 'crush_device_class': 'ssd'},
+                ]),
+                db_devices=DeviceSelection(paths=['/dev/vdk']),
+                wal_devices=DeviceSelection(paths=['/dev/vdw']),
+                journal_devices=DeviceSelection(paths=['/dev/sdz']),
+                crush_device_class='hdd',
+                encrypted=True,
+                osds_per_device=2,
+                unmanaged=True,
+                preview_only=True,
+            )
+            cephadm_module.create_osd_default_spec(dg)
+            saved = cephadm_module.spec_store.all_specs['osd.default']
+            loaded = ServiceSpec.from_json(json.loads(json.dumps(saved.to_json())))
+            assert dg.unmanaged and dg.preview_only
+            assert not loaded.unmanaged and not loaded.preview_only
+            assert loaded.placement.host_pattern.pattern == 'test'
+            assert [d.path for d in loaded.data_devices.paths] == ['/dev/sdb']
+            assert loaded.data_devices.paths[0].crush_device_class == 'ssd'
+            assert [d.path for d in loaded.db_devices.paths] == ['/dev/vdk']
+            assert [d.path for d in loaded.wal_devices.paths] == ['/dev/vdw']
+            assert [d.path for d in loaded.journal_devices.paths] == ['/dev/sdz']
+            assert loaded.crush_device_class == 'hdd'
+            assert loaded.encrypted is True
+            assert loaded.osds_per_device == 2
 
-    def test_create_osd_default_spec_preserves_data_crush_device_class(self, cephadm_module):
-        with mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}')):
-            with mock.patch("cephadm.module.CephadmOrchestrator.apply") as mock_apply:
-                with with_host(cephadm_module, 'test'):
-                    dg = DriveGroupSpec(
-                        placement=PlacementSpec(host_pattern='test'),
-                        data_devices=DeviceSelection(paths=[
-                            {'path': '/dev/sdb', 'crush_device_class': 'ssd'},
-                        ]),
-                        service_id='default',
-                    )
-                    cephadm_module.create_osd_default_spec(dg)
-                    saved = cephadm_module.spec_store.all_specs['osd.default']
-                    assert saved.data_devices.paths[0].path == '/dev/sdb'
-                    assert saved.data_devices.paths[0].crush_device_class == 'ssd'
-                    mock_apply.assert_called_once()
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    @mock.patch('cephadm.services.osd.OSDService.create_single_host', return_value='created')
+    def test_create_osds_defers_serve_loop_on_busy_host(self, create, cephadm_module):
+        with with_host(cephadm_module, 'test'):
+            cephadm_module.cache.update_host_devices('test', [
+                Device('/dev/sdb', available=True),
+                Device('/dev/sdc', available=True),
+            ])
+            cephadm_module.spec_store.save(DriveGroupSpec(
+                service_id='all-available-devices',
+                placement=PlacementSpec(host_pattern='*'),
+                data_devices=DeviceSelection(all=True),
+            ))
+            dg = DriveGroupSpec(
+                placement=PlacementSpec(host_pattern='test'),
+                data_devices=DeviceSelection(paths=['/dev/sdb']),
+            )
+            # Run the serve loop immediately when publishing osd.default
+            # and again when the CLI releases the host.
+            serve = CephadmServe(cephadm_module)
+            with mock.patch.object(cephadm_module, '_kick_serve_loop', serve._apply_all_services):
+                wait(cephadm_module, cephadm_module.create_osds(dg))
+            assert [c.args[0].service_id for c in create.call_args_list] == [
+                'default', 'all-available-devices']
 
     def test_create_osds_skips_default_spec_when_osd_default_exists(self, cephadm_module):
         with mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}')):
