@@ -596,7 +596,6 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
       },
       'is_safe_to_delete',
       (id: number) => {
-        this.selection = new CdTableSelection();
         return this.taskWrapper.wrapTaskAroundCall({
           task: new FinishedTask('osd/' + URLVerbs.DELETE, {
             svc_id: id
@@ -666,10 +665,12 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
           if (taskWrapped) {
             observable.subscribe({
               error: () => {
+                this.selection = new CdTableSelection();
                 this.getOsdList();
                 this.cdsModalService.dismissAll();
               },
               complete: () => {
+                this.selection = new CdTableSelection();
                 this.getOsdList();
                 this.cdsModalService.dismissAll();
               }
