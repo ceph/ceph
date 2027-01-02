@@ -494,6 +494,8 @@ class TestScrubChecks(CephFSTestCase):
         dir_ino = self.mount_a.path_to_ino(file_dir_path)
         rados_obj_file = "{ino:x}.00000000".format(ino=file_ino)
         rados_obj_dir = "{ino:x}.00000000".format(ino=dir_ino)
+        # the client must not hold caps on the inode that is lost below
+        self.mount_a.umount_wait()
         self.fs.flush()
         self.fs.rados(["rm", rados_obj_file], pool=self.fs.get_data_pool_name())
         self.fs.rados(["rm", rados_obj_dir], pool=self.fs.get_metadata_pool_name())
