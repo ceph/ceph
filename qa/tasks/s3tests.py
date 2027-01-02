@@ -177,6 +177,10 @@ def create_users(ctx, config, s3tests_conf):
                 log.debug('Using keystone user {kuser} credentials ({access} : {secret}) for {pname}:{pid} on {host}'.format(
                     kuser=keystone_user['user'], access=access, secret=secret,
                     pname=project_name, pid=project_id, host=client))
+                # no MFA device is created below for a keystone user, so the
+                # MFA tests must not find one in its config
+                for key in ('totp_serial', 'totp_seed', 'totp_seconds'):
+                    conf[section].pop(key, None)
                 continue
 
             log.debug('Creating user {user} on {host}'.format(user=conf[section]['user_id'], host=client))
