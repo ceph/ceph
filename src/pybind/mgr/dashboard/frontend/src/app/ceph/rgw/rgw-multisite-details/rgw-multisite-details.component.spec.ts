@@ -2,7 +2,7 @@ import { HttpClientTestingModule } from '@angular/common/http/testing';
 import { DebugElement } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
-
+import { TreeviewModule } from 'carbon-components-angular';
 import { SharedModule } from '~/app/shared/shared.module';
 
 import { RgwMultisiteDetailsComponent } from './rgw-multisite-details.component';
@@ -16,6 +16,9 @@ import { Icons } from '~/app/shared/enum/icons.enum';
 import { CdTableSelection } from '~/app/shared/models/cd-table-selection';
 import { Permission, Permissions } from '~/app/shared/models/permissions';
 import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
+import { RgwMultisiteZoneDeletionFormComponent } from '../models/rgw-multisite-zone-deletion-form/rgw-multisite-zone-deletion-form.component';
+import { RgwMultisiteZonegroupDeletionFormComponent } from '../models/rgw-multisite-zonegroup-deletion-form/rgw-multisite-zonegroup-deletion-form.component';
+import { DeleteConfirmationModalComponent } from '~/app/shared/components/delete-confirmation-modal/delete-confirmation-modal.component';
 
 describe('RgwMultisiteDetailsComponent', () => {
   let component: RgwMultisiteDetailsComponent;
@@ -25,7 +28,13 @@ describe('RgwMultisiteDetailsComponent', () => {
 
   configureTestBed({
     declarations: [RgwMultisiteDetailsComponent],
-    imports: [HttpClientTestingModule, SharedModule, RouterTestingModule, NgbNavModule],
+    imports: [
+      HttpClientTestingModule,
+      TreeviewModule,
+      SharedModule,
+      RouterTestingModule,
+      NgbNavModule
+    ],
     providers: [NgbActiveModal]
   });
 
@@ -314,6 +323,171 @@ describe('RgwMultisiteDetailsComponent', () => {
 
       expect(tableActionsFixture.componentInstance.disabled).toBe(false);
       expect(button.nativeElement.disabled).toBe(false);
+    });
+  });
+
+  describe('delete action', () => {
+    const entity = (id: string, name: string, extra = {}) => ({
+      id,
+      name,
+      endpoints: ['http://a:80'],
+      ...extra
+    });
+    const zone = (id: string, name: string) => ({
+      ...entity(id, name),
+      system_key: { access_key: 'ak', secret_key: 'sk' }
+    });
+    const zonegroup = (id: string, name: string, extra = {}) =>
+      entity(id, name, {
+        realm_id: 'r1',
+        placement_targets: [],
+        default_placement: 'default-placement',
+        ...extra
+      });
+
+    // Tree order: realm1, zg1, zone1, zone2, zg2, zone3, realm2
+    const buildInfo = (zg2Zones: any[] = [entity('z3', 'zone3')]) =>
+      [
+        { realms: [entity('r1', 'realm1'), entity('r2', 'realm2')], default_realm: 'r1' },
+        {
+          zonegroups: [
+            zonegroup('g1', 'zg1', {
+              is_master: true,
+              master_zone: 'z1',
+              zones: [entity('z1', 'zone1'), entity('z2', 'zone2')]
+            }),
+            zonegroup('g2', 'zg2', { is_master: false, master_zone: 'z3', zones: zg2Zones })
+          ],
+          default_zonegroup: 'g1'
+        },
+        {
+          zones: [zone('z1', 'zone1'), zone('z2', 'zone2'), zone('z3', 'zone3')],
+          default_zone: 'z1'
+        }
+      ] as [object, object, object];
+
+    const renderTree = (info = buildInfo()) => {
+      component.nodes = component['abstractTreeData'](info);
+      fixture.detectChanges();
+    };
+
+    const select = (index: number) => {
+      const labels = fixture.nativeElement.querySelectorAll('.cds--tree-node__label');
+      labels[index].dispatchEvent(new Event('click', { bubbles: true }));
+      fixture.detectChanges();
+    };
+
+    const deleteButton = (index: number): HTMLButtonElement => {
+      const groups = fixture.nativeElement.querySelectorAll('.align-inline-btns');
+      return groups[index].querySelectorAll('button')[1];
+    };
+
+    it('should keep the same delete button when the polled tree data is refreshed', () => {
+      renderTree();
+      select(3);
+      const button = deleteButton(3);
+      const nodeCount = fixture.nativeElement.querySelectorAll('.cds--tree-node__label').length;
+
+      // every poll builds new node objects from the same data
+      renderTree();
+
+      expect(button.isConnected).toBe(true);
+      expect(deleteButton(3)).toBe(button);
+      expect(fixture.nativeElement.querySelectorAll('.cds--tree-node__label').length).toBe(
+        nodeCount
+      );
+    });
+
+    it('should render an edit and delete button for every node', () => {
+      renderTree();
+      const groups = fixture.nativeElement.querySelectorAll('.align-inline-btns');
+      expect(groups.length).toBe(7);
+      groups.forEach((group: HTMLElement) => {
+        expect(group.querySelectorAll('button').length).toBe(2);
+      });
+    });
+
+    it('should open the confirmation modal when deleting an eligible realm', () => {
+      renderTree();
+      spyOn(modalService, 'show');
+      select(6);
+      expect(component.activeNodeId).toBe('r2');
+      expect(deleteButton(6).disabled).toBe(false);
+      deleteButton(6).click();
+      expect(modalService.show).toHaveBeenCalledWith(
+        DeleteConfirmationModalComponent,
+        expect.objectContaining({ itemNames: ['realm2'] })
+      );
+    });
+
+    it('should open the zonegroup deletion form when deleting an eligible zonegroup', () => {
+      renderTree();
+      spyOn(modalService, 'show');
+      select(4);
+      expect(deleteButton(4).disabled).toBe(false);
+      deleteButton(4).click();
+      expect(modalService.show).toHaveBeenCalledWith(RgwMultisiteZonegroupDeletionFormComponent, {
+        zonegroup: expect.objectContaining({ name: 'zg2', type: 'zonegroup' })
+      });
+    });
+
+    it('should open the zone deletion form when deleting an eligible zone', () => {
+      renderTree();
+      spyOn(modalService, 'show');
+      select(3);
+      expect(deleteButton(3).disabled).toBe(false);
+      deleteButton(3).click();
+      expect(modalService.show).toHaveBeenCalledWith(RgwMultisiteZoneDeletionFormComponent, {
+        zone: expect.objectContaining({ name: 'zone2', type: 'zone' })
+      });
+    });
+
+    it('should keep the default zonegroup, default zone and last master zone protected', () => {
+      renderTree();
+      spyOn(modalService, 'show');
+      [1, 2, 5].forEach((index) => {
+        select(index);
+        expect(deleteButton(index).disabled).toBe(true);
+        deleteButton(index).click();
+      });
+      expect(modalService.show).not.toHaveBeenCalled();
+    });
+
+    it('should keep the delete button of a secondary zone disabled', () => {
+      renderTree(buildInfo([entity('z3', 'zone3'), entity('z4', 'zone4')]));
+      // zone4 is listed by the zonegroup but unknown to the zone list
+      const secondary = fixture.nativeElement.querySelectorAll('.align-inline-btns')[6];
+      expect(secondary.querySelectorAll('button')[0].disabled).toBe(true);
+      expect(secondary.querySelectorAll('button')[1].disabled).toBe(true);
+    });
+
+    describe('isDeleteDisabled', () => {
+      const node = (data: object) => ({ data }) as any;
+
+      it('should protect the only default realm using the template node data', () => {
+        component.realms = [{ id: 'r1' }] as any;
+        expect(
+          component.isDeleteDisabled(node({ type: 'realm', is_default: true })).isDisabled
+        ).toBe(true);
+        component.realms = [{ id: 'r1' }, { id: 'r2' }] as any;
+        expect(
+          component.isDeleteDisabled(node({ type: 'realm', is_default: true })).isDisabled
+        ).toBe(false);
+      });
+
+      it('should protect the only zonegroup and the only master zonegroup', () => {
+        component.zonegroups = [{ is_master: true }] as any;
+        expect(component.isDeleteDisabled(node({ type: 'zonegroup' })).isDisabled).toBe(true);
+        component.zonegroups = [{ is_master: true }, { is_master: false }] as any;
+        expect(
+          component.isDeleteDisabled(node({ type: 'zonegroup', is_master: true })).isDisabled
+        ).toBe(true);
+      });
+
+      it('should protect the only zone', () => {
+        component.zones = [{ id: 'z1' }] as any;
+        expect(component.isDeleteDisabled(node({ type: 'zone' })).isDisabled).toBe(true);
+      });
     });
   });
 });
