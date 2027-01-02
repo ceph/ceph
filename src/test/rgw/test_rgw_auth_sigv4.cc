@@ -126,6 +126,62 @@ TEST_F(SigV4CanonicalHeaders, FullySignedRequestIsAccepted)
   EXPECT_NE(canon->find("host:rgw.example.com\n"), std::string::npos);
 }
 
+TEST_F(SigV4CanonicalHeaders, UnsignedRdmaInfoIsRejected)
+{
+  const std::map<std::string, std::string> headers{
+      {"HTTP_X_RDMA_INFO", "1234:4:1:0:1:0:0"}};
+  EXPECT_FALSE(canonicalize(headers, BASE_SIGNED));
+  EXPECT_FALSE(canonicalize_presigned(headers));
+  EXPECT_FALSE(canonicalize_presigned(headers, true));
+  set_insecure(true);
+  EXPECT_FALSE(canonicalize(headers, BASE_SIGNED));
+}
+
+TEST_F(SigV4CanonicalHeaders, ChangingRdmaInfoChangesSignature)
+{
+  using namespace rgw::auth::s3;
+  const auto signed_headers = BASE_SIGNED + ";x-rdma-info";
+  const auto original = canonicalize(
+      {{"HTTP_X_RDMA_INFO", "1234:4:1:0:1:0:0"}}, signed_headers);
+  const auto changed = canonicalize(
+      {{"HTTP_X_RDMA_INFO", "5678:4:1:0:1:0:0"}}, signed_headers);
+  ASSERT_TRUE(original);
+  ASSERT_TRUE(changed);
+
+  const NoDoutPrefix dpp{cct, ceph_subsys_rgw};
+  auto sign = [&](const std::string& headers) {
+    const auto hash = get_v4_canon_req_hash(
+        cct, "PUT", "/testbucket/testobj", "", headers, signed_headers,
+        "UNSIGNED-PAYLOAD", &dpp);
+    constexpr std::string_view scope = "20260819/us-east-1/s3/aws4_request";
+    const auto input = get_v4_string_to_sign(
+        cct, "AWS4-HMAC-SHA256", "20260819T000000Z", scope, hash, &dpp);
+    return get_v4_signature(scope, cct, "test-key", input, &dpp);
+  };
+  EXPECT_NE(sign(*original), sign(*changed));
+}
+
+TEST(SigV2CanonicalHeaders, RdmaInfoIsRejected)
+{
+  auto* cct = g_ceph_context;
+  const NoDoutPrefix dpp{cct, ceph_subsys_rgw};
+  RGWEnv env;
+  env.init(cct);
+  env.set("REQUEST_METHOD", "PUT");
+  env.set("REQUEST_URI", "/testbucket/testobj");
+  env.set("HTTP_DATE", "Wed, 19 Aug 2026 00:00:00 GMT");
+  req_info info(cct, &env);
+  auto accepts = [&](bool presigned) {
+    return std::get<0>(rgw_create_s3_canonical_header(
+        &dpp, RGW_OP_PUT_OBJ, info, presigned));
+  };
+  ASSERT_TRUE(accepts(false));
+  ASSERT_TRUE(accepts(true));
+  env.set("HTTP_X_RDMA_INFO", "1234:4:1:0:1:0:0");
+  EXPECT_FALSE(accepts(false));
+  EXPECT_FALSE(accepts(true));
+}
+
 /* [INVARIANT] `host` has to be in SignedHeaders. */
 TEST_F(SigV4CanonicalHeaders, UnsignedHostIsRejected)
 {

@@ -369,11 +369,20 @@ Request and Response Protocol
 =============================
 
 A cuObject-aware client registers its source or destination memory and sends
-the descriptor in the ``x-amz-rdma-token`` request header. Generate descriptors
-with the cuObject client API. They refer to live memory registrations and
-transport resources, so they cannot be replaced by an arbitrary string or
-reused after the registration has ended. S3 authentication and permissions
-still apply to the HTTP request.
+the raw descriptor in either ``x-amz-rdma-token`` or ``x-rdma-info``. NIXL's Dell
+accelerated S3 engine uses ``x-rdma-info``. Both headers select the same RDMA
+transfer. RGW returns HTTP ``400 InvalidArgument`` if either header is empty
+or if both are present with different values.
+
+Requests with ``x-rdma-info`` require Signature Version 4. List the header in
+``SignedHeaders`` even when using a presigned URL. Signature Version 2 clients
+must use ``x-amz-rdma-token`` alone.
+
+Generate descriptors with the cuObject client API and send them without URL
+encoding. They refer to live memory registrations and transport resources,
+so they cannot be replaced by an arbitrary string or reused after the
+registration has ended. S3 authentication and permissions still apply to the
+HTTP request.
 
 The DC v1 descriptor has the following colon-separated layout::
 
@@ -474,7 +483,8 @@ Troubleshooting
        client sent a token. HEAD requests and error responses also omit this
        header.
    * - HTTP ``400 InvalidArgument``
-     - Check the SDK-generated descriptor, especially the hexadecimal address
+     - Check for empty ``x-amz-rdma-token`` or ``x-rdma-info`` headers. If both
+       are present, their values must match. Check the hexadecimal address
        and the nonzero size for a PUT. Create empty objects through HTTP.
    * - HTTP ``503 ServiceUnavailable``
      - Check the transfer size against :confval:`rgw_cuobj_buffer_size`. If it
