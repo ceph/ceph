@@ -42,6 +42,10 @@ else
 fi
 
 EXTRA_OPTS=""
+# CEPH_OSD_EXTRA_OPTS, from the environment, adds options to every OSD that
+# run_osd and activate_osd start. A suite can run the scripts with other OSD
+# settings this way: main() unsets CEPH_ARGS, and scripts set EXTRA_OPTS
+# themselves.
 
 #! @file ceph-helpers.sh
 #  @brief Toolbox to manage Ceph cluster dedicated to testing
@@ -762,6 +766,7 @@ function run_osd() {
     ceph_args+=" --osd-journal=${osd_data}/journal"
     ceph_args+=" --chdir="
     ceph_args+=$EXTRA_OPTS
+    ceph_args+=${CEPH_OSD_EXTRA_OPTS:+" $CEPH_OSD_EXTRA_OPTS"}
     ceph_args+=" --run-dir=$dir"
     ceph_args+=" --admin-socket=$(get_asok_path)"
     ceph_args+=" --debug-osd=20"
@@ -988,6 +993,11 @@ function test_run_osd() {
         config get osd_max_backfills)
     test "$backfills" = '{"osd_max_backfills":"30"}' || return 1
 
+    CEPH_OSD_EXTRA_OPTS="--osd-max-backfills 40" run_osd $dir 3 || return 1
+    local backfills=$(CEPH_ARGS='' ceph --format=json daemon $(get_asok_path osd.3) \
+        config get osd_max_backfills)
+    test "$backfills" = '{"osd_max_backfills":"40"}' || return 1
+
     teardown $dir || return 1
 }
 
@@ -1081,6 +1091,7 @@ function activate_osd() {
     ceph_args+=" --osd-journal=${osd_data}/journal"
     ceph_args+=" --chdir="
     ceph_args+=$EXTRA_OPTS
+    ceph_args+=${CEPH_OSD_EXTRA_OPTS:+" $CEPH_OSD_EXTRA_OPTS"}
     ceph_args+=" --run-dir=$dir"
     ceph_args+=" --admin-socket=$(get_asok_path)"
     ceph_args+=" --log-file=$dir/\$name.log"
@@ -1156,6 +1167,13 @@ function test_activate_osd() {
     local backfills=$(CEPH_ARGS='' ceph --format=json daemon $(get_asok_path osd.0) \
         config get osd_max_backfills)
     test "$backfills" = '{"osd_max_backfills":"20"}' || return 1
+
+    kill_daemons $dir TERM osd || return 1
+
+    CEPH_OSD_EXTRA_OPTS="--osd-max-backfills 40" activate_osd $dir 0 || return 1
+    local backfills=$(CEPH_ARGS='' ceph --format=json daemon $(get_asok_path osd.0) \
+        config get osd_max_backfills)
+    test "$backfills" = '{"osd_max_backfills":"40"}' || return 1
 
     teardown $dir || return 1
 }
