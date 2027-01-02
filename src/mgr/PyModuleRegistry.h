@@ -153,6 +153,13 @@ public:
     return standby_modules != nullptr;
   }
 
+  // True once active_start() has constructed ActivePyModules. Says nothing
+  // about whether the modules themselves have finished loading.
+  bool is_active_running() const
+  {
+    return active_modules != nullptr;
+  }
+
   std::vector<MonCommand> get_commands() const;
   std::vector<ModuleCommand> get_py_commands() const;
 

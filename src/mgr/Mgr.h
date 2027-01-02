@@ -68,6 +68,7 @@ protected:
   bool initialized;
   bool initializing;
   ceph::coarse_mono_time initialization_start_time;
+  bool exceeded_expiration;
 
 public:
   Mgr(MonClient *monc_, const MgrMap& mgrmap,
@@ -77,7 +78,10 @@ public:
   ~Mgr();
   void shutdown();
 
+  // True only once every module has finished loading.
   bool is_initialized() const {return initialized;}
+  // True once module loading has overrun `mgr_module_load_expiration`. Does
+  // not imply is_initialized() - the modules are still pending.
   bool exceeded_initialization_expiration();
   entity_addrvec_t get_server_addrs() const {
     return server.get_myaddrs();
