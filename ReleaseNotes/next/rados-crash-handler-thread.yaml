@@ -1,0 +1,38 @@
+release-notes:
+  section:
+    rados:
+      notes:
+        - |
+          A daemon no longer hangs, or stops without a crash report, after a
+          fatal signal in the memory allocator or in its logging code. A new
+          thread, `crash_handler`, writes the crash report. See
+          [issue 62627](https://tracker.ceph.com/issues/62627).
+        - |
+          Each Ceph daemon and each C++ command-line tool, for example `rados`
+          and `ceph-objectstore-tool`, now has one more thread,
+          `crash_handler`, and four more open file descriptors.
+        - |
+          The new option `fatal_signal_handler_timeout` (default `60` seconds)
+          limits how long a crashed daemon waits for its crash report. After
+          this time, the daemon writes the raw stack frames to stderr and
+          stops.
+        - |
+          In the daemon log, the lines of a crash report now carry the thread
+          id of `crash_handler`, not the id of the crashed thread. The text of
+          the report still names the crashed thread.
+        - |
+          On Linux, `top` and `/proc` showed the name of the parent thread for
+          a daemon thread with a name longer than 15 characters. They now show
+          the first 15 characters of the thread name.
+    rgw:
+      notes:
+        - |
+          An application that uses `librgw`, for example NFS-Ganesha, now has
+          one more thread, `crash_handler`, and four more open file
+          descriptors.
+    development:
+      notes:
+        - |
+          In a debug build, the backtrace of a crash report no longer starts
+          with the frame of the signal handler. Thus, the `stack_sig` of such a
+          crash differs from the `stack_sig` of earlier releases.
