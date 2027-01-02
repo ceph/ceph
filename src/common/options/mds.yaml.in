@@ -1657,6 +1657,22 @@ options:
   default: 1_M
   services:
   - mds
+- name: mds_client_snap_max_size
+  type: size
+  level: dev
+  desc: maximum size of a snaprealm update sent to a client in one message
+  long_desc: When a new snaprealm is created without a snapshot (e.g. by setting
+    a quota), an update larger than this is sent to the client in several
+    messages. The default is the largest message the kernel client accepts, so
+    this can only be lowered, which is useful to test this with a small number
+    of files.
+  default: 16_M
+  min: 1_K
+  max: 16_M
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_hack_allow_loading_invalid_metadata
   type: bool
   level: advanced
