@@ -582,6 +582,22 @@ if(WITH_RADOSGW_FDB)
  add_catch2_test_rgw(fdb_content)
 endif()
 
+# RGWRandomAccessFile / RGWOutputStream (arrow::io streams over SAL) against
+# a live cluster; needs the arrow/parquet libraries rgw_common was built with
+if(WITH_RADOSGW_SELECT_PARQUET OR WITH_RADOSGW_ARROW_FLIGHT)
+add_executable(ceph_test_rgw_random_access_file test_rgw_random_access_file.cc)
+target_link_libraries(ceph_test_rgw_random_access_file
+  rgw_common
+  ${rgw_libs}
+  ${UNITTEST_LIBS})
+if(WITH_SYSTEM_ARROW)
+  target_include_directories(ceph_test_rgw_random_access_file PRIVATE ${ARROW_INCLUDE_DIR})
+else()
+  target_include_directories(ceph_test_rgw_random_access_file PRIVATE ${CMAKE_BINARY_DIR}/src/arrow/include)
+endif()
+install(TARGETS ceph_test_rgw_random_access_file DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
 if(WITH_RADOSGW_LANCEDB)
 add_executable(unittest_rgw_s3vector test_rgw_s3vector.cc)
 add_ceph_unittest(unittest_rgw_s3vector)
@@ -660,3 +676,30 @@ target_include_directories(unittest_rgw_sts_jwks
   SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
 target_link_libraries(unittest_rgw_sts_jwks
   ceph-common ${UNITTEST_LIBS})
+
+# s3 inventory core tests (CSV, manifest, S3 config, metadata helpers) work with or without Arrow
+foreach(t unittest_rgw_inventory_s3 unittest_rgw_inventory_manifest
+          unittest_rgw_inventory_csv unittest_rgw_inventory)
+  string(REPLACE "unittest_" "test_" src ${t})
+  add_executable(${t} ${src}.cc)
+  target_include_directories(${t}
+    SYSTEM PRIVATE
+      "${CMAKE_SOURCE_DIR}/src/rgw")
+  target_link_libraries(${t} rgw_common ${rgw_libs} ceph-common Catch2::Catch2WithMain)
+  add_test(NAME ${t} COMMAND ${t}
+           WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+endforeach()
+target_link_libraries(unittest_rgw_inventory_csv ZLIB::ZLIB)
+
+# Parquet inventory writer test requires Arrow (use in-tree arrow headers)
+if(WITH_RADOSGW_SELECT_PARQUET OR WITH_RADOSGW_ARROW_FLIGHT)
+  add_executable(unittest_rgw_inventory_parquet test_rgw_inventory_parquet.cc)
+  target_include_directories(unittest_rgw_inventory_parquet
+    SYSTEM PRIVATE
+      "${CMAKE_SOURCE_DIR}/src/rgw"
+      "${CMAKE_BINARY_DIR}/src/arrow/include")
+  target_link_libraries(unittest_rgw_inventory_parquet
+    rgw_common ${rgw_libs} ceph-common Catch2::Catch2WithMain)
+  add_test(NAME unittest_rgw_inventory_parquet COMMAND unittest_rgw_inventory_parquet
+           WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+endif()
