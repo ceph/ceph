@@ -340,10 +340,16 @@ class CephString(CephArgtype):
         )
 
     def valid(self, s: str, partial: bool = False) -> None:
+        # An empty string yields an empty character set, which is trivially a
+        # subset of goodset, so the check below would accept it. Reject it
+        # explicitly when a character restriction (goodchars) is in force.
+        if self.goodchars and s == "":
+            raise ArgumentFormat("argument can't be an empty string")
+
         sset = set(s)
         if self.goodset and not sset <= self.goodset:
-            raise ArgumentFormat("invalid chars {0} in {1}".
-                                 format(''.join(sset - self.goodset), s))
+            raise ArgumentFormat("invalid chars '{0}' in input string '{1}'".
+                                 format(''.join(sorted(sset - self.goodset)), s))
         self.val = s
 
     def __str__(self) -> str:
