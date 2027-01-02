@@ -105,6 +105,27 @@ static void dump_multipart_index_results(std::list<rgw_obj_index_key>& objs,
 }
 #endif
 
+#ifdef WITH_RADOSGW_RADOS
+static rgw_raw_obj get_owner_buckets_obj(RGWSI_User* svc_user,
+                                         RGWSI_Zone* svc_zone,
+                                         const rgw_owner& owner)
+{
+  struct visitor {
+    RGWSI_User* svc_user;
+    RGWSI_Zone* svc_zone;
+
+    rgw_raw_obj operator()(const rgw_user& user) {
+      return svc_user->get_buckets_obj(user);
+    }
+    rgw_raw_obj operator()(const rgw_account_id& id) {
+      const RGWZoneParams& zone = svc_zone->get_zone_params();
+      return rgwrados::account::get_buckets_obj(zone, id);
+    }
+  };
+  return std::visit(visitor{svc_user, svc_zone}, owner);
+}
+#endif
+
 void check_bad_owner_bucket_mapping(rgw::sal::Driver* driver,
                                     const rgw_owner& owner,
                                     const std::string& owner_name,
@@ -125,11 +146,55 @@ void check_bad_owner_bucket_mapping(rgw::sal::Driver* driver,
     }
 
     for (const auto& ent : listing.buckets) {
+      rgw_bucket list_bucket = ent.bucket;
+      if (list_bucket.tenant.empty()) {
+        list_bucket.tenant = tenant;
+      }
+
       std::unique_ptr<rgw::sal::Bucket> bucket;
-      int r = driver->load_bucket(dpp, rgw_bucket(tenant, ent.bucket.name),
-                                  &bucket, y);
+      int r = driver->load_bucket(dpp, list_bucket, &bucket, y);
       if (r < 0) {
-        ldpp_dout(dpp, 0) << "could not get bucket info for bucket=" << bucket << dendl;
+        ldpp_dout(dpp, 0) << "could not get bucket info for bucket="
+                          << list_bucket << ": " << cpp_strerror(-r) << dendl;
+#ifdef WITH_RADOSGW_RADOS
+        if (fix && r == -ENOENT) {
+          auto *rados_store = dynamic_cast<rgw::sal::RadosStore*>(driver);
+          if (!rados_store) {
+            cerr << "cannot fix ghost bucket list entry on non-rados driver"
+                 << std::endl;
+          } else {
+            RGWBucketEntryPoint ep;
+            int er = rados_store->ctl()->bucket->read_bucket_entrypoint_info(
+                list_bucket, &ep, y, dpp,
+                RGWBucketCtl::Bucket::GetParams());
+            if (er == 0) {
+              cout << "bucket entrypoint exists, not removing owner list entry "
+                      "(metadata may still be syncing): "
+                   << list_bucket << std::endl;
+            } else if (er != -ENOENT) {
+              cerr << "failed to read bucket entrypoint for "
+                   << list_bucket << ": " << cpp_strerror(-er) << std::endl;
+            } else {
+              cout << "ghost bucket in user list (no bucket metadata): "
+                   << list_bucket << std::endl;
+              cout << "removing list entry" << std::endl;
+              librados::Rados& rados =
+                  *rados_store->getRados()->get_rados_handle();
+              const rgw_raw_obj buckets_obj = get_owner_buckets_obj(
+                  rados_store->svc()->user, rados_store->svc()->zone, owner);
+              int ur = rgwrados::buckets::remove_list_entry_if_instance_matches(
+                  dpp, y, rados, buckets_obj, list_bucket);
+              if (ur == -ECANCELED) {
+                cout << "owner list entry instance changed, not removing: "
+                     << list_bucket << std::endl;
+              } else if (ur < 0) {
+                cerr << "failed to remove ghost list entry: "
+                     << cpp_strerror(-ur) << std::endl;
+              }
+            }
+          }
+        }
+#endif
         continue;
       }
 

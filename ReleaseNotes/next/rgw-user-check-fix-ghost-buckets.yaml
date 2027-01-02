@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin user check --fix` removes ghost bucket names from the
+          local owner bucket list when both the bucket entrypoint and instance
+          metadata are missing in this zone. It skips listings while an
+          entrypoint still exists (for example while instance metadata is still
+          syncing on a secondary zone).

@@ -77,6 +77,82 @@ int remove(const DoutPrefixProvider* dpp, optional_yield y,
   return ref.operate(dpp, std::move(op), y);
 }
 
+static bool list_entry_instance_matches(const cls_user_bucket& listed,
+                                        const cls_user_bucket& current)
+{
+  if (!listed.marker.empty() && !current.marker.empty()) {
+    return listed.marker == current.marker;
+  }
+  if (!listed.bucket_id.empty() && !current.bucket_id.empty()) {
+    return listed.bucket_id == current.bucket_id;
+  }
+  return listed.marker.empty() && listed.bucket_id.empty() &&
+         current.marker.empty() && current.bucket_id.empty();
+}
+
+int read_list_entry(const DoutPrefixProvider* dpp, optional_yield y,
+                    librados::Rados& rados, const rgw_raw_obj& obj,
+                    const std::string& bucket_name,
+                    cls_user_bucket_entry& entry)
+{
+  rgw_rados_ref ref;
+  int r = rgw_get_rados_ref(dpp, &rados, obj, &ref);
+  if (r < 0) {
+    return r;
+  }
+
+  std::list<cls_user_bucket_entry> entries;
+  bool truncated = false;
+  int rc = 0;
+  librados::ObjectReadOperation op;
+  ::cls_user_bucket_list(op, bucket_name, "", 1, entries, nullptr, &truncated,
+                         &rc);
+
+  bufferlist bl;
+  r = ref.operate(dpp, std::move(op), &bl, y);
+  if (r == -ENOENT) {
+    return -ENOENT;
+  }
+  if (r < 0) {
+    return r;
+  }
+  if (rc < 0) {
+    return rc;
+  }
+
+  for (auto& e : entries) {
+    if (e.bucket.name == bucket_name) {
+      entry = std::move(e);
+      return 0;
+    }
+  }
+  return -ENOENT;
+}
+
+int remove_list_entry_if_instance_matches(const DoutPrefixProvider* dpp,
+                                          optional_yield y,
+                                          librados::Rados& rados,
+                                          const rgw_raw_obj& obj,
+                                          const rgw_bucket& bucket)
+{
+  cls_user_bucket_entry entry;
+  int r = read_list_entry(dpp, y, rados, obj, bucket.name, entry);
+  if (r == -ENOENT) {
+    return 0;
+  }
+  if (r < 0) {
+    return r;
+  }
+
+  cls_user_bucket expected;
+  bucket.convert(&expected);
+  if (!list_entry_instance_matches(entry.bucket, expected)) {
+    return -ECANCELED;
+  }
+
+  return remove(dpp, y, rados, obj, bucket);
+}
+
 int list(const DoutPrefixProvider* dpp, optional_yield y,
          librados::Rados& rados, const rgw_raw_obj& obj,
          const std::string& tenant, const std::string& start_marker,

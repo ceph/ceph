@@ -28,6 +28,7 @@ struct rgw_bucket;
 struct rgw_raw_obj;
 struct RGWBucketEnt;
 struct RGWStorageStats;
+struct cls_user_bucket_entry;
 
 /// Interface for bucket owners (users or accounts) to manage
 /// their list of buckets and storage stats with cls_user.
@@ -47,6 +48,23 @@ int remove(const DoutPrefixProvider* dpp,
            librados::Rados& rados,
            const rgw_raw_obj& obj,
            const rgw_bucket& bucket);
+
+/// Read the owner's list entry for a bucket name, if present.
+int read_list_entry(const DoutPrefixProvider* dpp,
+                    optional_yield y,
+                    librados::Rados& rados,
+                    const rgw_raw_obj& obj,
+                    const std::string& bucket_name,
+                    cls_user_bucket_entry& entry);
+
+/// Remove a list entry only when it still records the same bucket instance.
+/// Returns -ECANCELED when the listed instance does not match (no removal).
+int remove_list_entry_if_instance_matches(
+    const DoutPrefixProvider* dpp,
+    optional_yield y,
+    librados::Rados& rados,
+    const rgw_raw_obj& obj,
+    const rgw_bucket& bucket);
 
 /// Return a paginated list of buckets.
 int list(const DoutPrefixProvider* dpp,
