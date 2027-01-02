@@ -312,6 +312,83 @@ encountered since the last ``clear`` command was issued:
     PG_DEGRADED               2021/09/17 00:11:59   2021/09/17 00:11:59       1   Yes
     3 health check(s) listed
 
+PG rebuild duration
+-------------------
+
+The module derives an approximate rebuild (recovery or backfill) time for PGs
+from the PG states that the Manager is notified about, and exports it per pool
+as a Prometheus histogram. A PG is considered to be rebuilding from the moment
+it is first seen in a state that contains one of ``degraded``, ``undersized``,
+``recovering``, ``recovery_wait``, ``recovery_toofull``, ``recovery_unfound``,
+``forced_recovery``, ``backfilling``, ``backfill_wait``, ``backfill_toofull``,
+``backfill_unfound`` or ``forced_backfill``. The rebuild ends the first time
+the PG is seen ``clean`` without any of these states. A PG that is only
+``remapped``, for example because of the balancer, does not lose redundancy and
+is not counted.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 15 45
+
+   * - Metric
+     - Labels
+     - Description
+   * - ``ceph_pg_rebuild_duration_seconds_bucket``
+     - ``pool_id``, ``le``
+     - Completed PG rebuilds that took at most ``le`` seconds
+   * - ``ceph_pg_rebuild_duration_seconds_sum``
+     - ``pool_id``
+     - Total duration of completed PG rebuilds
+   * - ``ceph_pg_rebuild_duration_seconds_count``
+     - ``pool_id``
+     - Number of completed PG rebuilds
+   * - ``ceph_pg_rebuild_oldest_active_seconds``
+     - ``pool_id``
+     - Age of the longest running rebuild in the pool. Only exported for pools
+       that have a rebuild in progress.
+
+The buckets are 10 s, 30 s, 1 min, 5 min, 15 min, 30 min, 1 h, 2 h, 4 h, 8 h
+and 1 day.
+
+Example queries:
+
+::
+
+    # Average PG rebuild time per pool over the last day
+    increase(ceph_pg_rebuild_duration_seconds_sum[1d])
+      / increase(ceph_pg_rebuild_duration_seconds_count[1d])
+
+    # 95th percentile of PG rebuild time over the last day
+    histogram_quantile(0.95,
+      sum by (le) (increase(ceph_pg_rebuild_duration_seconds_bucket[1d])))
+
+    # Number of PG rebuilds that took longer than 30 minutes in the last day
+    sum(increase(ceph_pg_rebuild_duration_seconds_count[1d]))
+      - sum(increase(ceph_pg_rebuild_duration_seconds_bucket{le="1800"}[1d]))
+
+    # A rebuild in a pool has been running for more than 2 hours
+    ceph_pg_rebuild_oldest_active_seconds > 7200
+
+The metrics have no per-PG label. There are at most 15 series per pool,
+whatever the number of PGs or rebuilds, so they stay within a
+``sample_limit`` on clusters with a very large number of PGs. The number of PGs
+that are currently in a given state is already available per pool from the
+``ceph_pg_*`` metrics, for example ``ceph_pg_degraded``. To see which PGs are
+rebuilding, use ``ceph pg ls recovering backfilling``.
+
+While the cluster is healthy the module only reads the cheap per-state PG
+summary. The per-PG states are read only while at least one PG is rebuilding,
+and only when the Manager is notified of a PG change. Memory use is one entry
+per PG that is rebuilding at that moment plus a fixed-size histogram per pool.
+
+.. note::
+
+    Durations are approximate: their resolution is the interval at which the
+    Manager receives PG updates (a few seconds). Tracking is held in memory
+    only. After a Manager restart or failover, a rebuild that is already in
+    progress is measured from the moment the new active Manager first sees it,
+    and the histogram restarts from zero, which PromQL ``increase()`` and
+    ``rate()`` handle as a counter reset.
 
 .. _prometheus-rbd-io-statistics:
 .. _rbd-io-statistics:
