@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `CopyObject` from another zonegroup now applies the requested
+          encryption or the destination bucket's default. Previously the copy
+          could be stored unencrypted, or return encrypted data when read.
+          Copy the affected objects again.
