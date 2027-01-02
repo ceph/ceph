@@ -38,6 +38,9 @@ export class UrlsCollection extends PageHelper {
     // Logs
     logs: { url: '#/logs', id: 'cd-logs' },
 
+    // Alerts
+    'active alerts': { url: '#/monitoring/active-alerts', id: 'cd-active-alert-list' },
+
     // RGW Daemons
     'rgw daemons': { url: '#/rgw/daemon', id: 'cd-rgw-daemon-list' },
 

@@ -259,12 +259,21 @@
       <!-- SYSTEM TAB CONTENT -->
       @case ('system') {
         <div class="overview-health-card-tab-content">
-          <p
-            class="overview-health-card-secondary-text cds--type-body-compact-01"
-            i18n
-          >
-            Some cluster components are degraded and may require attention.
-          </p>
+          @if (vm?.overallSystemSev !== 'success') {
+            <p
+              class="overview-health-card-secondary-text cds--type-body-compact-01"
+              i18n
+            >
+              Some cluster components are degraded and may require attention.
+            </p>
+          } @else {
+            <p
+              class="overview-health-card-secondary-text cds--type-body-compact-01"
+              i18n
+            >
+              All cluster components are operating normally.
+            </p>
+          }
           <div
             cdsStack="horizontal"
             [gap]="8"
