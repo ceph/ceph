@@ -3647,6 +3647,29 @@ class TestMigration(object):
         RBD().migration_commit(ioctx, image_name)
         remove_image()
 
+    def test_migration_to_another_pool(self):
+        create_image()
+        dst_pool_name = get_temp_pool_name()
+        rados.create_pool(dst_pool_name)
+        try:
+            with rados.open_ioctx(dst_pool_name) as dst_ioctx:
+                RBD().pool_init(dst_ioctx, True)
+                dst_image_name = get_temp_image_name()
+                RBD().migration_prepare(ioctx, image_name, dst_ioctx,
+                                        dst_image_name)
+
+                status = RBD().migration_status(dst_ioctx, dst_image_name)
+                eq(ioctx.get_pool_id(), status['source_pool_id'])
+                eq(image_name, status['source_image_name'])
+                eq(dst_ioctx.get_pool_id(), status['dest_pool_id'])
+                eq(dst_image_name, status['dest_image_name'])
+
+                RBD().migration_execute(dst_ioctx, dst_image_name)
+                RBD().migration_commit(dst_ioctx, dst_image_name)
+                RBD().remove(dst_ioctx, dst_image_name)
+        finally:
+            rados.delete_pool(dst_pool_name)
+
     @require_features([RBD_FEATURE_LAYERING])
     def test_migration_clone_v1_to_v1(self):
         create_image()
