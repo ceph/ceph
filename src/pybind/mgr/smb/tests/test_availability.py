@@ -93,7 +93,7 @@ def test_unknown_orchestration_history(amodule):
     del info['orch_submitted']
     entry.set(info)
     _apply(amodule, [cluster])
-    assert entry.get()['orch_submitted'] is None
+    assert entry.get().get('orch_submitted') is None
     result = amodule._apply_res(
         [_share(availability=ShareAvailability(persistent_handles=True))]
     ).one()

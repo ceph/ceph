@@ -209,6 +209,7 @@ class ResourceErrorStatus(TypedDict, total=False):
     shares: List[str]
     unknown_id: str
     existing_values: List[Dict]
+    missing_subvolume: bool
 
 
 class ErrorResult(ResourceResult, Exception):
@@ -294,17 +295,23 @@ class ResultGroup:
         others: List[Result] = []
         for result in self._contents:
             if isinstance(result, ResourceResult) and result.src == target:
+                if match is not None:
+                    # keep earlier duplicates of the target visible
+                    others.append(match)
                 match = result
             else:
                 others.append(result)
-        if match:
-            match.success = self.success
+        if not match:
+            raise ValueError('no matching result for resource found')
+        if not all(_tolerated_failure(r) or r.success for r in others):
+            match.success = False
+        # only present when there is something to report
+        if others:
             match.status = {} if match.status is None else match.status
             match.status['additional_results'] = [
                 r.to_simplified() for r in others
             ]
-            return match
-        raise ValueError('no matching result for resource found')
+        return match
 
     def __iter__(self) -> Iterator[Result]:
         return iter(self._contents)
@@ -325,18 +332,26 @@ class ResultGroup:
 
     @property
     def success(self) -> bool:
-        return all(r.success for r in self._contents)
+        # stale shares (confirmed missing subvolume) are skipped from the
+        # configuration and reported separately. They do not fail the group.
+        return all(r.success or _tolerated_failure(r) for r in self._contents)
 
     def to_simplified(self) -> Simplified:
         warnings: List[str] = []
         res = []
+        additional = []
         for result in self:
+            if _tolerated_failure(result):
+                additional.append(result.to_simplified())
+                continue
             res.append(result.to_simplified())
             warnings.extend(getattr(result, 'warnings', None) or [])
         out = {
             'results': res,
             'success': self.success,
         }
+        if additional:
+            out['additional_results'] = additional
         # add a warnings summary section to inform of warnings and recap them
         # so that the user "sees" something unusual at the end of the results
         # group output (vs needing to scroll back to the specific output of
@@ -362,7 +377,10 @@ class ResultGroup:
     def mgr_status_value(self) -> str:
         if self.success:
             return ""
-        ct = sum(0 if r.success else 1 for r in self._contents)
+        ct = sum(
+            0 if r.success or _tolerated_failure(r) else 1
+            for r in self._contents
+        )
         s = '' if ct <= 1 else 's'
         return f"{ct} resource{s} failed to apply (see response data for details)"
 
@@ -403,6 +421,16 @@ class ResultGroup:
                     self._contents[idx] = res
             else:
                 self._contents.append(result)
+
+
+def _tolerated_failure(result: Result) -> bool:
+    """Return true for a failed result that is only informational: a share
+    skipped from the configuration because its subvolume no longer exists.
+    """
+    return (
+        isinstance(result, ErrorResult)
+        and (result.status or {}).get('missing_subvolume') is True
+    )
 
 
 def _replace_resource(result: Result, operation: ConversionOp) -> Result:
