@@ -1492,6 +1492,85 @@ redirection on standby nodes.
     server y <HOST>:<PORT> check check-ssl verify none
     server z <HOST>:<PORT> check check-ssl verify none
 
+.. _dashboard-manage-alerts:
+
+Viewing Alerts and Logs
+-----------------------
+
+All predefined roles can view alerts, but only *administrator* can silence them.
+To view logs, you need the *administrator*, *cluster-manager* or *read-only*
+role. See :ref:`dashboard-user-role-management`.
+
+Viewing Alerts
+^^^^^^^^^^^^^^
+
+Alerts need Prometheus and the Alertmanager. Cephadm connects the Dashboard to
+them automatically. For other deployments, see :ref:`dashboard-alerting`.
+
+#. Go to **Observability > Alerts**. The **Active Alerts** tab lists the alerts
+   that are firing.
+#. To see the details of an alert, expand its row.
+#. To see silenced alerts, set the **State** filter to **Suppressed**.
+#. To see all alerts that Prometheus can raise, open **Alert Rules**.
+
+Silencing Alerts
+^^^^^^^^^^^^^^^^
+
+A silence stops the notifications of matching alerts for a limited time, for
+example during maintenance. It does not fix the cause of the alert.
+
+#. Go to **Observability > Alerts**, select an alert and click **Create
+   Silence**.
+#. Enter a comment and set the duration. The default is two hours.
+#. Check the matchers. By default, the silence applies to all alerts with the
+   same name. To narrow it down, click **Add matcher**. An alert must match all
+   matchers.
+#. Click **Create Silence**.
+
+To silence an alert before it fires, open **Silences** and click **Create**.
+
+To change a silence, select it in **Silences** and choose one of these:
+
+- **Edit** changes its duration, comment or matchers.
+- **Expire** ends it now.
+- **Recreate** creates a new silence from an expired one.
+
+Viewing Notifications
+^^^^^^^^^^^^^^^^^^^^^
+
+#. Click the bell icon at the top right. The panel shows running tasks and the
+   latest notifications.
+#. To see the details, click a notification. **View all** opens the full list.
+#. To stop the pop-up messages, turn off notifications with the switch at the
+   top of the panel. New notifications still appear in the panel.
+
+The browser stores the last 10 notifications. Other users and browsers do not
+see them. **Dismiss all** deletes them.
+
+Viewing Logs
+^^^^^^^^^^^^
+
+Go to **Observability > Logs** and open one of these tabs:
+
+- **Cluster Logs**: the last 30 messages of the cluster log.
+- **Audit Logs**: the last 30 messages of the audit log, which records the
+  commands sent to the Monitors. To also record Dashboard API requests, see
+  :ref:`dashboard-auditing`.
+- **Service instance logs**: the log files of the Ceph daemons, shown in
+  Grafana.
+
+You can filter the first two tabs by priority, keyword, date and time.
+
+**Service instance logs** needs:
+
+- The Loki and Alloy services, and daemons that log to files. See
+  :ref:`centralized-logging`.
+- Grafana embedded in the Dashboard. See :ref:`dashboard-grafana`.
+- A Grafana account with the `Editor or Admin role
+  <https://grafana.com/docs/grafana/latest/explore/get-started-with-explore/>`__.
+  To create the first one with cephadm, see "Setting the Initial Admin Password"
+  in :doc:`/cephadm/services/monitoring`.
+
 .. _dashboard-auditing:
 
 Auditing API Requests
