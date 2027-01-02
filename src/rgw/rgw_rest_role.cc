@@ -243,6 +243,11 @@ void RGWCreateRole::execute(optional_yield y)
     return;
   }
 
+  if (!role->validate_max_session_duration(this)) {
+    op_ret = -EINVAL;
+    return;
+  }
+
   std::string role_id;
 
   const rgw::SiteConfig& site = *s->penv.site;
@@ -986,6 +991,12 @@ int RGWUpdateRole::init_processing(optional_yield y)
 
 void RGWUpdateRole::execute(optional_yield y)
 {
+  role->update_max_session_duration(max_session_duration);
+  if (!role->validate_max_session_duration(this)) {
+    op_ret = -EINVAL;
+    return;
+  }
+
   const rgw::SiteConfig& site = *s->penv.site;
   if (!site.is_meta_master()) {
     RGWXMLDecoder::XMLParser parser;
@@ -1015,9 +1026,6 @@ void RGWUpdateRole::execute(optional_yield y)
           role->get_info().description = std::move(*description);
         }
         role->update_max_session_duration(max_session_duration);
-        if (!role->validate_max_session_duration(this)) {
-          return -EINVAL;
-        }
 
         constexpr bool exclusive = false;
         return role->store_info(this, exclusive, y);
