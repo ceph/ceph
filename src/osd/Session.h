@@ -19,7 +19,6 @@
 #include "common/RefCountedObj.h"
 #include "common/ceph_mutex.h"
 #include "global/global_context.h"
-#include "include/spinlock.h"
 #include "OSDCap.h"
 #include "OpRequest.h"
 #include "Watch.h"
@@ -132,7 +131,9 @@ struct Session : public RefCountedObject {
     ceph::make_mutex("Session::session_dispatch_lock");
   boost::intrusive::list<OpRequest, boost::intrusive::constant_time_size<false>> waiting_on_map;
 
-  ceph::spinlock projected_epoch_lock;
+  // not a spinlock: maybe_share_map() logs while holding it
+  ceph::mutex projected_epoch_lock =
+    ceph::make_mutex("Session::projected_epoch_lock");
   epoch_t projected_epoch = 0;
 
   /// protects backoffs; orders inside Backoff::lock *and* PG::backoff_lock
