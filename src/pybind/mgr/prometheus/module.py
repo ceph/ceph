@@ -235,12 +235,7 @@ HEALTH_CHECKS = [
 ]
 
 HEALTHCHECK_DETAIL = ('name', 'severity', 'message')
-BLUESTORE_FREE_FRAGMENTATION = 'BLUESTORE_FREE_FRAGMENTATION'
-HEALTH_CHECKS_WITH_MESSAGE = (
-    'CEPHADM_CERT_ERROR',
-    'CEPHADM_CERT_WARNING',
-    BLUESTORE_FREE_FRAGMENTATION,
-)
+HEALTH_DETAIL_MAX_MESSAGES = 50
 
 
 class Severity(enum.Enum):
@@ -1188,50 +1183,42 @@ class Module(MgrModule, OrchestratorClientMixin):
         self.log.info('Config changed, signaling serve loop to restart engine')
         self.config_change_event.set()
 
-    def _process_health_checks_with_message(self, health_check: str, health_data: dict) -> None:
-        """Process health checks that expose message details."""
-        severity = health_data.get('severity', 'unknown')
-        if health_check in ('CEPHADM_CERT_ERROR', 'CEPHADM_CERT_WARNING'):
-            detail_messages = health_data.get('detail', [])
-        else:
-            summary = health_data.get('summary', {})
-            if isinstance(summary, dict):
-                msg = summary.get('message', '')
-            elif isinstance(summary, str):
-                msg = summary
+    def _extract_health_check_messages(self, name: str, check_data: dict) -> List[str]:
+        """Extract detail messages for a health check.
+
+        For checks that have a populated ``detail`` list, return up to
+        ``HEALTH_DETAIL_MAX_MESSAGES`` non-empty message strings from that list.
+        When the detail list is absent or empty, fall back to the summary message.
+        Returns an empty list when no message can be extracted (the caller will
+        still emit a series with an empty message to preserve active-state
+        tracking).
+        """
+        # Try per-item details first
+        raw_details = check_data.get('detail', [])
+        messages: List[str] = []
+        for entry in raw_details:
+            if isinstance(entry, dict):
+                msg = entry.get('message', '')
             else:
-                msg = ''
+                msg = str(entry)
+            msg = msg.strip()
+            if msg:
+                messages.append(msg)
+            if len(messages) >= HEALTH_DETAIL_MAX_MESSAGES:
+                break
 
-            if health_check == BLUESTORE_FREE_FRAGMENTATION and msg:
-                osd_details = [
-                    entry['message'].strip()
-                    for entry in health_data.get('detail', [])
-                    if entry.get('message', '').strip()
-                ]
-                if osd_details:
-                    msg = f"{msg}. Affected OSDs: {', '.join(osd_details)}"
+        if messages:
+            return messages
 
-            detail_messages = [{'message': msg}] if msg else []
-
-        if not detail_messages:
-            return
-
-        for detail_entry in detail_messages:
-            message = detail_entry.get('message', '')
-            if not message:
-                continue
-
-            try:
-                self.metrics['health_detail'].set(
-                    1,
-                    (
-                        health_check,
-                        str(severity),
-                        str(message)
-                    )
-                )
-            except Exception as e:
-                self.log.error(f"Failed to process {health_check} message '{message}': {e}")
+        # Fall back to summary
+        summary = check_data.get('summary', {})
+        if isinstance(summary, dict):
+            msg = summary.get('message', '').strip()
+        elif isinstance(summary, str):
+            msg = summary.strip()
+        else:
+            msg = ''
+        return [msg] if msg else []
 
     @profile_method()
     def get_health(self) -> None:
@@ -1282,23 +1269,52 @@ class Module(MgrModule, OrchestratorClientMixin):
                     # health check is not active, so give it a default of 0
                     self.metrics[path].set(0)
 
-        for health_check in HEALTH_CHECKS_WITH_MESSAGE:
-            if health_check in active_names:
-                self._process_health_checks_with_message(health_check, active_healthchecks[health_check])
-
         self.health_history.check(health)
 
+        # Keep track of which (name, severity, message) label-tuples we emit
+        # as active (value=1) in this scrape so we can zero out stale series
+        # from previous scrapes.
+        if not hasattr(self, '_health_detail_active_labels'):
+            self._health_detail_active_labels: Dict[str, Set[LabelValues]] = {}
+
+        current_active_labels: Dict[str, Set[LabelValues]] = {}
+
         for name, info in self.health_history.healthcheck.items():
-            # These health checks are handled separately to expose message details.
-            if name in HEALTH_CHECKS_WITH_MESSAGE:
-                continue
-            v = 1 if info.active else 0
-            self.metrics['health_detail'].set(
-                v, (
-                    name,
-                    str(info.severity),
-                    '')
-            )
+            severity = str(info.severity)
+            check_data = active_healthchecks.get(name, {})
+
+            if info.active:
+                messages = self._extract_health_check_messages(name, check_data)
+                if not messages:
+                    # No extractable message; emit with empty message to
+                    # preserve active-state visibility.
+                    messages = ['']
+
+                new_labels: Set[LabelValues] = set()
+                for msg in messages:
+                    label_tuple: LabelValues = (name, severity, msg)
+                    self.metrics['health_detail'].set(1, label_tuple)
+                    new_labels.add(label_tuple)
+
+                # Zero out any label-tuples that were active in a previous scrape
+                # but are no longer current (message changed or detail list shrank).
+                prev_labels = self._health_detail_active_labels.get(name, set())
+                for stale in prev_labels - new_labels:
+                    self.metrics['health_detail'].set(0, stale)
+
+                current_active_labels[name] = new_labels
+            else:
+                # Check resolved: zero out all previously active series for it.
+                prev_labels = self._health_detail_active_labels.get(name, set())
+                if prev_labels:
+                    for label_tuple in prev_labels:
+                        self.metrics['health_detail'].set(0, label_tuple)
+                else:
+                    # Fallback for checks that resolved before we tracked labels.
+                    self.metrics['health_detail'].set(0, (name, severity, ''))
+                current_active_labels[name] = set()
+
+        self._health_detail_active_labels = current_active_labels
 
     @profile_method()
     def get_pool_stats(self) -> None:
