@@ -12251,6 +12251,25 @@ bool MDCache::can_fragment(CInode *diri, const std::vector<CDir*>& dirs)
       dout(7) << "can_fragment: can't merge, freezing|frozen.  wait for other exports to finish first." << dendl;
       return false;
     }
+    /*
+     * A quiesced inode keeps the auth pins of its quiesce op until the
+     * quiesce is released, and the freeze of its parent dirfrag waits
+     * for them.  While the dirfrag is freezing nobody can auth pin its
+     * dentries and inodes, including the quiesced root itself, so even
+     * a stat of the quiesced path blocks until the quiesce goes away.
+     * The quiesce of a directory's own inode is checked above; this
+     * covers the parent of the quiesce root.
+     */
+    for (const auto& [key, dn] : *dir) {
+      CDentry::linkage_t *dnl = dn->get_linkage();
+      if (!dnl->is_primary())
+	continue;
+      CInode *in = dnl->get_inode();
+      if (in->is_quiesced()) {
+	dout(7) << "can_fragment: quiesced inode " << *in << " in " << *dir << dendl;
+	return false;
+      }
+    }
   }
 
   return true;
