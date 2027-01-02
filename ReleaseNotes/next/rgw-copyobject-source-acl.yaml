@@ -1,0 +1,16 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          CopyObject and Swift copies now check the source object's ACL, as a
+          GET of the source does. Copies that relied on bucket READ alone are
+          refused; a readable object in a private bucket can be copied.
+    security:
+      notes:
+        - |
+          Since Squid, RGW CopyObject and Swift copies let users copy private
+          objects that they could not read: from any bucket that they could
+          list, from other accounts as an account root user, and from other
+          users of their tenant through Swift.
+          See [issue 84794](https://tracker.ceph.com/issues/84794).

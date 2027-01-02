@@ -6,7 +6,7 @@ from botocore.exceptions import ClientError
 import pytest
 
 from .utils import assert_raises
-from .test_s3 import _multipart_upload
+from .test_s3 import _multipart_upload, check_access_denied
 from . import (
     configfile,
     setup_teardown,
@@ -26,6 +26,7 @@ from . import (
     get_alt_iam_client,
     get_alt_user_id,
     get_sts_client,
+    nuke_bucket,
 )
 from .utils import _get_status, _get_status_and_error_code
 from .iam import iam_root, iam_alt_root
@@ -3101,6 +3102,27 @@ def test_cross_account_root_bucket_acl_grant_account_email(iam_root, iam_alt_roo
     alts3 = get_iam_alt_root_client(service_name='s3')
     grantee = 'emailAddress=' + get_iam_alt_root_email()
     _test_cross_account_root_bucket_acl(roots3, alts3, grantee)
+
+@pytest.mark.iam_account
+@pytest.mark.iam_cross_account
+def test_cross_account_root_copy_object_acl(iam_root, iam_alt_root):
+    roots3 = get_iam_root_client(service_name='s3')
+    alts3 = get_iam_alt_root_client(service_name='s3')
+    bucket = get_new_bucket(roots3)
+    dest_bucket = get_new_bucket(alts3)
+    try:
+        roots3.put_object(Bucket=bucket, Key='foo')
+        copy_source = {'Bucket': bucket, 'Key': 'foo'}
+        check_access_denied(alts3.copy_object, Bucket=dest_bucket,
+                            CopySource=copy_source, Key='bar')
+
+        # an object acl that grants READ allows the copy
+        roots3.put_object_acl(Bucket=bucket, Key='foo',
+                              GrantRead='id=' + get_iam_alt_root_user_id())
+        alts3.copy_object(Bucket=dest_bucket, CopySource=copy_source, Key='bar')
+    finally:
+        nuke_bucket(roots3, bucket)
+        nuke_bucket(alts3, dest_bucket)
 
 @pytest.mark.iam_account
 def test_get_account_summary_root(iam_root):
