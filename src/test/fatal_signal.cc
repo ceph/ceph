@@ -18,14 +18,20 @@
 
 #include <errno.h>
 #include <execinfo.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
@@ -50,6 +56,11 @@
 #include "include/coredumpctl.h"
 
 #include "gtest/gtest.h"
+
+#define dout_context g_ceph_context
+#define dout_subsys ceph_subsys_
+#undef dout_prefix
+#define dout_prefix *_dout
 
 namespace fs = std::filesystem;
 
@@ -328,6 +339,15 @@ __attribute__((noinline)) void fatal_signal_test_abort()
 // seconds.
 static constexpr unsigned kChildTimeLimit = 15;
 
+// The time limit of the crash report on the crashed thread, in seconds, for
+// the tests that block the crash report.
+static constexpr unsigned kHandlerTimeout = 1;
+
+// The longest time that a child process can run after the fault, when the
+// test blocks the crash report: the time limit of the report and a margin
+// for CPU load.
+static constexpr unsigned kBlockedReportTimeLimit = kHandlerTimeout + 9;
+
 // The exit status of a child process that cannot prepare its test.
 static constexpr int kSetupFailedExitCode = 3;
 
@@ -337,6 +357,23 @@ static constexpr int kSetupFailedExitCode = 3;
   ssize_t r = ::write(STDERR_FILENO, msg.data(), msg.size());
   (void)r;
   _exit(kSetupFailedExitCode);
+}
+
+// The longest wait of a test for an event, for example for a thread.
+static constexpr auto kWaitLimit = std::chrono::seconds(3);
+
+// Wait until done() returns true. If it does not in kWaitLimit, end the
+// child process with kSetupFailedExitCode. what names the event.
+template <typename F>
+static void wait_until(F done, const char* what)
+{
+  const auto end = std::chrono::steady_clock::now() + kWaitLimit;
+  while (!done()) {
+    if (std::chrono::steady_clock::now() > end) {
+      child_fail(std::string("timeout: ") + what);
+    }
+    std::this_thread::yield();
+  }
 }
 
 // Prepare the child process for a crash.
@@ -377,6 +414,134 @@ static void crash_on_thread(const char* name)
 {
   PrCtl unset_dumpable;
   run_on_thread(name, [] { fatal_signal_test_fault(); });
+}
+
+#ifdef __linux__
+// Return the ID of the thread with the given name, or 0.
+static pid_t find_thread(const std::string& name)
+{
+  for (const auto& e : fs::directory_iterator("/proc/self/task")) {
+    std::ifstream in(e.path() / "comm");
+    std::string comm;
+    std::getline(in, comm);
+    if (comm == name) {
+      return atoi(e.path().filename().c_str());
+    }
+  }
+  return 0;
+}
+
+// Return the ID of the thread with the given name, or 0 if no such thread
+// exists after kWaitLimit. A new thread sets its own name when it starts to
+// run, thus one call of find_thread() can miss it.
+static pid_t wait_for_thread(const std::string& name)
+{
+  const auto end = std::chrono::steady_clock::now() + kWaitLimit;
+  for (;;) {
+    if (const pid_t tid = find_thread(name); tid != 0) {
+      return tid;
+    }
+    if (std::chrono::steady_clock::now() > end) {
+      return 0;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+// Return true when the thread waits in the write() system call.
+static bool is_in_write(pid_t tid)
+{
+  std::ifstream in("/proc/self/task/" + std::to_string(tid) + "/syscall");
+  // The first field is the number of the system call, or "running".
+  long nr = -1;
+  in >> nr;
+  return in && nr == SYS_write;
+}
+
+// Make the log thread wait in write() for all time. The log thread then
+// holds the flush lock of the log.
+static void block_log_thread(const fs::path& dir)
+{
+  const fs::path fifo = dir / "log.fifo";
+  if (mkfifo(fifo.c_str(), 0600) < 0) {
+    child_fail(std::string("mkfifo: ") + strerror(errno));
+  }
+  // The log opens the write end of the FIFO. That open waits until the FIFO
+  // has a reader. Thus open the read end first. Never read from it.
+  const int rfd = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (rfd < 0) {
+    child_fail(std::string("open: ") + strerror(errno));
+  }
+  // Make the FIFO small: the default size depends on the page size.
+  const long page_size = sysconf(_SC_PAGESIZE);
+  if (fcntl(rfd, F_SETPIPE_SZ, static_cast<int>(page_size)) < 0) {
+    child_fail(std::string("F_SETPIPE_SZ: ") + strerror(errno));
+  }
+  const int fifo_size = fcntl(rfd, F_GETPIPE_SZ);
+  if (fifo_size < 0) {
+    child_fail(std::string("F_GETPIPE_SZ: ") + strerror(errno));
+  }
+  g_conf().set_val_or_die("log_file", fifo.string());
+  g_conf().apply_changes(nullptr);
+
+  // Log more text than the FIFO holds. The log thread fills the FIFO, and
+  // then waits in write(). Stay below log_max_new entries, thus this thread
+  // does not wait for the log thread.
+  const std::string text(2048, 'x');
+  const int64_t count = fifo_size / static_cast<int64_t>(text.size()) + 16;
+  if (count >= g_conf().get_val<int64_t>("log_max_new")) {
+    child_fail("the FIFO is too large: " + std::to_string(fifo_size));
+  }
+  for (int64_t i = 0; i < count; ++i) {
+    ldout(g_ceph_context, 0) << text << dendl;
+  }
+
+  const pid_t tid = wait_for_thread("log");
+  if (tid == 0) {
+    child_fail("cannot find the log thread");
+  }
+  wait_until([tid] { return is_in_write(tid); },
+             "the log thread waits in write()");
+}
+#endif // __linux__
+
+// Replace stderr with a full pipe that nobody reads. A write to stderr then
+// waits for all time.
+static void block_stderr()
+{
+  int fds[2];
+  if (pipe(fds) < 0) {
+    child_fail(std::string("pipe: ") + strerror(errno));
+  }
+  for (int fd : fds) {
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+      child_fail(std::string("fcntl: ") + strerror(errno));
+    }
+  }
+  const int flags = fcntl(fds[1], F_GETFL);
+  if (flags < 0 || fcntl(fds[1], F_SETFL, flags | O_NONBLOCK) < 0) {
+    child_fail(std::string("fcntl: ") + strerror(errno));
+  }
+  // Fill the pipe with large writes, then with writes of one byte. A small
+  // write must also wait.
+  const char buf[4096] = {};
+  for (std::size_t len : {sizeof(buf), std::size_t(1)}) {
+    for (;;) {
+      if (::write(fds[1], buf, len) < 0) {
+        if (errno == EAGAIN) {
+          break;
+        }
+        child_fail(std::string("write: ") + strerror(errno));
+      }
+    }
+  }
+  if (fcntl(fds[1], F_SETFL, flags) < 0) {
+    child_fail(std::string("fcntl: ") + strerror(errno));
+  }
+  // Keep the read end open, else a write gets EPIPE.
+  if (dup2(fds[1], STDERR_FILENO) < 0) {
+    child_fail(std::string("dup2: ") + strerror(errno));
+  }
 }
 
 // --- helpers of the parent process ---
@@ -658,6 +823,66 @@ TEST_F(FatalSignalDeathTest, IoErrorExitsWithEIO)
   EXPECT_EQ("fatal_signal_test_dev", json_string(parser, "io_error_devname"));
   EXPECT_EQ("/fatal/signal/test", json_string(parser, "io_error_path"));
   EXPECT_EQ(std::to_string(-EIO), json_string(parser, "io_error_code"));
+}
+
+// The fatal signal handler must not allocate memory on the crashed thread:
+// the crashed thread can hold the lock of the allocator, or the heap can be
+// corrupt.
+TEST_F(FatalSignalDeathTest, CrashedThreadDoesNotAllocate)
+{
+  set_child_args();
+  EXPECT_EXIT({
+      prepare_child();
+      PrCtl unset_dumpable;
+      run_on_thread("crasher", [] {
+        forbid_allocation = true;
+        fatal_signal_test_fault();
+      });
+    }, testing::KilledBySignal(SIGSEGV), "");
+
+  auto entries = crash_entries();
+  ASSERT_EQ(1u, entries.size());
+  EXPECT_TRUE(fs::exists(entries[0] / "done"));
+}
+
+// The log thread holds a log lock and does not continue. The crash report
+// must not wait for all time on the log, and the process must end.
+#ifdef __linux__
+TEST_F(FatalSignalDeathTest, ReportEndsWhenLogLockIsHeld)
+{
+  // When the fatal signal handler has an option for its time limit, set it
+  // here to kHandlerTimeout.
+  set_child_args();
+  EXPECT_EXIT({
+      prepare_child();
+      block_log_thread(dir);
+      // The time limit starts after the setup.
+      alarm(kBlockedReportTimeLimit);
+      crash_on_thread("crasher");
+    }, testing::KilledBySignal(SIGSEGV),
+    "\\*\\*\\* Caught signal \\(Segmentation fault\\) \\*\\*\n");
+
+  // The part of the report before the log is complete.
+  auto entries = crash_entries();
+  ASSERT_EQ(1u, entries.size());
+  EXPECT_TRUE(fs::exists(entries[0] / "meta"));
+}
+#endif // __linux__
+
+// Nobody reads stderr, and stderr is full. The process must end.
+TEST_F(FatalSignalDeathTest, ReportEndsWhenStderrIsBlocked)
+{
+  // When the fatal signal handler has an option for its time limit, set it
+  // here to kHandlerTimeout.
+  set_child_args();
+  // stderr of the child is not available, thus do not examine it.
+  EXPECT_EXIT({
+      prepare_child();
+      PrCtl unset_dumpable;
+      block_stderr();
+      alarm(kBlockedReportTimeLimit);
+      run_on_thread("crasher", [] { fatal_signal_test_fault(); });
+    }, testing::KilledBySignal(SIGSEGV), "");
 }
 
 int main(int argc, char **argv)
