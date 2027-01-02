@@ -227,3 +227,77 @@ TEST_F(DeviceStateTest, RemoveLifeExpectancyBeforeSet)
 }
 
 /* End Negative Tests */
+
+static DaemonKey resolve(const DaemonStateIndex& index, const std::string& who)
+{
+  auto [key, valid] = DaemonKey::parse(who);
+  EXPECT_TRUE(valid) << who;
+  return index.resolve_rgw_key(key);
+}
+
+static void add_rgw(DaemonStateIndex& index,
+		    const std::string& gid,
+		    const std::map<std::string, std::string>& metadata)
+{
+  auto daemon = std::make_shared<DaemonState>(index.types);
+  daemon->key = DaemonKey{"rgw", gid};
+  daemon->set_metadata(metadata);
+  index.insert(daemon);
+}
+
+TEST(DaemonStateIndex, ResolveRgwKeyById)
+{
+  DaemonStateIndex index;
+  add_rgw(index, "4590", {{"id", "store.a"}});
+  add_rgw(index, "4612", {{"id", "store.b"}});
+
+  EXPECT_EQ(ceph::to_string(resolve(index, "client.rgw.store.b")), "rgw.4612");
+  EXPECT_EQ(ceph::to_string(resolve(index, "client.rgw.store.a")), "rgw.4590");
+  EXPECT_EQ(ceph::to_string(resolve(index, "client.rgw.nosuch")),
+	    "client.rgw.nosuch");
+  EXPECT_EQ(ceph::to_string(resolve(index, "client.rgw")), "rgw.4612");
+  EXPECT_EQ(ceph::to_string(resolve(index, "osd.0")), "osd.0");
+}
+
+TEST(DaemonStateIndex, ResolveRgwKeyOnlyForRgwTypes)
+{
+  DaemonStateIndex index;
+  add_rgw(index, "4590", {{"id", "store.a"}});
+  add_rgw(index, "4612", {{"id", "store.b"}});
+
+  EXPECT_EQ(ceph::to_string(resolve(index, "mon.rgw-node1")), "mon.rgw-node1");
+  EXPECT_EQ(ceph::to_string(resolve(index, "mon.rgw-node1.store.a")),
+	    "mon.rgw-node1.store.a");
+  EXPECT_EQ(ceph::to_string(resolve(index, "mgr.rgw-node1")), "mgr.rgw-node1");
+  EXPECT_EQ(ceph::to_string(resolve(index, "mgr.rgw-node1.store.a")),
+	    "mgr.rgw-node1.store.a");
+
+  EXPECT_EQ(ceph::to_string(resolve(index, "rgw.rgw.store.a")), "rgw.4590");
+  EXPECT_EQ(ceph::to_string(resolve(index, "rgw.rgw")), "rgw.4612");
+  EXPECT_EQ(ceph::to_string(resolve(index, "rgw.4590")), "rgw.4590");
+}
+
+TEST(DaemonStateIndex, ResolveRgwKeySkipsDaemonWithoutId)
+{
+  // A client registering an rgw service daemon chooses its metadata and
+  // need not send an id; "0noid" sorts before the gateway's gid and "zz"
+  // after it.
+  DaemonStateIndex index;
+  add_rgw(index, "0noid", {{"hostname", "host-a"}});
+  add_rgw(index, "4590", {{"id", "store.a"}});
+  add_rgw(index, "zz", {});
+
+  EXPECT_EQ(ceph::to_string(resolve(index, "client.rgw.store.a")), "rgw.4590");
+  EXPECT_EQ(ceph::to_string(resolve(index, "client.rgw.nosuch")),
+	    "client.rgw.nosuch");
+  EXPECT_EQ(ceph::to_string(resolve(index, "client.rgw")), "rgw.4590");
+}
+
+TEST(DaemonStateIndex, ResolveRgwKeyOnlyDaemonsWithoutId)
+{
+  DaemonStateIndex index;
+  add_rgw(index, "0noid", {});
+
+  EXPECT_EQ(ceph::to_string(resolve(index, "client.rgw.x")), "client.rgw.x");
+  EXPECT_EQ(ceph::to_string(resolve(index, "client.rgw")), "client.rgw");
+}
