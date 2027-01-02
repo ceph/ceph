@@ -636,6 +636,64 @@ public:
     }
   }
 
+  int wrap_key(const DoutPrefixProvider *dpp, std::string_view key_id,
+               std::string context, const std::string& actual_key,
+               optional_yield y, std::string& wrapped_key)
+  {
+/*
+	data: {context plaintext}
+	post to prefix + /encrypt/ + key_id
+	jq: .data.ciphertext	-> wrapped_key
+*/
+    std::string plaintext { to_base64(actual_key) };
+    ZeroPoolDocument d { rapidjson::kObjectType };
+    auto &allocator { d.GetAllocator() };
+    bufferlist response_bl;
+
+    add_name_val_to_obj("context", context, d, allocator);
+    add_name_val_to_obj("plaintext", plaintext, d, allocator);
+    ::ceph::crypto::zeroize_for_security(plaintext.data(), plaintext.length());
+    rapidjson::StringBuffer buf;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
+    if (!d.Accept(writer)) {
+      ldpp_dout(dpp, 0) << "ERROR: can't make json for vault" << dendl;
+      return -EINVAL;
+    }
+    std::string post_data { buf.GetString() };
+    ::ceph::crypto::zeroize_for_security(const_cast<char*>(buf.GetString()), buf.GetSize());
+
+    int res = send_request(dpp, "POST", "/encrypt/", key_id,
+                           post_data, y, response_bl);
+    ::ceph::crypto::zeroize_for_security(post_data.data(), post_data.length());
+    if (res < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: Failed to send request to Vault for encrypt, res: "
+                        << res << " response: "
+                        << std::string_view(response_bl.c_str(), response_bl.length()) << dendl;
+      return res;
+    }
+
+    response_bl.append('\0');
+    rapidjson::Document response;
+    response.Parse(response_bl.c_str());
+    if (response.HasParseError() || !response.IsObject()) {
+      ldpp_dout(dpp, 0) << "ERROR: response from Vault is not an object" << dendl;
+      return -EINVAL;
+    }
+    auto data { response.FindMember("data") };
+    if (data == response.MemberEnd() || !data->value.IsObject()) {
+      ldpp_dout(dpp, 0) << "ERROR: no .data in response from Vault" << dendl;
+      return -EINVAL;
+    }
+    auto ciphertext { data->value.FindMember("ciphertext") };
+    if (ciphertext == data->value.MemberEnd() || !ciphertext->value.IsString() ||
+        ciphertext->value.GetStringLength() == 0) {
+      ldpp_dout(dpp, 0) << "ERROR: no .data.ciphertext in response from Vault" << dendl;
+      return -EINVAL;
+    }
+    wrapped_key = ciphertext->value.GetString();
+    return 0;
+  }
+
   int create_bucket_key(const DoutPrefixProvider *dpp,
                         const std::string& key_name, optional_yield y)
   {
@@ -1362,6 +1420,30 @@ int remove_sse_s3_bucket_key(const DoutPrefixProvider *dpp,
   if (RGW_SSE_KMS_VAULT_SE_TRANSIT == secret_engine){
     TransitSecretEngine engine(cct, kctx, std::move(secret_engine_parms));
     return engine.delete_bucket_key(dpp, bucket_key, y);
+  }
+  else {
+    ldpp_dout(dpp, 0) << "Missing or invalid secret engine" << dendl;
+    return -EINVAL;
+  }
+}
+
+int wrap_sse_s3_key(const DoutPrefixProvider *dpp,
+                    const std::string& bucket_key,
+                    const std::string& context,
+                    const std::string& actual_key,
+                    optional_yield y,
+                    std::string& wrapped_key)
+{
+  CephContext* cct = dpp->get_cct();
+  SseS3Context kctx { cct };
+  std::string secret_engine_str = kctx.secret_engine();
+  EngineParmMap secret_engine_parms;
+  auto secret_engine { config_to_engine_and_parms(
+    cct, "rgw_crypt_sse_s3_vault_secret_engine",
+    secret_engine_str, secret_engine_parms) };
+  if (RGW_SSE_KMS_VAULT_SE_TRANSIT == secret_engine){
+    TransitSecretEngine engine(cct, kctx, std::move(secret_engine_parms));
+    return engine.wrap_key(dpp, bucket_key, context, actual_key, y, wrapped_key);
   }
   else {
     ldpp_dout(dpp, 0) << "Missing or invalid secret engine" << dendl;

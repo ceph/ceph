@@ -16,6 +16,7 @@
 #include <rgw/rgw_rest_s3.h>
 #include "include/ceph_assert.h"
 #include "include/function2.hpp"
+#include "include/scope_guard.h"
 #include "crypto/crypto_accel.h"
 #include "crypto/crypto_plugin.h"
 #include "rgw/rgw_kms.h"
@@ -1760,10 +1761,10 @@ struct CryptAttributes {
   }
 };
 
-std::string fetch_bucket_key_id(req_state *s)
+std::string fetch_bucket_key_id(const rgw::sal::Attrs& bucket_attrs)
 {
-  auto kek_iter = s->bucket_attrs.find(RGW_ATTR_BUCKET_ENCRYPTION_KEY_ID);
-  if (kek_iter == s->bucket_attrs.end())
+  auto kek_iter = bucket_attrs.find(RGW_ATTR_BUCKET_ENCRYPTION_KEY_ID);
+  if (kek_iter == bucket_attrs.end())
     return std::string();
   std::string a_key { kek_iter->second.to_str() };
   // early code appends a nul; pretend that didn't happen
@@ -1775,7 +1776,7 @@ std::string fetch_bucket_key_id(req_state *s)
 }
 
 const std::string cant_expand_key{ "\uFFFD" };
-std::string expand_key_name(req_state *s, const std::string_view&t)
+std::string expand_key_name(const RGWBucketInfo& bucket_info, const std::string_view&t)
 {
   std::string r;
   size_t i, j;
@@ -1796,7 +1797,7 @@ std::string expand_key_name(req_state *s, const std::string_view&t)
       continue;
     }
     if (t.compare(i+1, 9, "bucket_id") == 0) {
-      r.append(s->bucket->get_marker());
+      r.append(bucket_info.bucket.marker);
       i += 10;
       continue;
     }
@@ -1807,7 +1808,7 @@ std::string expand_key_name(req_state *s, const std::string_view&t)
           },
           [] (const rgw_account_id& account_id) -> const std::string& {
             return account_id;
-          }), s->bucket->get_info().owner));
+          }), bucket_info.owner));
       i += 9;
       continue;
     }
@@ -1816,47 +1817,43 @@ std::string expand_key_name(req_state *s, const std::string_view&t)
   return r;
 }
 
-static int get_sse_s3_bucket_key(req_state *s, optional_yield y,
-                                 std::string &key_id)
+static int get_sse_s3_bucket_key(const DoutPrefixProvider* dpp,
+                                 rgw::sal::Bucket* bucket, optional_yield y,
+                                 std::string &key_id, std::string& err_message)
 {
   int res;
   std::string saved_key;
+  const std::string& key_template = dpp->get_cct()->_conf->rgw_crypt_sse_s3_key_template;
 
-  key_id = expand_key_name(s, s->cct->_conf->rgw_crypt_sse_s3_key_template);
+  key_id = expand_key_name(bucket->get_info(), key_template);
 
   if (key_id == cant_expand_key) {
-    ldpp_dout(s, 5) << "ERROR: unable to expand key_id " <<
-      s->cct->_conf->rgw_crypt_sse_s3_key_template << " on bucket" << dendl;
-    s->err.message = "Server side error - unable to expand key_id";
+    ldpp_dout(dpp, 5) << "ERROR: unable to expand key_id " <<
+      key_template << " on bucket" << dendl;
+    err_message = "Server side error - unable to expand key_id";
     return -EINVAL;
   }
 
-  saved_key = fetch_bucket_key_id(s);
+  saved_key = fetch_bucket_key_id(bucket->get_attrs());
   if (saved_key != "") {
-    ldpp_dout(s, 5) << "Found KEK ID: " << key_id << dendl;
+    ldpp_dout(dpp, 5) << "Found KEK ID: " << key_id << dendl;
   }
   if (saved_key != key_id) {
-    res = create_sse_s3_bucket_key(s, key_id, y);
+    res = create_sse_s3_bucket_key(dpp, key_id, y);
     if (res != 0) {
       return res;
     }
-    bufferlist key_id_bl;
-    key_id_bl.append(key_id.c_str(), key_id.length());
-    for (int count = 0; count < 15; ++count) {
-      rgw::sal::Attrs attrs = s->bucket->get_attrs();
-      attrs[RGW_ATTR_BUCKET_ENCRYPTION_KEY_ID] = key_id_bl;
-      res = s->bucket->merge_and_store_attrs(s, attrs, s->yield);
-      if (res != -ECANCELED) {
-        break;
+    rgw::sal::Attrs attrs;
+    attrs[RGW_ATTR_BUCKET_ENCRYPTION_KEY_ID].append(key_id);
+    res = retry_raced_bucket_write(dpp, bucket, [&] {
+      if (fetch_bucket_key_id(bucket->get_attrs()) == key_id) {
+        return 0; // another writer saved it
       }
-      res = s->bucket->try_refresh_info(s, nullptr, s->yield);
-      if (res != 0) {
-        break;
-      }
-    }
+      return bucket->merge_and_store_attrs(dpp, attrs, y);
+    }, y);
     if (res != 0) {
-      ldpp_dout(s, 5) << "ERROR: unable to save new key_id on bucket" << dendl;
-      s->err.message = "Server side error - unable to save key_id";
+      ldpp_dout(dpp, 5) << "ERROR: unable to save new key_id on bucket" << dendl;
+      err_message = "Server side error - unable to save key_id";
       return res;
     }
   }
@@ -2332,7 +2329,7 @@ int rgw_s3_prepare_encrypt(req_state* s, optional_yield y,
         return res;
 
       std::string key_id;
-      res = get_sse_s3_bucket_key(s, y, key_id);
+      res = get_sse_s3_bucket_key(s, s->bucket.get(), y, key_id, s->err.message);
       if (res != 0) {
         return res;
       }
@@ -3012,8 +3009,9 @@ int rgw_s3_prepare_decrypt(req_state* s, optional_yield y,
 int rgw_remove_sse_s3_bucket_key(req_state *s, optional_yield y)
 {
   int res;
-  auto key_id { expand_key_name(s, s->cct->_conf->rgw_crypt_sse_s3_key_template) };
-  auto saved_key { fetch_bucket_key_id(s) };
+  auto key_id { expand_key_name(s->bucket->get_info(),
+                                s->cct->_conf->rgw_crypt_sse_s3_key_template) };
+  auto saved_key { fetch_bucket_key_id(s->bucket_attrs) };
   size_t i;
 
   if (key_id == cant_expand_key) {
@@ -3040,6 +3038,74 @@ int rgw_remove_sse_s3_bucket_key(req_state *s, optional_yield y)
     ldpp_dout(s, 0) << "ERROR: Unable to remove KEK ID: " << saved_key << " got " << res << dendl;
   }
   return res;
+}
+
+int rgw_rewrap_sse_s3_key(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
+                          const RGWBucketInfo& bucket_info,
+                          rgw::sal::Attrs& attrs, optional_yield y)
+{
+  const std::string mode = get_str_attribute(attrs, RGW_ATTR_CRYPT_MODE);
+  if ((mode != "AES256" && mode != "AES256-GCM") ||
+      !attrs.count(RGW_ATTR_CRYPT_DATAKEY)) {
+    return 0;
+  }
+  const std::string old_key_id = get_str_attribute(attrs, RGW_ATTR_CRYPT_KEYID);
+  std::string key_id = expand_key_name(bucket_info,
+      dpp->get_cct()->_conf->rgw_crypt_sse_s3_key_template);
+  if (key_id == old_key_id) {
+    return 0;
+  }
+  if (key_id == cant_expand_key) {
+    ldpp_dout(dpp, 0) << "WARNING: unable to expand key_id, object keeps "
+        "depending on KEK ID " << old_key_id << dendl;
+    return 0;
+  }
+
+  // sync would skip the object on these errors
+  auto key_error = [] (int r) {
+    return (r == -ENOENT || r == -EPERM || r == -EACCES) ? -EIO : r;
+  };
+
+  std::string data_key;
+  auto wipe = make_scope_guard([&data_key] {
+      ::ceph::crypto::zeroize_for_security(data_key.data(), data_key.length());
+    });
+  int r = reconstitute_actual_key_from_sse_s3(dpp, attrs, y, data_key);
+  if (r == -EINVAL) {
+    // the key is gone, or this gateway has no sse-s3 settings. a retry can't
+    // help, so don't hold up sync
+    ldpp_dout(dpp, 0) << "WARNING: can't unwrap the data key with KEK ID "
+        << old_key_id << ", object keeps depending on it" << dendl;
+    return 0;
+  }
+  if (r < 0) {
+    return key_error(r);
+  }
+  if (data_key.size() != AES_256_KEYSIZE) {
+    ldpp_dout(dpp, 0) << "ERROR: data key unwrapped with KEK ID " << old_key_id
+        << " is not 256 bit" << dendl;
+    return -EIO;
+  }
+
+  std::unique_ptr<rgw::sal::Bucket> bucket;
+  r = driver->load_bucket(dpp, bucket_info.bucket, &bucket, y);
+  if (r < 0) {
+    return r;
+  }
+  std::string err_message;
+  r = get_sse_s3_bucket_key(dpp, bucket.get(), y, key_id, err_message);
+  if (r < 0) {
+    return key_error(r);
+  }
+  std::string wrapped_key;
+  r = wrap_sse_s3_key(dpp, key_id, get_str_attribute(attrs, RGW_ATTR_CRYPT_CONTEXT),
+                      data_key, y, wrapped_key);
+  if (r < 0) {
+    return key_error(r);
+  }
+  set_attr(attrs, RGW_ATTR_CRYPT_KEYID, key_id);
+  set_attr(attrs, RGW_ATTR_CRYPT_DATAKEY, wrapped_key);
+  return 0;
 }
 
 /*********************************************************************
