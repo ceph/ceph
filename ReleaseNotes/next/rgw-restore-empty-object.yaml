@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          An empty object can now be restored from a `cloud-s3` or
+          `cloud-s3-glacier` storage class. Previously the `RestoreObject` request
+          was accepted, but the restore then failed and the object got the restore
+          status `RestoreFailed`. To restore an object that failed this way, send a
+          new `RestoreObject` request. See
+          [issue 84445](https://tracker.ceph.com/issues/84445).
