@@ -32,10 +32,12 @@
 #include "global/pidfile.h"
 #include "log/Log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <climits>
 #include <cstdint>
 #include <fcntl.h>
+#include <memory>
 #include <poll.h>
 #include <signal.h>
 #include <sstream>
@@ -43,6 +45,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <type_traits>
+#include <utility>
+#include <vector>
 #include "common/errno.h"
 #if defined(_AIX)
 extern char *sys_siglist[]; 
@@ -475,8 +479,15 @@ string get_name_by_pid(pid_t pid)
  *   - It runs on the signal thread, with no lock held.
  *   - It can register and unregister callbacks, also for its own signal.
  *   - It must not call shutdown_async_signal_handler().
- *   - unregister_async_signal_handler() in a different thread waits
- *     until the callback returns.
+ *   - unregister_async_signal_handler() and
+ *     ceph::async_signal::registration::reset() in a different thread
+ *     wait until the callback returns.
+ *
+ * Each signal has a list of callbacks. The thread keeps the numbers of
+ * the callbacks of a signal when it starts to dispatch the signal. Before
+ * each call, it finds the callback again under the lock, and sets
+ * dispatching in the same critical section. Thus a removal that returns
+ * before that time prevents the call.
  */
 
 namespace {
@@ -653,23 +664,93 @@ void handler_signal_hook(int signum, siginfo_t *siginfo, void *)
   errno = saved_errno;
 }
 
+using ceph::async_signal::callback;
+
+/// The source of the registration numbers. A number is unique in the
+/// process, also after a new start of the signal thread. Thus an old
+/// registration cannot remove a new callback.
+std::atomic<uint64_t> last_registration_id{0};
+
+uint64_t next_registration_id()
+{
+  return ++last_registration_id;
+}
+
+/// Install handler_signal_hook for a signal. Do not call in a signal
+/// handler.
+void install_signal_hook(int signum, bool oneshot)
+{
+  struct sigaction act;
+  memset(&act, 0, sizeof(act));
+
+  act.sa_sigaction = handler_signal_hook;
+  sigfillset(&act.sa_mask);  // mask all signals in the handler
+  // No SA_RESTART: callers depend on EINTR. For example, RGW interrupts
+  // a system call with pthread_kill(SIGUSR1). With SA_RESETHAND, a second
+  // signal has the default action, for example a second SIGTERM ends a
+  // daemon that hangs in its shutdown.
+  act.sa_flags = SA_SIGINFO | (oneshot ? SA_RESETHAND : 0);
+  int ret = sigaction(signum, &act, nullptr);
+  ceph_assert(ret == 0);
+}
+
 } // anonymous namespace
 
 struct SignalHandler : public Thread {
+  /// One registered callback.
+  struct callback_entry {
+    /// The registration number.
+    uint64_t id;
+    /// A shared pointer, because the signal thread calls the callback
+    /// without the lock, and a removal can occur during the call.
+    std::shared_ptr<callback> fn;
+    /// The function of register_async_signal_handler(), or nullptr for a
+    /// callback of ceph::async_signal. A signal has one such entry or
+    /// none.
+    signal_handler_t legacy;
+  };
+
+  // Who destroys a removed callback:
+  //   - A removal holds a reference until it returns. The signal thread
+  //     releases its copy before it increments finished_calls. Thus a
+  //     removal in a different thread destroys the callback before it
+  //     returns.
+  //   - A removal on the signal thread destroys the callback before it
+  //     returns, except when a callback removes itself. Then the signal
+  //     thread destroys it when the callback returns.
+  //   - shutdown() joins the thread first, and then destroys the
+  //     callbacks in its own thread.
+  //   - A replacement through register_async_signal_handler() can leave
+  //     the old callback to the signal thread. That callback holds only a
+  //     function pointer.
+
+  /// The callbacks of one signal.
+  struct signal_entries {
+    /// In the order of registration.
+    std::vector<callback_entry> entries;
+    /// The mode of all entries. It has a meaning only if entries is not
+    /// empty.
+    bool oneshot = false;
+  };
+
   /// to signal shutdown. The thread examines it after each wake-up.
   std::atomic<bool> stop{false};
 
-  /// to protect handlers and dispatching
+  /// to protect signals, dispatching and finished_calls
   ceph::mutex lock = ceph::make_mutex("SignalHandler::lock");
 
-  /// notified when dispatching becomes false
+  /// notified when a callback returns
   ceph::condition_variable cond;
 
-  /// the callback of each signal
-  signal_handler_t handlers[num_signals] = {nullptr};
+  /// the callbacks of each signal
+  signal_entries signals[num_signals];
 
   /// true while the thread calls a callback
   bool dispatching = false;
+
+  /// the number of callbacks that returned. A removal waits until this
+  /// number changes, if a callback ran when the removal occurred.
+  uint64_t finished_calls = 0;
 
   SignalHandler() {
     // create thread
@@ -687,12 +768,18 @@ struct SignalHandler : public Thread {
     write_record(signal_pipe_write.load(), wake_record);
     join();
 
-    // Do not keep a handler without a thread.
+    // Do not keep a handler without a thread. Destroy the callbacks after
+    // the lock is released, because a callback can own a registration.
+    std::vector<std::shared_ptr<callback>> dropped;
     std::lock_guard l(lock);
     for (int signum = 0; signum < num_signals; ++signum) {
-      if (handlers[signum]) {
+      auto& entries = signals[signum].entries;
+      if (!entries.empty()) {
         set_default_action(signum);
-        handlers[signum] = nullptr;
+        for (auto& e : entries) {
+          dropped.push_back(std::move(e.fn));
+        }
+        entries.clear();
       }
     }
   }
@@ -757,28 +844,58 @@ struct SignalHandler : public Thread {
     return NULL;
   }
 
-  /// Call the callback of a signal without the lock. Drop a signal that
+  /// Call the callbacks of a signal without the lock. Drop a signal that
   /// has no callback.
   void dispatch(int signum, const siginfo_t& siginfo) {
     if (signum <= 0 || signum >= num_signals) {
       return;
     }
-    signal_handler_t handler;
+    // Keep the numbers of the callbacks that are registered now. A
+    // callback that a different callback adds is not called for this
+    // signal.
+    std::vector<uint64_t> ids;
     {
       std::lock_guard l(lock);
-      handler = handlers[signum];
-      if (!handler) {
+      const auto& entries = signals[signum].entries;
+      if (entries.empty()) {
         return;
       }
-      dispatching = true;
+      ids.reserve(entries.size());
+      for (const auto& e : entries) {
+        ids.push_back(e.id);
+      }
     }
 
     log_signal(signum, siginfo);
-    handler(signum);
+    const ceph::async_signal::info info = {
+      signum, siginfo.si_code, siginfo.si_pid, siginfo.si_uid};
+    for (uint64_t id : ids) {
+      std::shared_ptr<callback> fn;
+      {
+        // Find the callback again: a callback or a different thread can
+        // have removed it. A removal waits for the callback that runs.
+        std::lock_guard l(lock);
+        auto& entries = signals[signum].entries;
+        auto it = std::find_if(entries.begin(), entries.end(),
+                               [id](const auto& e) { return e.id == id; });
+        if (it == entries.end()) {
+          continue;
+        }
+        fn = it->fn;
+        dispatching = true;
+      }
 
-    std::lock_guard l(lock);
-    dispatching = false;
-    cond.notify_all();
+      (*fn)(info);
+      // Release the copy before a waiting removal can return. Then the
+      // removal holds the last reference, and destroys the callback in
+      // its own thread before it returns.
+      fn.reset();
+
+      std::lock_guard l(lock);
+      dispatching = false;
+      ++finished_calls;
+      cond.notify_all();
+    }
   }
 
   void log_signal(int signum, const siginfo_t& siginfo) {
@@ -815,7 +932,7 @@ struct SignalHandler : public Thread {
     {
       // The signal must have a callback.
       std::lock_guard l(lock);
-      ceph_assert(handlers[signum]);
+      ceph_assert(!signals[signum].entries.empty());
     }
     // A queued signal has no siginfo_t. The log line shows zero values.
     signal_record rec;
@@ -827,52 +944,134 @@ struct SignalHandler : public Thread {
 
   void register_handler(int signum, signal_handler_t handler, bool oneshot);
   void unregister_handler(int signum, signal_handler_t handler);
+  uint64_t add_handler(int signum, callback cb, bool oneshot);
+  void remove_handler(int signum, uint64_t id);
+
+private:
+  using entry_iterator = std::vector<callback_entry>::iterator;
+
+  void check_mode(int signum, bool oneshot, entry_iterator except);
+  void remove_entry(std::unique_lock<ceph::mutex>& l, int signum,
+                    entry_iterator pos, std::shared_ptr<callback>& dropped);
 };
 
 static SignalHandler *g_signal_handler = NULL;
 
+/// Stop the process if a different entry of the signal has a different
+/// mode. Ignore the entry at except.
+void SignalHandler::check_mode(int signum, bool oneshot, entry_iterator except)
+{
+  auto& s = signals[signum];
+  const size_t others = s.entries.size() - (except != s.entries.end() ? 1 : 0);
+  if (others > 0 && s.oneshot != oneshot) {
+    ceph_abort_msgf("signal %d: a oneshot callback and a persistent "
+                    "callback cannot be registered for the same signal",
+                    signum);
+  }
+}
+
+/// Remove an entry. If it is the last entry of the signal, set the
+/// default action first. Then wait until the callback that runs now
+/// returns. The signal thread cannot wait for itself. The caller destroys
+/// dropped after it releases the lock.
+void SignalHandler::remove_entry(std::unique_lock<ceph::mutex>& l, int signum,
+                                 entry_iterator pos,
+                                 std::shared_ptr<callback>& dropped)
+{
+  auto& entries = signals[signum].entries;
+  if (entries.size() == 1) {
+    // restore to default
+    set_default_action(signum);
+  }
+
+  // _then_ remove our entry. The thread drops a record of this signal
+  // that is still in the pipe.
+  dropped = std::move(pos->fn);
+  entries.erase(pos);
+
+  // Wait until the callback that runs now returns. Then the caller can
+  // free what the callback uses. A callback that starts later does not
+  // find the entry.
+  if (!am_self() && dispatching) {
+    const uint64_t calls = finished_calls;
+    cond.wait(l, [this, calls] { return finished_calls != calls; });
+  }
+}
+
 void SignalHandler::register_handler(int signum, signal_handler_t handler, bool oneshot)
 {
   ceph_assert(signum >= 0 && signum < num_signals);
+  auto fn = std::make_shared<callback>(
+    [handler](const ceph::async_signal::info& info) {
+      handler(info.signum);
+    });
 
+  std::shared_ptr<callback> dropped;
   std::lock_guard l(lock);
-  // A second registration replaces the callback of the first one.
-  handlers[signum] = handler;
+  auto& s = signals[signum];
+  auto legacy = std::find_if(s.entries.begin(), s.entries.end(),
+                             [](const auto& e) { return e.legacy; });
+  // The entry of these functions can change its mode if it is alone.
+  check_mode(signum, oneshot, legacy);
+  if (legacy != s.entries.end()) {
+    // A second registration replaces the callback of the first one, at
+    // the same position. The entry keeps its number, so a dispatch that
+    // runs now calls the new callback, as it did before.
+    dropped = std::move(legacy->fn);
+    legacy->fn = std::move(fn);
+    legacy->legacy = handler;
+  } else {
+    s.entries.push_back(
+      callback_entry{next_registration_id(), std::move(fn), handler});
+  }
+  s.oneshot = oneshot;
 
   // install our handler
-  struct sigaction act;
-  memset(&act, 0, sizeof(act));
-
-  act.sa_sigaction = handler_signal_hook;
-  sigfillset(&act.sa_mask);  // mask all signals in the handler
-  // No SA_RESTART: callers depend on EINTR. For example, RGW interrupts
-  // a system call with pthread_kill(SIGUSR1). With SA_RESETHAND, a second
-  // signal has the default action, for example a second SIGTERM ends a
-  // daemon that hangs in its shutdown.
-  act.sa_flags = SA_SIGINFO | (oneshot ? SA_RESETHAND : 0);
-  int ret = sigaction(signum, &act, nullptr);
-  ceph_assert(ret == 0);
+  install_signal_hook(signum, oneshot);
 }
 
 void SignalHandler::unregister_handler(int signum, signal_handler_t handler)
 {
   ceph_assert(signum >= 0 && signum < num_signals);
+  std::shared_ptr<callback> dropped;
   std::unique_lock l(lock);
-  ceph_assert(handlers[signum]);
-  ceph_assert(handlers[signum] == handler);
+  auto& entries = signals[signum].entries;
+  auto legacy = std::find_if(entries.begin(), entries.end(),
+                             [](const auto& e) { return e.legacy; });
+  ceph_assert(legacy != entries.end());
+  ceph_assert(legacy->legacy == handler);
+  remove_entry(l, signum, legacy, dropped);
+}
 
-  // restore to default
-  set_default_action(signum);
+uint64_t SignalHandler::add_handler(int signum, callback cb, bool oneshot)
+{
+  ceph_assert(signum >= 0 && signum < num_signals);
+  ceph_assert(cb);
+  auto fn = std::make_shared<callback>(std::move(cb));
 
-  // _then_ remove our handlers entry. The thread drops a record of this
-  // signal that is still in the pipe.
-  handlers[signum] = nullptr;
+  std::lock_guard l(lock);
+  auto& s = signals[signum];
+  check_mode(signum, oneshot, s.entries.end());
+  const uint64_t id = next_registration_id();
+  s.entries.push_back(callback_entry{id, std::move(fn), nullptr});
+  s.oneshot = oneshot;
+  install_signal_hook(signum, oneshot);
+  return id;
+}
 
-  // Wait until no callback runs. Then the caller can free what the
-  // callback uses. The signal thread cannot wait for itself.
-  if (!am_self()) {
-    cond.wait(l, [this] { return !dispatching; });
+void SignalHandler::remove_handler(int signum, uint64_t id)
+{
+  ceph_assert(signum >= 0 && signum < num_signals);
+  std::shared_ptr<callback> dropped;
+  std::unique_lock l(lock);
+  auto& entries = signals[signum].entries;
+  auto it = std::find_if(entries.begin(), entries.end(),
+                         [id](const auto& e) { return e.id == id; });
+  // shutdown_async_signal_handler() removed the entry.
+  if (it == entries.end()) {
+    return;
   }
+  remove_entry(l, signum, it, dropped);
 }
 
 
@@ -915,6 +1114,36 @@ void unregister_async_signal_handler(int signum, signal_handler_t handler)
   ceph_assert(g_signal_handler);
   g_signal_handler->unregister_handler(signum, handler);
 }
+
+namespace ceph::async_signal {
+
+registration add_handler(int signum, callback cb)
+{
+  ceph_assert(g_signal_handler);
+  return registration(signum,
+                      g_signal_handler->add_handler(signum, std::move(cb), false));
+}
+
+registration add_oneshot_handler(int signum, callback cb)
+{
+  ceph_assert(g_signal_handler);
+  return registration(signum,
+                      g_signal_handler->add_handler(signum, std::move(cb), true));
+}
+
+void registration::reset()
+{
+  if (!id) {
+    return;
+  }
+  const uint64_t old_id = std::exchange(id, 0);
+  // After shutdown_async_signal_handler(), no callback is registered.
+  if (g_signal_handler) {
+    g_signal_handler->remove_handler(signum, old_id);
+  }
+}
+
+} // namespace ceph::async_signal
 
 
 

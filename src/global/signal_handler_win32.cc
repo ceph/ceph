@@ -36,3 +36,23 @@ void register_async_signal_handler_oneshot(int signum, signal_handler_t handler)
 
 /// uninstall a safe async signal callback
 void unregister_async_signal_handler(int signum, signal_handler_t handler){}
+
+namespace ceph::async_signal {
+
+/// Windows has no async signals: the registration is empty.
+registration add_handler(int signum, callback cb)
+{
+  return {};
+}
+
+registration add_oneshot_handler(int signum, callback cb)
+{
+  return {};
+}
+
+void registration::reset()
+{
+  id = 0;
+}
+
+} // namespace ceph::async_signal
