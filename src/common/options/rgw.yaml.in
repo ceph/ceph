@@ -4711,6 +4711,37 @@ options:
   - rgw
   see_also:
   - rgw_trust_forwarded_https
+- name: rgw_notification_redact_cluster_metadata
+  type: bool
+  level: advanced
+  desc: Omit internal cluster hints from bucket notification event payloads
+  long_desc: When enabled, event records sent to HTTP, Kafka, and AMQP endpoints
+    omit the RGW host id (``responseElements.x-amz-id-2``), the bucket instance
+    id (``s3.bucket.id``), and the client source IP
+    (``requestParameters.sourceIPAddress``). Topic metadata, logs, and the
+    connection source address at the TCP layer are not affected. Use when
+    webhook destinations must not receive zone, zonegroup, or instance naming
+    embedded in the default host id string.
+  default: false
+  services:
+  - rgw
+  see_also:
+  - rgw_notification_host_id
+- name: rgw_notification_host_id
+  type: str
+  level: advanced
+  desc: Replacement value for x-amz-id-2 in bucket notification events
+  long_desc: If non-empty, this string is published as
+    ``responseElements.x-amz-id-2`` instead of the default RGW host id
+    (``instance_id-zone-zonegroup``). Ignored when
+    ``rgw_notification_redact_cluster_metadata`` is enabled.
+  default:
+  flags:
+  - runtime
+  services:
+  - rgw
+  see_also:
+  - rgw_notification_redact_cluster_metadata
 - name: daos_pool
   type: str
   level: advanced

@@ -79,6 +79,10 @@ The records sent for bucket notification follows the format described in:
 However, the ``requestParameters.sourceIPAddress`` field is sent empty for events
 not triggered by a client request (e.g. lifecycle).
 
+RGW may include additional fields (for example ``s3.bucket.id`` and a host id in
+``responseElements.x-amz-id-2``). Operators can limit what is sent to external
+endpoints; see :ref:`radosgw-notifications` (*Redacting cluster metadata in events*).
+
 
 Event Types
 -----------

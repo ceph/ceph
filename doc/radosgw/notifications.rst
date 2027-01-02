@@ -43,6 +43,29 @@ for the bucket notification mechanism.
 .. note:: To enable bucket notifications API, :confval:`rgw_enable_apis`
    should contain ``notifications``.
 
+Redacting cluster metadata in events
+------------------------------------
+
+By default, each event record includes RGW-specific fields:
+``responseElements.x-amz-id-2`` host id (``instance_id-zone-zonegroup``),
+the bucket instance id (``s3.bucket.id``), and the client
+``requestParameters.sourceIPAddress``. Webhook or message-broker destinations
+receive this data in the JSON body (and in CloudEvents headers when
+``cloudevents=true``).
+
+Operators who must not expose internal naming or client IPs to notification
+destinations can enable:
+
+.. confval:: rgw_notification_redact_cluster_metadata
+
+Alternatively, replace only the host id string while keeping other fields:
+
+.. confval:: rgw_notification_host_id
+
+These settings apply when events are published and when persistent queues are
+delivered. They do not change topic metadata returned by the topic APIs, RGW log
+lines, or the source IP address of the outbound TCP connection to the endpoint.
+
 Notification Reliability
 ------------------------
 

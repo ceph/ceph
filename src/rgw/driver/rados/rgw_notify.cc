@@ -1047,6 +1047,7 @@ static inline void populate_event(reservation_t& res,
     event.tags = (*res.tagset).get_tags();
   }
   // opaque data will be filled from topic configuration
+  redact_pubsub_event_for_delivery(res.store->ctx(), event);
 }
 
 static inline bool notification_match(reservation_t& res,
