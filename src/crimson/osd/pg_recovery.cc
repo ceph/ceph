@@ -443,6 +443,8 @@ PGRecovery::on_local_recover(
       }
       if (!pg->is_unreadable_object(soid)) {
         pg->get_recovery_backend()->get_recovering(soid).set_readable();
+        // as the classic OSD: the clients send their ops again
+        pg->release_object_backoffs(soid);
       }
       pg->publish_stats_to_osd();
     }
@@ -471,6 +473,7 @@ void PGRecovery::on_global_recover (
   recovery_waiter.set_recovered();
   pg->get_recovery_backend()->remove_recovering(soid);
   pg->get_recovery_backend()->found_and_remove(soid);
+  pg->release_object_backoffs(soid);
 }
 
 void PGRecovery::on_failed_recover(

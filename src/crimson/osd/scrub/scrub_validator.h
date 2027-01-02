@@ -3,8 +3,9 @@
 
 #pragma once
 
-#include <string>
 #include <map>
+#include <set>
+#include <string>
 #include <vector>
 
 #include "common/config_proxy.h"
@@ -65,6 +66,21 @@ struct digest_update_t {
   std::optional<uint32_t> omap_digest;  ///< nullopt → no update
 };
 
+/**
+ * A damaged object that can be repaired: the copies to be replaced, and the
+ * copy to replace them with.
+ */
+struct object_repair_t {
+  hobject_t oid;
+  /// the shard holding the copy to repair from. Never one of bad_shards.
+  pg_shard_t source;
+  /// the object version, as recorded in the object-info of that copy
+  eversion_t version;
+  /// the shards on which the object is missing, is damaged, or just differs
+  /// from the authoritative copy
+  std::set<pg_shard_t> bad_shards;
+};
+
 struct chunk_result_t {
   /* Scrub interacts with stats in two ways:
    * 1. scrub accumulates a subset of object_stat_sum_t members to
@@ -96,6 +112,10 @@ struct chunk_result_t {
   // Digests computed during deep scrub that must be written back to oi.
   // Populated when auth shard has omap/data digest present but oi does not.
   std::vector<digest_update_t> missing_digest;
+
+  // The damaged objects for which there is a copy to repair from. Only acted
+  // upon if this is a repair scrub.
+  std::vector<object_repair_t> to_repair;
 
   // Cluster-log messages emitted by the fix_digest path.
   // Each entry is the full formatted message (without trailing newline).

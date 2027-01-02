@@ -1,12 +1,17 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 #include <algorithm>
-#include <set>
+#include <functional>
 #include <ranges>
+#include <set>
+#include <string_view>
 
+#include "include/byteorder.h"
+#include "include/crc32c.h"
 #include "include/utime.h"
 #include "common/Clock.h"
 #include "common/ceph_time.h"
+#include "common/mode_collector.h"
 #include "osd/osd_types_fmt.h"
 
 #include "crimson/common/log.h"
@@ -49,6 +54,14 @@ struct shard_evaluation_t {
   size_t omap_keys{0};
   size_t omap_bytes{0};
 
+  /// The copy is there, it can be read, and its object-info can be decoded.
+  /// If not - it is never selected as the authoritative copy.
+  bool is_readable{false};
+
+  /// The number of problems showing that this (readable) copy is not
+  /// self-consistent. See count_soft_findings().
+  int soft_findings{0};
+
   bool has_errors() const {
     return shard_info.has_errors();
   }
@@ -56,12 +69,68 @@ struct shard_evaluation_t {
   bool is_primary() const {
     return shard_info.primary;
   }
-
-  std::weak_ordering operator<=>(const shard_evaluation_t &rhs) const {
-    return std::make_tuple(!has_errors(), is_primary()) <=>
-      std::make_tuple(!rhs.has_errors(), rhs.is_primary());
-  }
 };
+
+/**
+ * has_non_digest_errors
+ *
+ * Any error, other than the data (or the omap) not matching the digest
+ * recorded in the authoritative object-info. That recorded digest might be
+ * the one at fault: a repair fixes it if all the copies agree on the data.
+ */
+bool has_non_digest_errors(const librados::shard_info_t &shard_info)
+{
+  constexpr uint64_t digest_errors =
+    librados::err_t::DATA_DIGEST_MISMATCH_INFO |
+    librados::err_t::OMAP_DIGEST_MISMATCH_INFO;
+  return (shard_info.errors & ~digest_errors) != 0;
+}
+
+/**
+ * is_user_attr
+ *
+ * Is this one of the attributes that are compared as "user attributes"?
+ * The object-info, the snapset and the EC hash-info are handled separately.
+ * "omap_header" is a seastore-specific xattr used internally to store the
+ * omap header (seastore_types.h: OMAP_HEADER_XATTR_KEY). It is covered by the
+ * omap digest, and is excluded here to avoid a spurious ATTR_VALUE_MISMATCH
+ * when the omap header differs between shards in a shallow scrub.
+ */
+bool is_user_attr(
+  const chunk_validation_policy_t &policy,
+  std::string_view name)
+{
+  return name != OI_ATTR && name != SS_ATTR && name != "omap_header" &&
+    !(policy.is_ec() && name == ECLegacy::ECUtilL::get_hinfo_key());
+}
+
+/**
+ * count_soft_findings
+ *
+ * Counts the problems showing that a readable copy is not self-consistent.
+ * Such a copy might still be the best one we have.
+ *
+ * Note that the digests are compared here to those recorded in the copy's own
+ * object-info. No error flag is set: what is reported is the mismatch with
+ * the authoritative object-info (see compare_candidate_to_authoritative()).
+ */
+int count_soft_findings(
+  const chunk_validation_policy_t &policy,
+  const librados::shard_info_t &shard_info,
+  const object_info_t &oi)
+{
+  int ret = shard_info.has_obj_size_info_mismatch() +
+    shard_info.has_snapset_missing() + shard_info.has_snapset_corrupted() +
+    shard_info.has_hinfo_missing() + shard_info.has_hinfo_corrupted();
+  if (!policy.is_ec()) {
+    ret += shard_info.data_digest_present && oi.is_data_digest() &&
+      shard_info.data_digest != oi.data_digest;
+    ret += shard_info.omap_digest_present && oi.is_omap_digest() &&
+      shard_info.omap_digest != oi.omap_digest;
+  }
+  return ret;
+}
+
 shard_evaluation_t evaluate_object_shard(
   const chunk_validation_policy_t &policy,
   const hobject_t &oid,
@@ -188,8 +257,222 @@ shard_evaluation_t evaluate_object_shard(
     }
   }
 
+  // (a stat error was already handled above)
+  ret.is_readable = ret.object_info &&
+    !obj.read_error && !obj.ec_hash_mismatch && !obj.ec_size_mismatch;
+  if (ret.is_readable) {
+    ret.soft_findings =
+      count_soft_findings(policy, ret.shard_info, *ret.object_info);
+  }
   return ret;
 }
+
+/**
+ * auth_selector_t
+ *
+ * Selects the authoritative copy of an object, out of those held by the
+ * shards.
+ *
+ * Maintains the set of the copies that might still be the correct one. That
+ * set starts with:
+ * - the copies for which no problem was detected;
+ * - only if there are none: the least damaged of the readable copies.
+ *
+ * The attributes of the object are then examined one by one, by order of
+ * importance. For each - the mode (the most common value among the copies
+ * still in the set) is taken to be the correct value, and the copies that do
+ * not hold it are removed from the set.
+ *
+ * If there is no single most common value (always the case when only two
+ * copies remain, and the two disagree):
+ * - for the object version: the newest of the tied versions is selected;
+ * - for all other attributes: the value held by the Primary is selected, if
+ *   it is one of the tied values.
+ *
+ * This is the algorithm used by the classic OSD (see
+ * ScrubBackend::select_auth_object()).
+ */
+class auth_selector_t {
+  const chunk_validation_policy_t &policy;
+  const hobject_t &hoid;
+
+  /// The copies that might still be the correct one. The Primary's copy, if
+  /// still there, is the first.
+  std::vector<const shard_evaluation_t*> eligible;
+
+  static uint32_t crc_of(const ceph::buffer::list &bl) {
+    return bl.crc32c(-1);
+  }
+
+  static std::optional<uint32_t> crc_of_attr(
+    const shard_evaluation_t &eval, const std::string &name) {
+    const auto &attrs = eval.shard_info.attrs;
+    const auto it = attrs.find(name);
+    return it == attrs.end() ?
+      std::nullopt : std::make_optional(crc_of(it->second));
+  }
+
+  /// The attributes are ordered by name, thus the result does not depend on
+  /// the shard. The names and the values are length-prefixed, so that no two
+  /// different sets of attributes are flattened into the same byte sequence.
+  uint32_t crc_of_user_attrs(const shard_evaluation_t &eval) const {
+    uint32_t crc = -1;
+    const auto add = [&crc](const void *data, size_t len) {
+      crc = ceph_crc32c(crc, static_cast<const unsigned char*>(data), len);
+    };
+    for (const auto &[name, bl] : eval.shard_info.attrs) {
+      if (!is_user_attr(policy, name)) {
+        continue;
+      }
+      const ceph_le32 lengths[2]{
+        ceph_le32(static_cast<uint32_t>(name.size())),
+        ceph_le32(static_cast<uint32_t>(bl.length()))};
+      add(lengths, sizeof(lengths));
+      add(name.data(), name.size());
+      crc = bl.crc32c(crc);
+    }
+    return crc;
+  }
+
+  /**
+   * Remove from the set the copies that do not hold the most common value of
+   * one specific attribute.
+   *
+   * @param key_of returns a copy's value for the attribute (or a compact
+   *        representation of it), as an std::optional. A copy that has no
+   *        value does not take part in the vote, and is not removed.
+   * @param newest_wins_ties select the highest of the tied values, instead
+   *        of that of the first copy
+   */
+  template <typename HashT = std::identity, typename KeyFn>
+  void vote(std::string_view what, KeyFn &&key_of, bool newest_wins_ties = false)
+  {
+    LOG_PREFIX(auth_selector_t::vote);
+    if (eligible.size() < 2) {
+      return;
+    }
+
+    using opt_key_t = std::invoke_result_t<KeyFn, const shard_evaluation_t&>;
+    using vote_key_t = typename opt_key_t::value_type;
+    std::vector<opt_key_t> keys;
+    keys.reserve(eligible.size());
+    ModeCollector<pg_shard_t, vote_key_t, HashT> collector;
+    size_t voters = 0;
+    for (const auto *eval : eligible) {
+      const auto &key = keys.emplace_back(key_of(*eval));
+      if (key) {
+        collector.insert(eval->source, *key);
+        ++voters;
+      }
+    }
+    if (voters < 2) {
+      return;
+    }
+
+    const auto mode = collector.find_mode();
+    if (mode.count == voters) {
+      return;
+    }
+
+    vote_key_t selected = mode.key;
+    const bool is_tie = mode.tag == ModeFinder::mode_status_t::no_mode_value;
+    if (is_tie) {
+      bool found = false;
+      for (const auto &key : keys) {
+        if (!key || std::cmp_not_equal(std::ranges::count(keys, key),
+                                       mode.count)) {
+          // not one of the tied values
+          continue;
+        }
+        if (!found || (newest_wins_ties && selected < *key)) {
+          selected = *key;
+          found = true;
+        }
+        if (!newest_wins_ties) {
+          break;
+        }
+      }
+    }
+
+    std::vector<const shard_evaluation_t*> remaining;
+    remaining.reserve(eligible.size());
+    for (size_t i = 0; i < eligible.size(); ++i) {
+      if (!keys[i] || *keys[i] == selected) {
+        remaining.push_back(eligible[i]);
+      }
+    }
+    DEBUG("{}: {}: the leading value was reported by {} of {} copies{}. "
+          "eligible copies: {} -> {}",
+          hoid, what, mode.count, voters, is_tie ? " (a tie)" : "",
+          eligible.size(), remaining.size());
+    eligible = std::move(remaining);
+  }
+
+public:
+  auth_selector_t(
+    const chunk_validation_policy_t &policy,
+    const hobject_t &hoid)
+    : policy(policy), hoid(hoid) {}
+
+  /**
+   * @param shards the evaluated copies, with the Primary's listed first
+   * @return the selected copy, or nullptr if none of the copies is readable
+   */
+  const shard_evaluation_t *select(
+    const std::vector<shard_evaluation_t> &shards)
+  {
+    std::optional<int> fewest_findings;
+    for (const auto &eval : shards) {
+      if (eval.is_readable &&
+          (!fewest_findings || eval.soft_findings < *fewest_findings)) {
+        fewest_findings = eval.soft_findings;
+      }
+    }
+    if (!fewest_findings) {
+      return nullptr;
+    }
+    // note: if there are any clean copies, these are the ones selected here
+    for (const auto &eval : shards) {
+      if (eval.is_readable && eval.soft_findings == *fewest_findings) {
+        eligible.push_back(&eval);
+      }
+    }
+
+    using eval_t = shard_evaluation_t;
+    vote<std::hash<eversion_t>>(
+      "object version",
+      [](const eval_t &e) { return std::optional{e.object_info->version}; },
+      true);
+    vote("object info",
+         [](const eval_t &e) { return crc_of_attr(e, OI_ATTR); });
+    if (hoid.is_head()) {
+      vote("snapset",
+           [](const eval_t &e) { return crc_of_attr(e, SS_ATTR); });
+    }
+    if (!policy.is_ec()) {
+      // (for EC pools, each shard holds different data)
+      vote("data digest", [](const eval_t &e) {
+        return e.shard_info.data_digest_present ?
+          std::make_optional(e.shard_info.data_digest) : std::nullopt;
+      });
+      vote("omap digest", [](const eval_t &e) {
+        return e.shard_info.omap_digest_present ?
+          std::make_optional(e.shard_info.omap_digest) : std::nullopt;
+      });
+    }
+    vote("user attributes",
+         [this](const eval_t &e) { return std::optional{crc_of_user_attrs(e)}; });
+    if (policy.is_ec()) {
+      vote("hinfo", [](const eval_t &e) {
+        return crc_of_attr(e, ECLegacy::ECUtilL::get_hinfo_key());
+      });
+    }
+
+    // All the remaining copies agree on everything. Prefer the Primary's.
+    ceph_assert(!eligible.empty());
+    return eligible.front();
+  }
+};
 
 librados::obj_err_t compare_candidate_to_authoritative(
   const chunk_validation_policy_t &policy,
@@ -292,10 +575,9 @@ librados::obj_err_t compare_candidate_to_authoritative(
     // to set an additional object-level SNAPSET_INCONSISTENCY.
   }
 
-  if (policy.is_ec()) {
-    auto aiter = auth_si.attrs.find(ECLegacy::ECUtilL::get_hinfo_key());
-    ceph_assert(aiter != auth_si.attrs.end());
-
+  // (the selected copy might be lacking its hinfo, if there is no clean copy)
+  if (const auto aiter = auth_si.attrs.find(ECLegacy::ECUtilL::get_hinfo_key());
+      policy.is_ec() && aiter != auth_si.attrs.end()) {
     auto citer = cand_si.attrs.find(ECLegacy::ECUtilL::get_hinfo_key());
     if (citer == cand_si.attrs.end() ||
 	!aiter->second.contents_equal(citer->second)) {
@@ -309,17 +591,8 @@ librados::obj_err_t compare_candidate_to_authoritative(
     cand_si.set_size_mismatch_info();
   }
 
-  // "omap_header" is a seastore-specific xattr used internally to store the
-  // omap header (seastore_types.h: OMAP_HEADER_XATTR_KEY).  Exclude it from
-  // user-attr comparisons to avoid spurious ATTR_VALUE_MISMATCH when the omap
-  // header differs between shards in a shallow scrub.
-  auto is_sys_attr = [&policy](const auto &str) {
-    return str == OI_ATTR || str == SS_ATTR ||
-      str == "omap_header" ||
-      (policy.is_ec() && str == ECLegacy::ECUtilL::get_hinfo_key());
-  };
   for (auto aiter = auth_si.attrs.begin(); aiter != auth_si.attrs.end(); ++aiter) {
-    if (is_sys_attr(aiter->first)) continue;
+    if (!is_user_attr(policy, aiter->first)) continue;
 
     auto citer = cand_si.attrs.find(aiter->first);
     if (citer == cand_si.attrs.end()) {
@@ -329,11 +602,11 @@ librados::obj_err_t compare_candidate_to_authoritative(
     }
   }
   if (std::any_of(
-	cand_si.attrs.begin(), cand_si.attrs.end(),
-	[&is_sys_attr, &auth_si](auto &p) {
-	  return !is_sys_attr(p.first) &&
-	    auth_si.attrs.find(p.first) == auth_si.attrs.end();
-	})) {
+        cand_si.attrs.begin(), cand_si.attrs.end(),
+        [&policy, &auth_si](const auto &p) {
+          return is_user_attr(policy, p.first) &&
+            auth_si.attrs.find(p.first) == auth_si.attrs.end();
+        })) {
     ret.errors |= obj_err_t::ATTR_NAME_MISMATCH;
   }
 
@@ -358,22 +631,90 @@ struct object_evaluation_t {
   bool auth_omap_digest_present{false};
   uint32_t auth_omap_digest{0};
 
-  // fix_digest path: set when in repair mode, all replicas agree on
-  // the actual data digest, but the OI's recorded data_digest differs.
+  // fix_digest path: set when in repair mode, all available copies (and at
+  // least two) agree on the actual data digest, but the OI's recorded
+  // data_digest differs.
   // The OI is fixed in-place via missing_digest (no object push needed),
   // and the object is not counted as inconsistent.
+  // Only set if the Primary's copy is the authoritative one.
   // Matches classic ScrubBackend::m_current_obj.fix_digest.
   bool fix_digest{false};
+
+  // set if the object is damaged, and there is a copy to repair it from
+  std::optional<object_repair_t> repair;
+
+  // The metadata of the Primary's copy cannot be loaded, which prevents the
+  // recovery of the object. If this is a head object - that is also true for
+  // all its clones. See is_primary_unloadable().
+  bool primary_unloadable{false};
 };
+
+/**
+ * is_primary_unloadable
+ *
+ * Does the Primary have a copy of the object, but with a missing or a
+ * corrupted object-info or snapset?
+ * The recovery code depends on the metadata of the Primary's copy:
+ * - all replicas are pushed from the Primary, even if another shard holds the
+ *   authoritative copy. The push of a copy that cannot be loaded never
+ *   completes, and the PG is left in 'recovering';
+ * - recovering the Primary's own copy might abort when loading the existing
+ *   metadata;
+ * - a clone is recovered based on the snapset of its head. If the head is
+ *   considered to be non-existent, an empty clone is created.
+ */
+bool is_primary_unloadable(const shard_evaluation_t &eval)
+{
+  return eval.is_primary() &&
+    (eval.shard_info.has_info_missing() ||
+     eval.shard_info.has_info_corrupted() ||
+     eval.shard_info.has_snapset_missing() ||
+     eval.shard_info.has_snapset_corrupted());
+}
+
+/**
+ * plan_repair
+ *
+ * Name the shards to be repaired, using the authoritative copy as the source.
+ *
+ * A copy that has errors is never used as a source. As a clean copy is always
+ * preferred when selecting the authoritative one, there is no point in looking
+ * for another source in that case.
+ *
+ * No copy is repaired - not even those held by the replicas - if the
+ * Primary's copy cannot be loaded (see is_primary_unloadable()).
+ *
+ * @param auth the copy all others were compared to
+ * @param differing the shards found to differ from 'auth'
+ */
+std::optional<object_repair_t> plan_repair(
+  const hobject_t &hoid,
+  const std::vector<shard_evaluation_t> &shards,
+  const shard_evaluation_t &auth,
+  const std::set<pg_shard_t> &differing)
+{
+  if (auth.has_errors() ||
+      std::ranges::any_of(shards, is_primary_unloadable)) {
+    return std::nullopt;
+  }
+  object_repair_t ret{hoid, auth.source, auth.object_info->version, {}};
+  for (const auto &eval : shards) {
+    if (&eval != &auth &&
+        (eval.has_errors() || differing.contains(eval.source))) {
+      ret.bad_shards.insert(eval.source);
+    }
+  }
+  if (ret.bad_shards.empty()) {
+    return std::nullopt;
+  }
+  return ret;
+}
+
 object_evaluation_t evaluate_object(
   const chunk_validation_policy_t &policy,
   const hobject_t &hoid,
   const scrub_map_set_t &maps)
 {
-  auto digest_count = [](const object_info_t& oi) {
-    return (oi.is_data_digest() ? 1 : 0) + (oi.is_omap_digest() ? 1 : 0);
-  };
-
   ceph_assert(maps.size() > 0);
   using evaluation_vec_t = std::vector<shard_evaluation_t>;
   evaluation_vec_t shards;
@@ -388,252 +729,161 @@ object_evaluation_t evaluate_object(
       return evaluate_object_shard(policy, hoid, shard, maybe_shard);
     });
 
-  std::sort(shards.begin(), shards.end());
-
-  auto &fallback_auth = shards.back();
-
-  // Digest mismatches are checked after selecting the authoritative copy.
-  // They must not make an otherwise valid shard ineligible as the source for
-  // repair; classic scrub force-fixes the recorded digest in repair mode.
-  const auto has_auth_blocking_errors = [](const auto& shard_info) {
-    constexpr uint64_t digest_errors =
-      librados::err_t::DATA_DIGEST_MISMATCH_INFO |
-      librados::err_t::OMAP_DIGEST_MISMATCH_INFO;
-    return (shard_info.errors & ~digest_errors) != 0;
-  };
-
-  // Match classic scrub_backend::select_auth_object(): choose authoritative
-  // shard among error-free candidates by highest object_info version, then by
-  // digest richness as a tie-breaker.
-  shard_evaluation_t* preferred_auth = nullptr;
-  for (auto& cand : shards) {
-    if (has_auth_blocking_errors(cand.shard_info) ||
-      !cand.object_info.has_value()) {
-      continue;
-    }
-    if (!preferred_auth) {
-      preferred_auth = &cand;
-      continue;
-    }
-    const bool newer_version =
-      cand.object_info->version > preferred_auth->object_info->version;
-    const bool richer_digest =
-      cand.object_info->version == preferred_auth->object_info->version &&
-      digest_count(*cand.object_info) > digest_count(*preferred_auth->object_info);
-    const bool prefer_primary_on_full_tie =
-      cand.object_info->version == preferred_auth->object_info->version &&
-      digest_count(*cand.object_info) == digest_count(*preferred_auth->object_info) &&
-      cand.is_primary() && !preferred_auth->is_primary();
-
-    if (newer_version || richer_digest || prefer_primary_on_full_tie) {
-      preferred_auth = &cand;
-    }
-  }
-
-  auto& auth_eval = preferred_auth ? *preferred_auth : fallback_auth;
+  // The Primary's copy is the one to use, all other things being equal
+  std::ranges::stable_partition(
+    shards, [](const auto &eval) { return eval.is_primary(); });
 
   object_evaluation_t ret;
+  ret.primary_unloadable =
+    std::ranges::any_of(shards, is_primary_unloadable);
   inconsistent_obj_wrapper iow{hoid};
 
-  // Get actual size from authoritative shard
-  ret.size = auth_eval.shard_info.size;
+  const auto *selected = auth_selector_t{policy, hoid}.select(shards);
+  if (selected) {
+    // (as the comparison below adds error flags to the evaluations)
+    auto *actual_auth = &shards[selected - shards.data()];
 
-  // Match classic behavior: only an error-free shard is eligible as
-  // authoritative source. If no such shard exists, comparisons are skipped.
-  bool use_auth = !has_auth_blocking_errors(auth_eval.shard_info);
-  // For head objects, if auth_eval doesn't have a snapset but another shard does,
-  // we must still re-evaluate to pick the correct authority.
-  if (hoid.is_head() && use_auth && !auth_eval.snapset.has_value() &&
-      std::any_of(shards.begin(), shards.end(),
-                  [](const auto &e) { return e.snapset.has_value(); })) {
-    use_auth = true; // we will re-select actual_auth below
-  }
-  if (use_auth) {
-    // Use the selected authoritative shard. Classic scrub does not switch to a
-    // different shard just because the auth copy lacks snapset/object_info.
-    shard_evaluation_t *actual_auth = &auth_eval;
-
+    ret.size = actual_auth->shard_info.size;
     ret.object_info = actual_auth->object_info;
     ret.omap_keys = actual_auth->omap_keys;
     ret.omap_bytes = actual_auth->omap_bytes;
     ret.snapset = actual_auth->snapset;
     ret.snapset_status = actual_auth->snapset_status;
     ret.snapset_bl = actual_auth->snapset_bl;
-    if (actual_auth->object_info &&
-        actual_auth->object_info->size > policy.max_object_size) {
+    if (actual_auth->object_info->size > policy.max_object_size) {
       iow.set_size_too_large();
     }
-    // Classic selects auth only from error-free candidates.
-    if (!has_auth_blocking_errors(actual_auth->shard_info)) {
-      actual_auth->shard_info.selected_oi = true;
-    }
+    actual_auth->shard_info.selected_oi = true;
 
     // Record auth shard's computed digests so validate_chunk can decide
     // whether to write them back to the object_info_t (missing_digest).
-    if (actual_auth->shard_info.data_digest_present) {
-      ret.auth_data_digest_present = true;
-      ret.auth_data_digest = actual_auth->shard_info.data_digest;
-    }
-    if (actual_auth->shard_info.omap_digest_present) {
-      ret.auth_omap_digest_present = true;
-      ret.auth_omap_digest = actual_auth->shard_info.omap_digest;
+    // The digests of a damaged copy must not be recorded.
+    auto &auth_si = actual_auth->shard_info;
+    const auto &auth_oi = *actual_auth->object_info;
+    if (!has_non_digest_errors(auth_si)) {
+      ret.auth_data_digest_present = auth_si.data_digest_present;
+      ret.auth_data_digest = auth_si.data_digest;
+      ret.auth_omap_digest_present = auth_si.omap_digest_present;
+      ret.auth_omap_digest = auth_si.omap_digest;
     }
 
     // Check the auth shard itself against its own OI-recorded digest.
-    // Classic match_in_shards() calls compare_obj_details() for every shard
-    // including the auth shard (compare_obj_details line 1529-1537), so the
-    // auth shard can also receive data_digest_mismatch_info when its recorded
-    // digest differs from its own freshly-computed data (e.g. ROBJ17 where
-    // all replicas have identical corrupted data so the primary is selected
-    // as auth but its OI digest is stale).
-    if (actual_auth->object_info) {
-      auto &auth_si = actual_auth->shard_info;
-      if (auth_si.data_digest_present &&
-          actual_auth->object_info->is_data_digest() &&
-          actual_auth->object_info->data_digest != auth_si.data_digest) {
-        auth_si.set_data_digest_mismatch_info();
-      }
-      if (auth_si.omap_digest_present &&
-          actual_auth->object_info->is_omap_digest() &&
-          actual_auth->object_info->omap_digest != auth_si.omap_digest) {
-        auth_si.set_omap_digest_mismatch_info();
-      }
+    // Such a mismatch means that there is no clean copy of the object. For
+    // example: all replicas have identical corrupted data (ROBJ17 in
+    // osd-scrub-repair-crimson.sh).
+    if (auth_si.data_digest_present && auth_oi.is_data_digest() &&
+        auth_oi.data_digest != auth_si.data_digest) {
+      auth_si.set_data_digest_mismatch_info();
+    }
+    if (auth_si.omap_digest_present && auth_oi.is_omap_digest() &&
+        auth_oi.omap_digest != auth_si.omap_digest) {
+      auth_si.set_omap_digest_mismatch_info();
     }
 
     // Compare all other shards against the authoritative one.
+    // If the selected copy is a damaged one, this only affects what is
+    // reported (see plan_repair()).
     // Track digest_match: true iff all shards agree on the actual data digest
     // (no DATA_DIGEST_MISMATCH in any cross-shard comparison).
     // Matches classic auth_selection_t::digest_match (scrub_backend.cc).
     bool digest_match = true;
-    std::for_each(
-      shards.begin(), shards.end(),
-      [&policy, &hoid, actual_auth, &iow, &digest_match](auto &cand_eval) {
-        if (&cand_eval != actual_auth) {
-          auto err = compare_candidate_to_authoritative(
-            policy, hoid, *actual_auth, cand_eval);
-          iow.merge(err);
-          if (err.errors & librados::obj_err_t::DATA_DIGEST_MISMATCH) {
-            digest_match = false;
-          }
-        }
-      });
+    std::set<pg_shard_t> differing;
+    for (auto &cand_eval : shards) {
+      if (&cand_eval == actual_auth) {
+        continue;
+      }
+      const auto err = compare_candidate_to_authoritative(
+        policy, hoid, *actual_auth, cand_eval);
+      iow.merge(err);
+      if (err.errors) {
+        differing.insert(cand_eval.source);
+      }
+      if (err.errors & librados::obj_err_t::DATA_DIGEST_MISMATCH) {
+        digest_match = false;
+      }
+    }
 
     // Classic fix_digest path (scrub_backend.cc lines 1318-1331):
-    // In repair mode, for a replicated pool with >1 shard, when all shards
-    // agree on the actual data (digest_match=true) but the OI's recorded
+    // In repair mode, for a replicated pool, when all the available copies (at
+    // least two) agree on the actual data (digest_match=true) but the OI's recorded
     // data_digest differs (DATA_DIGEST_MISMATCH_INFO on auth shard only,
     // no other errors), fix the OI digest in-place via missing_digest rather
     // than doing a full object push.  Clear the error from the auth shard so
     // it is not counted as an inconsistency.
+    // The digest is fixed by rewriting the Primary's object-info, to all
+    // shards. That is only safe if the Primary's copy is the selected one. If
+    // it isn't: only the other copies are repaired now, and the recorded
+    // digest is to be fixed by a later repair.
+    // If there is only one copy for which we have a data digest, nothing
+    // corroborates its data, which might be corrupted. The error is left as is,
+    // which also prevents that copy from being used as a source for repairs.
+    // (note that 'shards' has entries for the missing copies, too)
+    const auto copies_with_digest = std::ranges::count_if(
+      shards,
+      [](const auto &eval) { return eval.shard_info.data_digest_present; });
     if (policy.is_repair &&
-        shards.size() > 1 &&
+        copies_with_digest > 1 &&
         digest_match &&
-        actual_auth->shard_info.only_data_digest_mismatch_info() &&
-        actual_auth->shard_info.data_digest_present) {
-      ret.fix_digest = true;
-      actual_auth->shard_info.clear_data_digest_mismatch_info();
+        auth_si.only_data_digest_mismatch_info() &&
+        auth_si.data_digest_present) {
+      ret.fix_digest = actual_auth->is_primary();
+      auth_si.clear_data_digest_mismatch_info();
     }
-  } else if (maps.size() == 1) {
-    // Comparison is intentionally skipped when auth has blocking shallow errors.
-    // For single-copy pools, preserve auth shard metadata so snapshot validation
-    // can still report SNAPSET_MISSING/SNAPSET_CORRUPTED and related clone errors.
-    // For replicated pools, keep legacy behavior and let fallback select a
-    // usable shard, avoiding extra object-error counting for replica-local
-    // snapset corruption in multi-shard scenarios.
-    ret.object_info = auth_eval.object_info;
-    ret.omap_keys = auth_eval.omap_keys;
-    ret.omap_bytes = auth_eval.omap_bytes;
-    ret.snapset = auth_eval.snapset;
-    ret.snapset_status = auth_eval.snapset_status;
-    ret.snapset_bl = auth_eval.snapset_bl;
+
+    // (must follow the clearing of the auth's error flag above)
+    ret.repair = plan_repair(hoid, shards, *actual_auth, differing);
+  } else {
+    // None of the copies is readable, and there is nothing to compare.
+    // What is known of the object is still needed for the snapshot validation
+    // and for the stats.
+    const auto &first = shards.front();
+    ret.size = first.shard_info.size;
+    if (maps.size() == 1) {
+      ret.object_info = first.object_info;
+      ret.omap_keys = first.omap_keys;
+      ret.omap_bytes = first.omap_bytes;
+      ret.snapset = first.snapset;
+      ret.snapset_status = first.snapset_status;
+      ret.snapset_bl = first.snapset_bl;
+    }
   }
 
-  // Fallback for head objects: if object_info is still missing, try to get it from any shard
-  if (hoid.is_head() && !ret.object_info.has_value()) {
-    for (auto it = shards.rbegin(); it != shards.rend(); ++it) {
-      if (!it->shard_info.has_shard_missing() && it->object_info.has_value()) {
-        ret.object_info = it->object_info;
-        break;
+  // Fallback for head objects: if object_info or the snapset are still
+  // missing, try to get those from any shard
+  if (hoid.is_head()) {
+    for (const auto &eval : shards) {
+      if (!ret.object_info) {
+        ret.object_info = eval.object_info;
       }
-    }
-  }
-
-  // Fallback for head objects: if snapset is still missing, try to get it from any shard
-  if (hoid.is_head() && !ret.snapset.has_value()) {
-    for (auto it = shards.rbegin(); it != shards.rend(); ++it) {
-      if (!it->shard_info.has_shard_missing() && it->snapset.has_value()) {
-        ret.snapset = it->snapset;
-        ret.snapset_bl = it->snapset_bl;
-        ret.snapset_status = it->snapset_status;
-        break;
+      if (!ret.snapset && eval.snapset) {
+        ret.snapset = eval.snapset;
+        ret.snapset_bl = eval.snapset_bl;
+        ret.snapset_status = eval.snapset_status;
       }
     }
   }
 
   // In single-copy pools (maps.size() == 1), single-shard errors should be
   // reported as snapset errors, not object errors, matching classic OSD behavior.
-  // For replicated pools, snapset-only shard state should still surface as an
-  // object inconsistency entry so list-inconsistent-obj reports it.
-  bool is_single_copy = (maps.size() == 1);
-  bool has_comparison_errors = (iow.errors != 0);
-  bool has_selected_auth = std::any_of(
-    shards.begin(), shards.end(),
-    [](const auto &cand) { return cand.shard_info.selected_oi; });
-  bool has_snapset_shard_errors = std::any_of(
-    shards.begin(), shards.end(),
-    [](const auto &cand) {
-      const auto shard_errors = cand.shard_info.errors;
-      const auto snapset_mask =
-        static_cast<uint64_t>(librados::err_t::SNAPSET_MISSING) |
-        static_cast<uint64_t>(librados::err_t::SNAPSET_CORRUPTED);
-      return (shard_errors & snapset_mask) != 0;
-    });
-  bool has_reportable_shard_errors = std::any_of(
-    shards.begin(), shards.end(),
-    [](const auto &cand) {
-      const auto shard_errors = cand.shard_info.errors;
-      const auto snapset_mask =
-        static_cast<uint64_t>(librados::err_t::SNAPSET_MISSING) |
-        static_cast<uint64_t>(librados::err_t::SNAPSET_CORRUPTED);
-      return (shard_errors & ~snapset_mask) != 0;
-    });
-  bool should_promote_snapset_only_error =
-    !is_single_copy && has_snapset_shard_errors && !has_selected_auth &&
-    !has_reportable_shard_errors;
+  // For replicated pools, any error found in any of the copies - including a
+  // missing or a corrupted snapset - makes the object an inconsistent one.
+  // Note that this holds for the Primary's snapset, too: if a replica's copy was
+  // selected as the authoritative one, it is that replica's snapset that is used
+  // in the snapshot validation. The Primary's one is not reported there.
+  const bool is_single_copy = (maps.size() == 1);
+  const bool has_comparison_errors = (iow.errors != 0);
+  const bool has_shard_errors = std::ranges::any_of(
+    shards, [](const auto &eval) { return eval.has_errors(); });
 
-  // In replicated (non-single-copy) pools, when a REPLICA shard (not the primary)
-  // has SNAPSET_MISSING or SNAPSET_CORRUPTED, that shard-level error must appear
-  // in object_errors so the per-shard error count matches classic OSD behavior
-  // (shard_map[srd].errors != 0 → shallow_errors++, scrub_backend.cc:1334-1341).
-  // Primary-shard snapset errors are already counted via snapset_errors (they go
-  // to ret.snapset_errors in the snapshot-validation path, not replica_snapset_errors),
-  // so we must not double-count them here.
-  bool has_replica_snapset_shard_errors = !is_single_copy && std::any_of(
-    shards.begin(), shards.end(),
-    [](const auto &cand) {
-      if (cand.is_primary()) return false;
-      const auto shard_errors = cand.shard_info.errors;
-      const auto snapset_mask =
-        static_cast<uint64_t>(librados::err_t::SNAPSET_MISSING) |
-        static_cast<uint64_t>(librados::err_t::SNAPSET_CORRUPTED);
-      return (shard_errors & snapset_mask) != 0;
-    });
-
-  if (has_comparison_errors ||
-      should_promote_snapset_only_error ||
-      (has_reportable_shard_errors && !is_single_copy) ||
-      has_replica_snapset_shard_errors) {
+  if (has_comparison_errors || (has_shard_errors && !is_single_copy)) {
     for (auto &eval : shards) {
       iow.shards.emplace(
  librados::osd_shard_t{eval.source.osd, static_cast<int8_t>(eval.source.shard)},
  eval.shard_info);
       iow.union_shards.errors |= eval.shard_info.errors;
     }
-    // Use actual_auth's object_info if available, otherwise fall back to auth_eval
     if (ret.object_info) {
       iow.version = ret.object_info->version.version;
-    } else if (auth_eval.object_info) {
-      iow.version = auth_eval.object_info->version.version;
     }
     ret.inconsistency = iow;
   }
@@ -1026,6 +1276,20 @@ void add_object_to_stats(
   }
 }
 
+/**
+ * has_usable_copy
+ *
+ * Was an authoritative copy selected, and is that copy free of errors (other
+ * than a mismatch with the recorded digests)? A damaged copy might be selected
+ * if there is no better one, but only for the purpose of reporting.
+ */
+bool has_usable_copy(const inconsistent_obj_wrapper &obj)
+{
+  return std::ranges::any_of(obj.shards, [](const auto &p) {
+    return p.second.selected_oi && !has_non_digest_errors(p.second);
+  });
+}
+
 chunk_result_t validate_chunk(
   DoutPrefixProvider &dpp,
   const chunk_validation_policy_t &policy,
@@ -1036,6 +1300,11 @@ chunk_result_t validate_chunk(
 
   const std::set<hobject_t> object_set = get_object_set(in);
 
+  // A recorded digest that does not match the object is only overwritten when
+  // repairing, and only if there are other copies that corroborate the actual
+  // data. With a sole OSD, it might be the data that is corrupted.
+  const bool may_overwrite_digests = policy.is_repair && in.size() > 1;
+
   // Evaluate every object (object_errors + stats) and cache the results.
   // We also need the per-head snapset/object_info for snapshot validation below.
   std::map<hobject_t, object_evaluation_t> evals;
@@ -1044,6 +1313,9 @@ chunk_result_t validate_chunk(
     if (eval.inconsistency) {
       ret.object_errors.push_back(*eval.inconsistency);
       ret.object_hoids[oid] = oid;
+      if (eval.repair) {
+        ret.to_repair.push_back(*eval.repair);
+      }
     }
 
     // Check whether we need to write back computed digests to oi.
@@ -1052,7 +1324,9 @@ chunk_result_t validate_chunk(
     //     (regardless of repair flag); classic writes it back after an age
     //     threshold, but crimson records it unconditionally here.
     //   - digest_fixing_t::force: OI has a digest but it disagrees with the
-    //     freshly-computed value → only record during a repair scrub.
+    //     freshly-computed value → only record during a repair scrub, and
+    //     never if there is only one OSD (classic does not handle digests at
+    //     all in that case).
     //     During a detection deep-scrub this case is deliberately skipped so
     //     that we do not normalise a corrupted copy into the OI (e.g. when the
     //     primary's omap is corrupted and selected as auth, writing D_bad to
@@ -1085,7 +1359,7 @@ chunk_result_t validate_chunk(
           du.data_digest = eval.auth_data_digest;
           needs_update = true;
         } else if (eval.object_info->data_digest != eval.auth_data_digest &&
-                   policy.is_repair) {
+                   may_overwrite_digests) {
           // OI digest differs from actual — only force-update during repair.
           du.data_digest = eval.auth_data_digest;
           needs_update = true;
@@ -1097,7 +1371,7 @@ chunk_result_t validate_chunk(
           du.omap_digest = eval.auth_omap_digest;
           needs_update = true;
         } else if (eval.object_info->omap_digest != eval.auth_omap_digest &&
-                   policy.is_repair) {
+                   may_overwrite_digests) {
           // OI digest differs from actual — only force-update during repair.
           du.omap_digest = eval.auth_omap_digest;
           needs_update = true;
@@ -1128,6 +1402,17 @@ chunk_result_t validate_chunk(
 
     evals.emplace(oid, std::move(eval));
   }
+
+  // A clone cannot be recovered if the Primary cannot load the head. (only
+  // known now, as the clones are listed before their head. Both are always
+  // in the same chunk)
+  std::erase_if(ret.to_repair, [&evals](const auto &repair) {
+    if (!repair.oid.is_snap()) {
+      return false;
+    }
+    const auto head = evals.find(repair.oid.get_head());
+    return head != evals.end() && head->second.primary_unloadable;
+  });
 
   // Snapshot validation: for every head object and every shard, call
   // evaluate_snapset() with that shard's own SnapSet against the clone objects
@@ -1552,40 +1837,37 @@ chunk_result_t validate_chunk(
   }
   // Count replica-shard snapset errors (SNAPSET_MISSING or SNAPSET_CORRUPTED)
   // only when the primary shard is ALSO unable to provide a clean snapset
-  // (i.e. no shard has selected_oi=true for that head object).
+  // (i.e. there is no usable copy of that head object - see has_usable_copy()).
   //
   // When the primary CAN decode its snapset (selected_oi exists), the replica's
   // snapset attr error is already counted via the per-shard loop above
-  // (has_replica_snapset_shard_errors promotes the object into object_errors and
+  // (any shard error promotes the object into object_errors, and
   // the shard's SNAPSET_MISSING/CORRUPTED is incremented there).  Adding it here
   // again would double-count (obj2, obj15 in the snaps-replica test).
   //
-  // When NO shard has selected_oi=true (ROBJ16 in the repair test: both OSD0 and
+  // When there is no usable copy (ROBJ16 in the repair test: both OSD0 and
   // OSD1 have snapset attr errors), the replica's shard error is still counted by
   // the per-shard loop, but the no-auth loop above adds one extra count for the
   // "failed to pick suitable object info" error.  In that case classic scrub also
   // increments shallow_errors once from _scan_snaps for the unreadable snapset;
   // we replicate that by counting the replica_snapset_errors entry here when the
-  // corresponding head has no selected_oi shard.
+  // corresponding head has no usable copy.
   //
   // Note: inconsistent_snapset_t uses its own enum (SNAPSET_MISSING=1<<0,
   // SNAPSET_CORRUPTED=1<<1), distinct from err_t::SNAPSET_MISSING (1<<16).
   {
-    // Build a set of head names whose object_errors entry has a selected_oi shard.
+    // Build a set of head names whose object_errors entry has a usable copy.
     // For those objects the replica shard error is already counted; skip them.
     auto obj_key = [](const librados::object_id_t &o) {
       return std::tuple<std::string, std::string, std::string>{
         o.name, o.nspace, o.locator};
     };
     std::set<std::tuple<std::string, std::string, std::string>>
-      heads_with_selected_oi;
+      heads_with_usable_copy;
     for (const auto &i : ret.object_errors) {
       if (i.object.snap != CEPH_NOSNAP) continue;
-      const bool has_sel = std::any_of(
-        i.shards.begin(), i.shards.end(),
-        [](const auto &p) { return p.second.selected_oi; });
-      if (has_sel) {
-        heads_with_selected_oi.insert(obj_key(i.object));
+      if (has_usable_copy(i)) {
+        heads_with_usable_copy.insert(obj_key(i.object));
       }
     }
     constexpr uint64_t snapset_attr_errors =
@@ -1593,15 +1875,12 @@ chunk_result_t validate_chunk(
       static_cast<uint64_t>(librados::inconsistent_snapset_t::SNAPSET_CORRUPTED);
     for (const auto &se : ret.replica_snapset_errors) {
       if (!(se.errors & snapset_attr_errors)) continue;
-      if (heads_with_selected_oi.count(obj_key(se.object))) continue;
+      if (heads_with_usable_copy.count(obj_key(se.object))) continue;
       ++ret.stats.num_shallow_scrub_errors;
     }
   }
   for (const auto &i : ret.object_errors) {
-    const bool any_selected = std::any_of(
-      i.shards.begin(), i.shards.end(),
-      [](const auto &p) { return p.second.selected_oi; });
-    if (!any_selected && i.object.snap == CEPH_NOSNAP &&
+    if (!has_usable_copy(i) && i.object.snap == CEPH_NOSNAP &&
         !std::any_of(
           i.shards.begin(), i.shards.end(),
           [](const auto &p) {
