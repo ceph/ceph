@@ -7,6 +7,7 @@ import logging
 import random
 import signal
 import time
+import uuid
 import functools
 
 from io import BytesIO, StringIO
@@ -24,6 +25,10 @@ log = logging.getLogger(__name__)
 # (e.g. 2026-07-15T12:00:00.558797+0530)
 SYNC_TIME_STAMP_RE = re.compile(
     r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}[+-]\d{4}$')
+
+# Logged by FSMirror::add_peer() when init has already failed.
+FAILED_INIT_PEER_SKIP_RE = (
+    r'skipping peer replayer init after FSMirror init failure')
 
 
 def parse_sync_time_stamp(ts):
@@ -585,8 +590,9 @@ class TestMirroring(CephFSTestCase):
                 except CommandFailedError:
                     pass
 
-    def get_mirror_daemon_log_path(self):
-        pid = self.get_mirror_daemon_pid()
+    def get_mirror_daemon_log_path(self, pid=None):
+        if pid is None:
+            pid = self.get_mirror_daemon_pid()
         cluster = self.mount_a.cluster_name
         candidates = [
             f'/var/log/ceph/{cluster}-client.mirror.{pid}.log',
@@ -597,6 +603,81 @@ class TestMirroring(CephFSTestCase):
             if p.returncode == 0:
                 return path
         self.fail(f'cephfs-mirror log for pid {pid} not found')
+
+    def mirror_log_contains(self, log_path, pattern):
+        p = self.mount_a.run_shell(
+            ['grep', '-qE', pattern, log_path], check_status=False)
+        if p.returncode == 0:
+            return True
+        # grep exits 1 when the pattern is not in the file.
+        self.assertEqual(
+            p.returncode, 1,
+            f'failed to search cephfs-mirror log {log_path}')
+        return False
+
+    def mirror_log_count(self, log_path, pattern):
+        # grep -c exits 1 when the pattern is absent and still prints 0.
+        p = self.mount_a.run_shell(
+            ['grep', '-cE', pattern, log_path], check_status=False)
+        if p.returncode not in (0, 1):
+            self.fail(f'failed to search cephfs-mirror log {log_path}')
+        return int(p.stdout.getvalue().strip() or '0')
+
+    def wait_until_mirror_status_unavailable(self, fs_name, fs_id):
+        """Wait until this filesystem is gone from the mirror admin socket."""
+        try:
+            with safe_while(sleep=2, tries=15,
+                            action='wait for mirror status to drop') as proceed:
+                while proceed():
+                    try:
+                        self.mirror_daemon_command(
+                            f'mirror status for fs: {fs_name}',
+                            'fs', 'mirror', 'status',
+                            f'{fs_name}@{fs_id}')
+                    except CommandFailedError:
+                        return
+        except MaxWhileTries:
+            raise RuntimeError(
+                'expected admin socket to be unavailable') from None
+
+    def wait_for_failed_init_peer_skip(self, pid, skip_count=0):
+        """Wait until add_peer() on a failed FSMirror logs another skip line.
+
+        skip_count is how many skip lines are already in the log. Pass 0
+        for the first peer add. Pass the count from an earlier call to
+        wait for a restart to add that peer again. Fails immediately if
+        this daemon crashes or logs a segfault. Returns the new count.
+        """
+        log_path = self.get_mirror_daemon_log_path(pid)
+        # Restart has to pick up the config and init again.
+        if skip_count:
+            tries = 30
+            action = 'wait for peer replay after failed init'
+            when = 'while replaying a peer after failed init'
+            timeout = ('timed out waiting for peer replay after '
+                       'failed-init restart')
+        else:
+            tries = 15
+            action = 'wait for peer add on failed init'
+            when = 'after peer add on failed init'
+            timeout = ('timed out waiting for peer replayer skip after '
+                       'FSMirror init failure')
+        try:
+            with safe_while(sleep=2, tries=tries, action=action) as proceed:
+                while proceed():
+                    if self.mirror_log_contains(log_path, r'Segmentation fault'):
+                        self.fail(
+                            'cephfs-mirror logged Segmentation fault ' + when)
+                    alive = self.mount_a.run_shell(
+                        ['kill', '-0', pid], check_status=False)
+                    if alive.returncode != 0:
+                        self.fail('cephfs-mirror exited ' + when)
+                    count = self.mirror_log_count(
+                        log_path, FAILED_INIT_PEER_SKIP_RE)
+                    if count > skip_count:
+                        return count
+        except MaxWhileTries:
+            self.fail(timeout)
 
     def assert_mirror_log_lacks_pattern(self, pattern):
         log_path = self.get_mirror_daemon_log_path()
@@ -2337,6 +2418,101 @@ class TestMirroring(CephFSTestCase):
             pass
         else:
             raise RuntimeError('expected admin socket to be unavailable')
+
+    def test_mirroring_init_failure_with_peer(self):
+        """A peer added after FSMirror init failure must not SIGSEGV.
+
+        The mgr mirroring module is disabled and the cephfs_mirror index
+        object is removed, so init fails when mirroring is enabled via the
+        monitor. peer_add then runs on that failed instance. A later
+        non-zero failure interval restarts it; init fails again and the
+        stored peer is passed back to add_peer().
+        """
+        # Default cephfs_mirror log level is 0/5. Raise it so the dout(5)
+        # "skipping peer replayer" line is written, then drop the override.
+        self.config_set('client.mirror', 'debug_cephfs_mirror', '5/5')
+        self.addCleanup(self.config_rm, 'client.mirror', 'debug_cephfs_mirror')
+        self.config_set('client.mirror', 'cephfs_mirror_action_update_interval', '2')
+        self.addCleanup(self.config_rm, 'client.mirror',
+                        'cephfs_mirror_action_update_interval')
+        # 0 disables restart until the peer has been recorded. Restart is
+        # enabled later, and this cleanup still removes the override.
+        self.config_set('client.mirror',
+                        'cephfs_mirror_restart_mirror_on_failure_interval', '0')
+        self.addCleanup(self.config_rm, 'client.mirror',
+                        'cephfs_mirror_restart_mirror_on_failure_interval')
+
+        self.run_ceph_cmd("fs", "mirror", "disable", self.primary_fs_name)
+        self.wait_until_mirror_status_unavailable(
+            self.primary_fs_name, self.primary_fs_id)
+        self.disable_mirroring_module()
+        self.wait_mirroring_module_disabled()
+
+        p = self.mount_a.client_remote.run(
+            args=['rados', '-p', self.fs.metadata_pool_name, 'rm', 'cephfs_mirror'],
+            stdout=StringIO(), stderr=StringIO(), timeout=30,
+            check_status=False, label='remove cephfs_mirror index object')
+        p.wait()
+
+        peer_spec = "client.mirror_remote@ceph"
+        peer_uuid = str(uuid.uuid4())
+        pid = self.get_mirror_daemon_pid()
+        try:
+            self.run_ceph_cmd("fs", "mirror", "enable", self.primary_fs_name)
+            self.run_ceph_cmd("fs", "mirror", "peer_add", self.primary_fs_name,
+                              peer_uuid, peer_spec, self.secondary_fs_name)
+            self.assertEqual(self.get_peer_uuid(peer_spec), peer_uuid)
+
+            status_cmd = (f'mirror status for fs: {self.primary_fs_name}',
+                          'fs', 'mirror', 'status',
+                          f'{self.primary_fs_name}@{self.primary_fs_id}')
+            with safe_while(sleep=2, tries=15,
+                            action='wait for failed state') as proceed:
+                while proceed():
+                    try:
+                        res = self.mirror_daemon_command(*status_cmd)
+                    except CommandFailedError:
+                        continue
+                    if res.get('state') == 'failed':
+                        break
+
+            # Peer add can still be queued on the action timer after the
+            # admin socket reports failed. The wait checks the original
+            # daemon log for the skip line and for a segfault.
+            skip_count = self.wait_for_failed_init_peer_skip(pid)
+            self.assertEqual(skip_count, 1)
+
+            self.assertEqual(self.get_mirror_daemon_pid(), pid)
+            res = self.mirror_daemon_command(*status_cmd)
+            self.assertEqual(res.get('state'), 'failed')
+
+            # 1 is the smallest interval that still restarts. The failure
+            # timestamp is already in the past, so the next action tick
+            # snapshots the peer recorded above. The index object is still
+            # missing, so the new instance fails init and add_peer() logs
+            # the skip line again. Status can disappear while the instance
+            # is replaced.
+            self.config_set(
+                'client.mirror',
+                'cephfs_mirror_restart_mirror_on_failure_interval', '1')
+            self.wait_for_failed_init_peer_skip(pid, skip_count)
+
+            self.assertEqual(self.get_mirror_daemon_pid(), pid)
+            with safe_while(sleep=2, tries=15,
+                            action='wait for failed state after restart') as proceed:
+                while proceed():
+                    try:
+                        res = self.mirror_daemon_command(*status_cmd)
+                    except CommandFailedError:
+                        continue
+                    if res.get('state') == 'failed':
+                        break
+            self.assertEqual(res.get('state'), 'failed')
+        finally:
+            self.run_ceph_cmd("fs", "mirror", "disable", self.primary_fs_name)
+
+        self.wait_until_mirror_status_unavailable(
+            self.primary_fs_name, self.primary_fs_id)
 
     def test_mirroring_init_failure_with_recovery(self):
         """Test if the mirror daemon can recover from a init failure"""
