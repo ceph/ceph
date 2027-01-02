@@ -42,15 +42,30 @@ ObjectCopyRequest<I>::ObjectCopyRequest(I *src_image_ctx,
                                         uint64_t dst_object_number,
                                         uint32_t flags, Handler* handler,
                                         Context *on_finish)
+  : ObjectCopyRequest(src_image_ctx, dst_image_ctx, src_snap_id_start,
+                      dst_snap_id_start,
+                      std::make_shared<const SnapMap>(snap_map),
+                      dst_object_number, flags, handler, on_finish) {
+}
+
+template <typename I>
+ObjectCopyRequest<I>::ObjectCopyRequest(I *src_image_ctx,
+                                        I *dst_image_ctx,
+                                        librados::snap_t src_snap_id_start,
+                                        librados::snap_t dst_snap_id_start,
+                                        std::shared_ptr<const SnapMap> snap_map,
+                                        uint64_t dst_object_number,
+                                        uint32_t flags, Handler* handler,
+                                        Context *on_finish)
   : m_src_image_ctx(src_image_ctx),
     m_dst_image_ctx(dst_image_ctx), m_cct(dst_image_ctx->cct),
     m_src_snap_id_start(src_snap_id_start),
-    m_dst_snap_id_start(dst_snap_id_start), m_snap_map(snap_map),
+    m_dst_snap_id_start(dst_snap_id_start), m_snap_map(std::move(snap_map)),
     m_dst_object_number(dst_object_number), m_flags(flags),
     m_handler(handler), m_on_finish(on_finish) {
   ceph_assert(src_image_ctx->data_ctx.is_valid());
   ceph_assert(dst_image_ctx->data_ctx.is_valid());
-  ceph_assert(!m_snap_map.empty());
+  ceph_assert(m_snap_map && !m_snap_map->empty());
 
   m_src_async_op = new io::AsyncOperation();
   m_src_async_op->start_op(*get_image_ctx(m_src_image_ctx));
@@ -65,7 +80,7 @@ ObjectCopyRequest<I>::ObjectCopyRequest(I *src_image_ctx,
 	           << ", dst_oid=" << m_dst_oid
 		   << ", src_snap_id_start=" << m_src_snap_id_start
 		   << ", dst_snap_id_start=" << m_dst_snap_id_start
-                   << ", snap_map=" << m_snap_map << dendl;
+                   << ", snap_map=" << *m_snap_map << dendl;
 }
 
 template <typename I>
@@ -93,9 +108,9 @@ void ObjectCopyRequest<I>::send_list_snaps() {
   }
 
   io::SnapIds snap_ids;
-  snap_ids.reserve(1 + m_snap_map.size());
+  snap_ids.reserve(1 + m_snap_map->size());
   snap_ids.push_back(m_src_snap_id_start);
-  for (auto& [src_snap_id, _] : m_snap_map) {
+  for (const auto& [src_snap_id, _] : *m_snap_map) {
     if (m_src_snap_id_start < src_snap_id) {
       snap_ids.push_back(src_snap_id);
     }
@@ -226,8 +241,8 @@ void ObjectCopyRequest<I>::send_update_object_map() {
   }
 
   auto &dst_object_state = *m_dst_object_state.begin();
-  auto it = m_snap_map.find(dst_object_state.first);
-  ceph_assert(it != m_snap_map.end());
+  auto it = m_snap_map->find(dst_object_state.first);
+  ceph_assert(it != m_snap_map->end());
   auto dst_snap_id = it->second.front();
   auto object_state = dst_object_state.second;
   m_dst_object_state.erase(m_dst_object_state.begin());
@@ -323,8 +338,8 @@ void ObjectCopyRequest<I>::send_write_object() {
   librados::snap_t dst_snap_seq = 0;
   librados::snap_t src_snap_seq = m_snapshot_sparse_bufferlist.begin()->first;
   if (src_snap_seq != 0) {
-    auto snap_map_it = m_snap_map.find(src_snap_seq);
-    ceph_assert(snap_map_it != m_snap_map.end());
+    auto snap_map_it = m_snap_map->find(src_snap_seq);
+    ceph_assert(snap_map_it != m_snap_map->end());
 
     auto dst_snap_id = snap_map_it->second.front();
     auto dst_may_exist_it = m_dst_object_may_exist.find(dst_snap_id);
@@ -486,8 +501,8 @@ void ObjectCopyRequest<I>::compute_read_ops() {
     if (write_read_snap_ids.first > m_src_snap_id_start) {
       // don't attempt to read from snapshots that shouldn't exist in
       // case the OSD fails to give a correct snap list
-      auto snap_map_it = m_snap_map.find(write_read_snap_ids.first);
-      ceph_assert(snap_map_it != m_snap_map.end());
+      auto snap_map_it = m_snap_map->find(write_read_snap_ids.first);
+      ceph_assert(snap_map_it != m_snap_map->end());
       auto dst_snap_seq = snap_map_it->second.front();
 
       auto dst_may_exist_it = m_dst_object_may_exist.find(dst_snap_seq);
@@ -535,8 +550,8 @@ void ObjectCopyRequest<I>::compute_read_ops() {
 
   bool flatten = ((m_flags & OBJECT_COPY_REQUEST_FLAG_FLATTEN) != 0);
   if (!dne_image_interval.empty() && (!only_dne_extents || flatten)) {
-    auto snap_map_it = m_snap_map.begin();
-    ceph_assert(snap_map_it != m_snap_map.end());
+    auto snap_map_it = m_snap_map->begin();
+    ceph_assert(snap_map_it != m_snap_map->end());
 
     auto src_snap_seq = snap_map_it->first;
     WriteReadSnapIds write_read_snap_ids{src_snap_seq, src_snap_seq};
@@ -634,7 +649,7 @@ void ObjectCopyRequest<I>::compute_zero_ops() {
   m_src_image_ctx->image_lock.unlock_shared();
 
   // ensure we have a zeroed interval for each snapshot
-  for (auto& [src_snap_seq, _] : m_snap_map) {
+  for (const auto& [src_snap_seq, _] : *m_snap_map) {
     if (m_src_snap_id_start < src_snap_seq) {
       m_dst_zero_interval[src_snap_seq];
     }
@@ -653,8 +668,8 @@ void ObjectCopyRequest<I>::compute_zero_ops() {
     auto src_snap_seq = it.first;
     auto &zero_interval = it.second;
 
-    auto snap_map_it = m_snap_map.find(src_snap_seq);
-    ceph_assert(snap_map_it != m_snap_map.end());
+    auto snap_map_it = m_snap_map->find(src_snap_seq);
+    ceph_assert(snap_map_it != m_snap_map->end());
     auto dst_snap_seq = snap_map_it->second.front();
 
     auto dst_may_exist_it = m_dst_object_may_exist.find(dst_snap_seq);
@@ -691,7 +706,7 @@ void ObjectCopyRequest<I>::compute_zero_ops() {
     // collect known zeroed extents from the snapshot delta for the current
     // src snapshot. If this is the first snapshot, we might need to handle
     // the whiteout case if it overlaps with the parent
-    auto first_src_snap_id = m_snap_map.begin()->first;
+    auto first_src_snap_id = m_snap_map->begin()->first;
     auto snapshot_delta_it = m_snapshot_delta.lower_bound(
       {(hide_parent && src_snap_seq == first_src_snap_id ?
          0 : src_snap_seq), 0});

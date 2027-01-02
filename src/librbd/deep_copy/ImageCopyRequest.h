@@ -13,6 +13,7 @@
 #include "librbd/deep_copy/Types.h"
 #include <functional>
 #include <map>
+#include <memory>
 #include <queue>
 #include <set>
 #include <vector>
@@ -98,7 +99,7 @@ private:
   std::priority_queue<
     uint64_t, std::vector<uint64_t>, std::greater<uint64_t>> m_copied_objects;
   bool m_updating_progress = false;
-  SnapMap m_snap_map;
+  std::shared_ptr<const SnapMap> m_snap_map;
   int m_ret_val = 0;
 
   BitVector<2> m_object_diff_state;
