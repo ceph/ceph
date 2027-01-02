@@ -394,11 +394,26 @@ function TEST_ec_direct_read_eio() {
     # and 1; shard 1 is never the primary.
     local -a osds=($(get_osds $poolname $objname))
     inject_eio ec data $poolname $objname $dir 1 || return 1
-    rados --rados-replica-read-policy=balance --pool $poolname \
-        get $objname $dir/COPY || return 1
-    cmp $dir/ORIGINAL $dir/COPY || return 1
-    grep -q "not primary or EC direct, failing op with EAGAIN" \
-        $dir/osd.${osds[1]}.log || return 1
+
+    # Wait for the replica to obtain a valid read lease and serve the
+    # EC direct read hitting EIO.
+    local found=false
+    local attempt
+    for attempt in $(seq 1 30) ; do
+        rm -f $dir/COPY
+        rados --rados-replica-read-policy=balance --pool $poolname \
+            get $objname $dir/COPY || return 1
+        cmp $dir/ORIGINAL $dir/COPY || return 1
+        CEPH_ARGS='' ceph --admin-daemon \
+            $(get_asok_path osd.${osds[1]}) log flush || return 1
+        if grep -q "not primary or EC direct, failing op with EAGAIN" \
+                $dir/osd.${osds[1]}.log ; then
+            found=true
+            break
+        fi
+        sleep 1
+    done
+    $found || return 1
 
     rm -f $dir/ORIGINAL $dir/COPY
     delete_erasure_coded_pool $poolname
