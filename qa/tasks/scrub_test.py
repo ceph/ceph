@@ -87,9 +87,10 @@ def repair(manager, victim, pool):
     pgnum = get_pgnum(victim)
     manager.do_pg_scrub(pool, pgnum, 'repair')
 
-    stats = manager.get_single_pg_stats(victim)
-    inconsistent = stats['state'].find('+inconsistent') != -1
-    assert not inconsistent
+    # The repair updates the scrub stamp, but may leave the PG inconsistent
+    # until the deep scrub that follows the recovery. Wait for that scrub to
+    # clear the state.
+    manager.with_pg_state(pool, pgnum, lambda s: 'inconsistent' not in s)
 
 
 def test_repair_corrupted_obj(ctx, manager, pg, osd_remote, obj_path, pool):
