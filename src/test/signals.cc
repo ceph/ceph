@@ -47,6 +47,8 @@ TEST(SignalApi, SimpleInstall)
 
 TEST(SignalApi, SimpleInstallAndTest)
 {
+  // An earlier run of this test can have set the flag.
+  got_sigusr1 = 0;
   install_sighandler(SIGPIPE, handle_sigusr1, 0);
 
   // SIGPIPE starts out blocked
