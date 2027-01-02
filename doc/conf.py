@@ -143,6 +143,7 @@ extensions = [
     'ceph_releases',
     'ceph_release_notes',
     'ceph_confval',
+    'datum',
     'sphinxcontrib.mermaid',
     'sphinxcontrib.openapi',
 ]
