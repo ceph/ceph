@@ -603,6 +603,7 @@ bool MDSMonitor::prepare_update(MonOpRequestRef op)
   bool r = false;
 
   /* batch any changes to pending with any changes to osdmap */
+  const bool osdmon_was_proposing = mon.osdmon()->is_proposing();
   paxos.plug();
 
   switch (m->get_type()) {
@@ -624,6 +625,15 @@ bool MDSMonitor::prepare_update(MonOpRequestRef op)
     default:
       ceph_abort();
       break;
+  }
+
+  if (!osdmon_was_proposing && mon.osdmon()->is_proposing()) {
+    /* The osdmap changes are in the pending paxos transaction now, and the
+     * next proposal of any service commits them.  Add the fsmap changes to
+     * the same transaction, instead of after the usual proposal delay.
+     */
+    force_immediate_propose();
+    r = true;
   }
 
   paxos.unplug();
