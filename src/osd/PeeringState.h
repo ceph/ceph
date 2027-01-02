@@ -173,13 +173,20 @@ struct HeartbeatStamps : public RefCountedObject {
     out << "])";
   }
 
-  void sent_ping(std::optional<ceph::signedspan> *delta_ub) {
+  /**
+   * expected_up_from is the up_from of the peer in the current osdmap.  If
+   * our stamps were recorded from an older incarnation of the peer (i.e.
+   * up_from < expected_up_from), the peer's mono clock has since been reset
+   * and the recorded deltas are meaningless, so they are not used.
+   */
+  void sent_ping(epoch_t expected_up_from,
+		 std::optional<ceph::signedspan> *delta_ub) {
     std::lock_guard l(lock);
     // the non-primaries need a lower bound on remote clock - local clock.  if
     // we assume the transit for the last ping_reply was
     // instantaneous, that would be (the negative of) our last
     // peer_clock_delta_lb value.
-    if (peer_clock_delta_lb) {
+    if (peer_clock_delta_lb && up_from >= expected_up_from) {
       *delta_ub = - *peer_clock_delta_lb;
     }
   }
@@ -197,24 +204,54 @@ struct HeartbeatStamps : public RefCountedObject {
       up_from = this_up_from;
     }
     peer_clock_delta_lb = peer_send_stamp - now;
-    peer_clock_delta_ub = delta_ub;
+    if (delta_ub && *delta_ub < *peer_clock_delta_lb) {
+      peer_clock_delta_ub = std::nullopt;
+    } else {
+      peer_clock_delta_ub = delta_ub;
+    }
     *out_delta_ub = - *peer_clock_delta_lb;
   }
 
-  void got_ping_reply(ceph::signedspan now,
+  void got_ping_reply(epoch_t this_up_from,
+		      ceph::signedspan now,
 		      ceph::signedspan peer_send_stamp,
 		      std::optional<ceph::signedspan> delta_ub) {
     std::lock_guard l(lock);
+    if (this_up_from < up_from) {
+      return;
+    }
+    if (this_up_from > up_from) {
+      up_from = this_up_from;
+    }
     peer_clock_delta_lb = peer_send_stamp - now;
-    peer_clock_delta_ub = delta_ub;
+    if (delta_ub && *delta_ub < *peer_clock_delta_lb) {
+      peer_clock_delta_ub = std::nullopt;
+    } else {
+      peer_clock_delta_ub = delta_ub;
+    }
   }
 
+  /**
+   * expected_up_from is the up_from of the peer in the current osdmap; if
+   * our stamps predate that incarnation of the peer, no delta is returned.
+   */
   void get_peer_clock_delta(
+      epoch_t expected_up_from,
       std::optional<ceph::signedspan> *out_lb,
       std::optional<ceph::signedspan> *out_ub) const {
     std::lock_guard l(lock);
+    if (up_from < expected_up_from) {
+      *out_lb = std::nullopt;
+      *out_ub = std::nullopt;
+      return;
+    }
     *out_lb = peer_clock_delta_lb;
-    *out_ub = peer_clock_delta_ub;
+    if (peer_clock_delta_ub && peer_clock_delta_lb &&
+	*peer_clock_delta_ub < *peer_clock_delta_lb) {
+      *out_ub = std::nullopt;
+    } else {
+      *out_ub = peer_clock_delta_ub;
+    }
   }
 
 private:
@@ -1966,7 +2003,15 @@ public:
   }
 
 private:
-  bool check_prior_readable_down_osds(const OSDMapRef& map);
+  /**
+   * Remove prior_readable_down_osds that are now dead.  If allow_clear and
+   * none remain, also clear prior_readable_until_ub.  Do not allow clearing
+   * while peering: it must only be cleared right before we activate, once
+   * prior_readable_down_osds has been fully determined.
+   *
+   * @return true if prior_readable_until_ub was cleared
+   */
+  bool check_prior_readable_down_osds(const OSDMapRef& map, bool allow_clear);
 
   bool adjust_need_up_thru(const OSDMapRef osdmap);
   PastIntervals::PriorSet build_prior();
@@ -2170,6 +2215,19 @@ public:
     F &&pg_log_init) {
     info = std::move(info_from_disk);
     last_written_info = info;
+    // Restore the absolute read lease bound from the persisted history so
+    // that the next on_new_interval() does not refresh it down to zero.
+    auto mnow = pl->get_mnow();
+    prior_readable_until_ub = info.history.get_prior_readable_until_ub(mnow);
+    // The lease bound of the interval we were active in is only held in RAM
+    // and is lost across a restart.  If the PG has been active, a prior
+    // primary may still hold a lease for up to readable_interval, so be
+    // conservative.  Activation clears this if no prior OSD is down.
+    if (info.history.last_interval_started > 0 ||
+	info.last_interval_started > 0) {
+      prior_readable_until_ub = std::max(prior_readable_until_ub,
+					 mnow + readable_interval);
+    }
     past_intervals = std::move(past_intervals_from_disk);
     auto ret = pg_log_init(pg_log);
     log_weirdness();

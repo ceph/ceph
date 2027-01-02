@@ -376,6 +376,273 @@ protected:
   }
 
   // ============================================================================
+  // Helpers for read lease tests
+  // ============================================================================
+
+  // Helper - take an OSD down in a replicated pool. Unlike osd_down() the
+  // OSD is removed from the up and acting sets rather than being replaced
+  // with CRUSH_ITEM_NONE, and the next OSD becomes primary
+  void rep_osd_down(int osd)
+  {
+    dout(0) << "= osd." << osd << " set down+out =" << dendl;
+    up.erase(remove(up.begin(), up.end(), osd), up.end());
+    acting = up;
+    up_acting.erase(remove(up_acting.begin(), up_acting.end(), osd), up_acting.end());
+    up_primary = acting_primary = up.front();
+    OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+    pending_inc.pending_osd_state_set(osd, CEPH_OSD_UP); // XORed
+    pending_inc.new_weight[osd] = CEPH_OSD_OUT;
+    apply_incremental(pending_inc);
+  }
+
+  // Helper - restart a down OSD in a replicated pool as a new incarnation
+  // that becomes the primary. The OSD's up_from in the OSDMap changes, and
+  // it loses all its in-memory state (PeeringState, listener and so on)
+  // including its monotonic clock, which restarts from zero (the new
+  // listener's mnow)
+  void rep_osd_restart_as_primary(int osd)
+  {
+    dout(0) << "= osd." << osd << " restarted, set up+in =" << dendl;
+    OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+    pending_inc.fsid = osdmap->get_fsid();
+    entity_addrvec_t addrs;
+    addrs.v.push_back(entity_addr_t());
+    addrs.v[0].nonce = 1000 + osd; // new incarnation, new nonce
+    pending_inc.new_up_client[osd] = addrs;
+    pending_inc.new_up_cluster[osd] = addrs;
+    pending_inc.new_hb_back_up[osd] = addrs;
+    pending_inc.new_hb_front_up[osd] = addrs;
+    pending_inc.new_weight[osd] = CEPH_OSD_IN;
+    apply_incremental(pending_inc);
+    up.insert(up.begin(), osd);
+    acting = up;
+    up_acting.push_back(osd);
+    up_primary = acting_primary = osd;
+
+    // The old incarnation's in-memory state is gone
+    osd_peeringstate.erase(osd);
+    osd_peeringctx.erase(osd);
+    listeners.erase(osd);
+    dpp.erase(osd);
+    create_peering_state(osd, osd);
+  }
+
+  // Helper - restart a down OSD in a replicated pool as a new incarnation
+  // that becomes a replica.
+  void rep_osd_restart_as_replica(int osd)
+  {
+    dout(0) << "= osd." << osd << " restarted, set up+in as replica =" << dendl;
+    OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+    pending_inc.fsid = osdmap->get_fsid();
+    entity_addrvec_t addrs;
+    addrs.v.push_back(entity_addr_t());
+    addrs.v[0].nonce = 1000 + osd; // new incarnation, new nonce
+    pending_inc.new_up_client[osd] = addrs;
+    pending_inc.new_up_cluster[osd] = addrs;
+    pending_inc.new_hb_back_up[osd] = addrs;
+    pending_inc.new_hb_front_up[osd] = addrs;
+    pending_inc.new_weight[osd] = CEPH_OSD_IN;
+    apply_incremental(pending_inc);
+    up.push_back(osd);
+    acting = up;
+    up_acting.push_back(osd);
+
+    // The old incarnation's in-memory state is gone
+    osd_peeringstate.erase(osd);
+    osd_peeringctx.erase(osd);
+    listeners.erase(osd);
+    dpp.erase(osd);
+    create_peering_state(osd, osd);
+  }
+
+  // Helper - emulate OSD::handle_osd_ping() on osd 'osd' when it receives a
+  // heartbeat ping from osd 'from', whose monotonic clock reads 'from_mnow'.
+  // This records the clock delta in the HeartbeatStamps for 'from', which
+  // (as in OSDService) are shared by all the PGs on the OSD, and which
+  // outlive any individual incarnation of 'from'
+  void test_hb_ping(int osd, int from, ceph::signedspan from_mnow)
+  {
+    dout(0) << "= test_hb_ping osd." << osd << " <- osd." << from
+            << " from_mnow=" << from_mnow << " =" << dendl;
+    std::optional<ceph::signedspan> delta_ub;
+    get_listener(from)->get_hb_stamps(osd)->sent_ping(
+      osdmap->get_up_from(osd),
+      &delta_ub);
+    ceph::signedspan sender_delta_ub;
+    get_listener(osd)->get_hb_stamps(from)->got_ping(
+      osdmap->get_up_from(from),
+      get_listener(osd)->mnow,
+      from_mnow,
+      delta_ub,
+      &sender_delta_ub);
+  }
+
+  // Scenario for read lease tests - restart of the primary of a 3 OSD
+  // replicated PG, when the replicas have been running for a long time
+  //
+  // osd.1 and osd.2 have been up for an hour and have heartbeat stamps for
+  // osd.0 which was also up for an hour. osd.0 goes down, and an hour
+  // later it is restarted, so its monotonic clock is now far behind that of
+  // the replicas. osd.0 becomes primary again and activates the PG, sending
+  // a lease to the replicas which is based on osd.0's clock. The replicas
+  // must convert this to their own clock (OSDService::get_mnow()) using the
+  // HeartbeatStamps for osd.0.
+  //
+  // Finally osd.0 is taken down again. osd.1 starts a new interval, and
+  // takes into account any lease it granted to the old primary when
+  // it sets prior_readable_until_ub.
+  //
+  // ping_after_restart - if true osd.1 and osd.2 receive a heartbeat ping
+  //                      from the new incarnation of osd.0 before it
+  //                      activates the PG
+  // Returns the values needed to check osd.1's prior_readable_until_ub at
+  // the start of the new interval
+  struct LeaseScenario {
+    ceph::signedspan replica_mnow;  // replica's clock when lease was received
+    ceph::signedspan lease_interval; // lease interval in the lease from osd.0
+    ceph::signedspan primary_mnow_at_ping;     // osd.0's clock for hb ping
+    ceph::signedspan primary_mnow_at_activate; // osd.0's clock for activate
+    ceph::signedspan prior_readable_until_ub; // osd.1's prior_readable_until_ub
+  };
+
+  LeaseScenario run_primary_restart_lease_scenario(bool ping_after_restart)
+  {
+    using namespace std::chrono_literals;
+    LeaseScenario s;
+    s.primary_mnow_at_ping = 1s;
+    s.primary_mnow_at_activate = 5s;
+    const ceph::signedspan uptime = 3600s;
+    s.replica_mnow = uptime + 60s;
+
+    create_rep_pool(3);
+    test_create_peering_state();
+    for (int osd : up_acting) {
+      get_listener(osd)->mnow = uptime;
+    }
+    test_init();
+    test_event_initialize();
+    // The replicas have heartbeat stamps for the original osd.0. As their
+    // clocks all started together the clock delta is zero
+    test_hb_ping(1, 0, uptime);
+    test_hb_ping(2, 0, uptime);
+    test_peering();
+    EXPECT_TRUE(get_ps(0)->is_primary());
+    EXPECT_TRUE(get_ps(0)->is_active());
+    EXPECT_TRUE(get_ps(1)->is_active());
+    EXPECT_TRUE(get_ps(2)->is_active());
+
+    // osd.0 goes down, osd.1 becomes primary. The OSDs that stay up
+    // keep running
+    rep_osd_down(0);
+    test_peering();
+    EXPECT_TRUE(get_ps(1)->is_primary());
+    EXPECT_TRUE(get_ps(1)->is_active());
+    for (int osd : up_acting) {
+      get_listener(osd)->mnow = s.replica_mnow;
+    }
+
+    // osd.0 restarts, so its clock starts again from zero
+    rep_osd_restart_as_primary(0);
+    get_listener(0)->mnow = s.primary_mnow_at_ping;
+    test_init(0);
+    test_event_initialize(0);
+    if (ping_after_restart) {
+      test_hb_ping(1, 0, s.primary_mnow_at_ping);
+      test_hb_ping(2, 0, s.primary_mnow_at_ping);
+    }
+    // Activate the PG, osd.0 sends its lease to the replicas
+    get_listener(0)->mnow = s.primary_mnow_at_activate;
+    test_peering();
+    EXPECT_TRUE(get_ps(0)->is_primary());
+    EXPECT_TRUE(get_ps(0)->is_active());
+    EXPECT_FALSE(get_ps(1)->is_primary());
+    EXPECT_TRUE(get_ps(1)->is_active());
+    EXPECT_FALSE(get_ps(2)->is_primary());
+    EXPECT_TRUE(get_ps(2)->is_active());
+    s.lease_interval = get_ps(0)->get_lease().interval;
+    EXPECT_GT(s.lease_interval, ceph::signedspan::zero());
+
+    // osd.0 goes down again, osd.1 starts a new interval as primary
+    rep_osd_down(0);
+    test_event_advance_map();
+    s.prior_readable_until_ub = get_ps(1)->get_prior_readable_until_ub();
+    return s;
+  }
+
+  // Scenario for read lease tests - restart of a replica of a 3 OSD
+  // replicated PG, when the primary has been running for a long time
+  //
+  // osd.0, osd.1 and osd.2 have been up for an hour and have heartbeat stamps
+  // for each other. osd.1 goes down, and an hour later it is restarted, so
+  // its monotonic clock is now far behind that of the primary. osd.1 becomes
+  // a replica again. osd.0 sends a lease to osd.1. osd.1 must not compute an
+  // inflated readable_until that exceeds readable_until_ub even if osd.0 had
+  // old stamps for osd.1.
+  struct ReplicaLeaseScenario {
+    ceph::signedspan replica_mnow;
+    ceph::signedspan lease_interval;
+    ceph::signedspan readable_until;
+    ceph::signedspan prior_readable_until_ub;
+  };
+
+  ReplicaLeaseScenario run_replica_restart_lease_scenario()
+  {
+    using namespace std::chrono_literals;
+    ReplicaLeaseScenario s;
+    const ceph::signedspan uptime = 3600s;
+    const ceph::signedspan primary_mnow = uptime + 60s;
+    s.replica_mnow = 1s;
+
+    create_rep_pool(3);
+    test_create_peering_state();
+    for (int osd : up_acting) {
+      get_listener(osd)->mnow = uptime;
+    }
+    test_init();
+    test_event_initialize();
+    // Exchanging heartbeat pings so all OSDs have stamps for each other
+    test_hb_ping(1, 0, uptime);
+    test_hb_ping(2, 0, uptime);
+    test_peering();
+    EXPECT_TRUE(get_ps(0)->is_primary());
+    EXPECT_TRUE(get_ps(0)->is_active());
+    EXPECT_TRUE(get_ps(1)->is_active());
+    EXPECT_TRUE(get_ps(2)->is_active());
+
+    // osd.1 (replica) goes down while primary osd.0 stays up
+    rep_osd_down(1);
+    test_peering();
+    EXPECT_TRUE(get_ps(0)->is_primary());
+    EXPECT_TRUE(get_ps(0)->is_active());
+    get_listener(0)->mnow = primary_mnow;
+    get_listener(2)->mnow = primary_mnow;
+
+    // osd.1 restarts as replica with clock reset to 1s
+    rep_osd_restart_as_replica(1);
+    get_listener(1)->mnow = s.replica_mnow;
+    test_init(1);
+    test_event_initialize(1);
+
+    // Primary osd.0 pings restarted replica osd.1
+    test_hb_ping(1, 0, primary_mnow);
+
+    test_peering();
+    EXPECT_TRUE(get_ps(0)->is_primary());
+    EXPECT_TRUE(get_ps(0)->is_active());
+    EXPECT_FALSE(get_ps(1)->is_primary());
+    EXPECT_TRUE(get_ps(1)->is_active());
+
+    s.lease_interval = get_ps(0)->get_lease().interval;
+    s.readable_until = get_ps(1)->get_readable_until();
+
+    // Take primary down to inspect prior_readable_until_ub on osd.1
+    rep_osd_down(0);
+    test_event_advance_map();
+    s.prior_readable_until_ub = get_ps(1)->get_prior_readable_until_ub();
+    return s;
+  }
+
+  // ============================================================================
   // Helpers for upmap and upmap_primary
   // ============================================================================
 
@@ -1401,6 +1668,29 @@ protected:
       std::nullopt, object_stat_collection_t());
   }
 
+  // Helper - mark an OSD dead as of the next epoch, optionally also taking
+  // it down+out and removing it from the up/acting set of a replicated pool
+  void rep_osd_dead(int osd, bool also_down)
+  {
+    dout(0) << "= osd." << osd << " dead" << (also_down ? "+down+out" : "")
+            << " =" << dendl;
+    OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+    osd_xinfo_t xi;
+    xi.features = CEPH_FEATURES_ALL;
+    xi.dead_epoch = pending_inc.epoch;
+    pending_inc.new_xinfo[osd] = xi;
+    if (also_down) {
+      pending_inc.pending_osd_state_set(osd, CEPH_OSD_UP); // XORed
+      pending_inc.new_weight[osd] = CEPH_OSD_OUT;
+      std::erase(up, osd);
+      std::erase(acting, osd);
+      std::erase(up_acting, osd);
+      up_primary = up[0];
+      acting_primary = acting[0];
+    }
+    apply_incremental(pending_inc);
+  }
+
   // ============================================================================
   // GTest - Setup and Teardown
   // ============================================================================
@@ -1468,6 +1758,115 @@ TEST_F(PeeringStateTest, InitFromDisk) {
   // Verify
   EXPECT_EQ(get_ps(acting[0])->get_info().pgid,
             spg_t(pg_t(0, pool_id), shard_id_t(0)));
+}
+
+// A new OSD created from a survivor's history must keep the prior
+// interval's read lease bound, otherwise merging its history back into
+// the survivor wipes the survivor's bound and PG_STATE_WAIT is skipped.
+// https://tracker.ceph.com/issues/84827
+TEST_F(PeeringStateTest, InitPreservesPriorReadableUntilUb) {
+  dout(0) << "== InitPreservesPriorReadableUntilUb ==" << dendl;
+  const auto pruub = ceph::make_timespan(16);
+
+  pg_history_t survivor_history;
+  survivor_history.same_interval_since = osdmap->get_epoch();
+  survivor_history.epoch_pool_created = osdmap->get_epoch();
+  survivor_history.epoch_created = osdmap->get_epoch();
+  survivor_history.last_interval_started = 2;
+  survivor_history.prior_readable_until_ub = pruub;
+
+  test_create_peering_state(acting[0]);
+  PastIntervals past_intervals;
+  ObjectStore::Transaction t;
+  get_ps(acting[0])->init(
+    0, up, up_primary, acting, acting_primary,
+    survivor_history, past_intervals, t);
+
+  auto mnow = get_listener(acting[0])->get_mnow();
+  EXPECT_EQ(get_ps(acting[0])->get_prior_readable_until_ub(), mnow + pruub);
+  EXPECT_EQ(get_ps(acting[0])->get_info().history.prior_readable_until_ub,
+            pruub);
+
+  // The survivor must not have its bound wiped by the new OSD's history
+  pg_history_t merged = survivor_history;
+  merged.merge(get_ps(acting[0])->get_info().history);
+  EXPECT_EQ(merged.prior_readable_until_ub, pruub);
+}
+
+// Same as above, but for a PG loaded from disk: the persisted history's
+// prior read lease bound must survive the first interval change.
+// https://tracker.ceph.com/issues/84827
+TEST_F(PeeringStateTest, InitFromDiskPreservesPriorReadableUntilUb) {
+  dout(0) << "== InitFromDiskPreservesPriorReadableUntilUb ==" << dendl;
+  const auto pruub = ceph::make_timespan(16);
+
+  test_create_peering_state(acting[0]);
+  pg_info_t info;
+  info.pgid = spg_t(pg_t(0, pool_id), shard_id_t(0));
+  info.history.same_interval_since = osdmap->get_epoch() - 1;
+  info.history.epoch_pool_created = osdmap->get_epoch();
+  info.history.epoch_created = osdmap->get_epoch();
+  info.history.last_interval_started = 2;
+  info.history.prior_readable_until_ub = pruub;
+  PastIntervals past_intervals;
+  get_ps(acting[0])->init_from_disk_state(
+    std::move(info),
+    std::move(past_intervals),
+    [](PGLog &log) { return 0; });
+
+  auto mnow = get_listener(acting[0])->get_mnow();
+  EXPECT_EQ(get_ps(acting[0])->get_prior_readable_until_ub(), mnow + pruub);
+
+  // The first interval change must not wipe the restored bound
+  test_event_initialize(acting[0]);
+  test_event_advance_map(acting[0]);
+  EXPECT_TRUE(get_listener(acting[0])->new_interval_called);
+  EXPECT_EQ(get_ps(acting[0])->get_prior_readable_until_ub(), mnow + pruub);
+  EXPECT_EQ(get_ps(acting[0])->get_info().history.prior_readable_until_ub,
+            pruub);
+}
+
+// The lease bound of the interval a PG was active in is RAM only, so a PG
+// loaded from disk that has previously been active must assume a prior
+// primary may still hold a lease; a PG that was never active need not.
+// https://tracker.ceph.com/issues/84828
+TEST_F(PeeringStateTest, InitFromDiskAssumesPriorLeaseIfPreviouslyActive) {
+  dout(0) << "== InitFromDiskAssumesPriorLeaseIfPreviouslyActive ==" << dendl;
+
+  for (bool was_active : {false, true}) {
+    int osd = acting[was_active ? 1 : 0];
+    test_create_peering_state(osd);
+    pg_info_t info;
+    info.pgid = spg_t(pg_t(0, pool_id), shard_id_t(0));
+    info.history.same_interval_since = osdmap->get_epoch() - 1;
+    info.history.epoch_pool_created = osdmap->get_epoch();
+    info.history.epoch_created = osdmap->get_epoch();
+    if (was_active) {
+      // prior_readable_until_ub is left at zero, as persisted while active
+      info.history.last_interval_started = 2;
+    }
+    PastIntervals past_intervals;
+    get_ps(osd)->init_from_disk_state(
+      std::move(info),
+      std::move(past_intervals),
+      [](PGLog &log) { return 0; });
+
+    auto mnow = get_listener(osd)->get_mnow();
+    auto interval =
+      get_ps(osd)->get_pgpool().get_readable_interval(g_ceph_context->_conf);
+    ASSERT_GT(interval, ceph::timespan::zero());
+    ceph::signedspan expected = was_active ?
+      mnow + std::chrono::duration_cast<ceph::signedspan>(interval) :
+      ceph::signedspan::zero();
+    EXPECT_EQ(get_ps(osd)->get_prior_readable_until_ub(), expected);
+
+    // The first interval change must not wipe the bound
+    test_event_initialize(osd);
+    test_event_advance_map(osd);
+    EXPECT_EQ(get_ps(osd)->get_prior_readable_until_ub(), expected);
+    EXPECT_EQ(get_ps(osd)->get_info().history.prior_readable_until_ub,
+              was_active ? interval : ceph::timespan::zero());
+  }
 }
 
 // ============================================================================
@@ -2626,6 +3025,66 @@ TEST_F(PeeringStateTest, Issue73891) {
   osd_up(1, 1);
   test_peering();
   verify_logs(); // Without fix will fail
+}
+
+// Multi-OSD test of peering for fix for https://tracker.ceph.com/issues/84829
+// Scenario: replicated pool [0,1,2] is active, so the replicas hold a lease
+// bound from osd.0.  osd.0 goes down and dead, osd.1 becomes primary and runs
+// GetInfo.  Pruning the dead osd.0 from prior_readable_down_osds must not
+// clear prior_readable_until_ub until we activate - another prior OSD that
+// has not replied yet could still turn out to be down but not dead.
+TEST_F(PeeringStateTest, Issue84829DeadOsdAtGetInfo) {
+  dout(0) << "== Issue84829DeadOsdAtGetInfo ==" << dendl;
+  create_rep_pool();
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+  verify_all_active_clean();
+
+  // osd.0 is down and dead, osd.1 is the new primary, start peering but
+  // don't let any peering messages be delivered
+  rep_osd_dead(0, true);
+  test_event_advance_map();
+  test_event_activate_map();
+  EXPECT_NE(get_ps(1)->get_prior_readable_until_ub(), ceph::signedspan::zero());
+
+  // Finish peering, the bound is cleared on activation as no prior OSD is
+  // down, so there is nothing to wait for
+  test_peering();
+  EXPECT_TRUE(get_ps(1)->is_active());
+  EXPECT_EQ(get_ps(1)->get_prior_readable_until_ub(), ceph::signedspan::zero());
+  EXPECT_FALSE(get_ps(1)->state_test(PG_STATE_WAIT));
+}
+
+// As above, but osd.0 only becomes dead in a map that arrives while osd.1 is
+// still in GetInfo
+TEST_F(PeeringStateTest, Issue84829DeadOsdAtAdvMapInPeering) {
+  dout(0) << "== Issue84829DeadOsdAtAdvMapInPeering ==" << dendl;
+  create_rep_pool();
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+  verify_all_active_clean();
+
+  // osd.0 is down but not dead, osd.1 is the new primary, start peering but
+  // don't let any peering messages be delivered
+  rep_osd_down(0);
+  test_event_advance_map();
+  test_event_activate_map();
+  EXPECT_NE(get_ps(1)->get_prior_readable_until_ub(), ceph::signedspan::zero());
+
+  // osd.0 becomes dead while osd.1 is still waiting for replies
+  rep_osd_dead(0, false);
+  test_event_advance_map();
+  EXPECT_NE(get_ps(1)->get_prior_readable_until_ub(), ceph::signedspan::zero());
+
+  // Finish peering, the bound is cleared on activation
+  test_peering();
+  EXPECT_TRUE(get_ps(1)->is_active());
+  EXPECT_EQ(get_ps(1)->get_prior_readable_until_ub(), ceph::signedspan::zero());
+  EXPECT_FALSE(get_ps(1)->state_test(PG_STATE_WAIT));
 }
 
 // Multi-OSD test of peering for fix for https://tracker.ceph.com/issues/74218
@@ -4010,6 +4469,77 @@ TEST_F(PeeringStateTest, RebuildSpanPauseSharesWithReplicasImmediately) {
     EXPECT_EQ(h.last_rebuild_active_start, onset)
         << "osd." << osd << " must inherit the true onset, not a fresh one";
   }
+}
+
+// ============================================================================
+// Tests of read leases and HeartbeatStamps when the primary is restarted
+// ============================================================================
+
+// A replica has HeartbeatStamps for the primary that were recorded before the
+// primary restarted. The primary's monotonic clock restarted from zero, so
+// the recorded delta between the clocks is meaningless. When the new
+// incarnation of the primary activates the PG before sending any heartbeat
+// ping the replica must not use the stale delta to convert the primary's
+// lease to its own clock. The primary's readable_until_ub would be converted
+// to a time in the past, and the replica would not report the lease it had
+// granted when it started a new interval, so a new primary could start
+// serving reads before the old primary's lease had expired.
+TEST_F(PeeringStateTest, ReadLeaseStaleHeartbeatStampsAfterPrimaryRestart) {
+  dout(0) << "== ReadLeaseStaleHeartbeatStampsAfterPrimaryRestart ==" << dendl;
+  auto s = run_primary_restart_lease_scenario(false);
+  // With no valid clock delta the replica falls back to assuming the lease
+  // runs for a full interval from its own clock
+  EXPECT_GT(s.prior_readable_until_ub, s.replica_mnow);
+  EXPECT_EQ(s.prior_readable_until_ub, s.replica_mnow + s.lease_interval);
+}
+
+// If the replica has received a heartbeat ping from the new incarnation of
+// the primary then its HeartbeatStamps are valid and must be used to convert
+// the primary's lease to the replica's clock
+TEST_F(PeeringStateTest, ReadLeaseHeartbeatStampsAfterPrimaryRestart) {
+  dout(0) << "== ReadLeaseHeartbeatStampsAfterPrimaryRestart ==" << dendl;
+  auto s = run_primary_restart_lease_scenario(true);
+  // The ping gave a lower bound on (primary clock - replica clock)
+  ceph::signedspan delta_lb = s.primary_mnow_at_ping - s.replica_mnow;
+  // The lease was sent with the primary's clock later than the ping
+  ceph::signedspan lease_ub = s.primary_mnow_at_activate + s.lease_interval;
+  EXPECT_EQ(s.prior_readable_until_ub, lease_ub - delta_lb);
+  EXPECT_GT(s.prior_readable_until_ub, s.replica_mnow);
+}
+
+// A primary has HeartbeatStamps for a replica that were recorded before the
+// replica restarted. The replica's monotonic clock restarted from zero. When
+// the primary sends a heartbeat ping to the restarted replica, it must not
+// send a stale delta_ub (and the replica must reject inverted bounds).
+// The replica must not inflate readable_until past readable_until_ub.
+TEST_F(PeeringStateTest, ReadLeaseStaleHeartbeatStampsAfterReplicaRestart) {
+  dout(0) << "== ReadLeaseStaleHeartbeatStampsAfterReplicaRestart ==" << dendl;
+  auto s = run_replica_restart_lease_scenario();
+  EXPECT_LE(s.readable_until, s.prior_readable_until_ub);
+  EXPECT_LE(s.readable_until, s.replica_mnow + s.lease_interval);
+  EXPECT_EQ(s.prior_readable_until_ub, s.replica_mnow + s.lease_interval);
+}
+
+// When got_ping receives inverted bounds (delta_ub < peer_clock_delta_lb),
+// it discards the invalid delta_ub.
+TEST_F(PeeringStateTest, HeartbeatStampsRejectInvertedBounds) {
+  dout(0) << "== HeartbeatStampsRejectInvertedBounds ==" << dendl;
+  using namespace std::chrono_literals;
+  create_rep_pool(3);
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+
+  auto stamps = get_listener(1)->get_hb_stamps(0);
+  ceph::signedspan sender_delta_ub;
+  // Send ping with delta_ub = 0s, but peer_send_stamp = 1000s and now = 1s,
+  // so lb = 999s > delta_ub (0s).
+  stamps->got_ping(1, 1s, 1000s, 0s, &sender_delta_ub);
+
+  std::optional<ceph::signedspan> lb, ub;
+  stamps->get_peer_clock_delta(1, &lb, &ub);
+  EXPECT_EQ(lb, 999s);
+  EXPECT_EQ(ub, std::nullopt);
 }
 
 // ============================================================================
