@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 #include <gtest/gtest-spi.h>
+#include <algorithm>
 #include <cstring>
 #include "test/osd/ECPeeringTestFixture.h"
 #include "osd/osd_perf_counters.h"
@@ -4424,6 +4425,45 @@ TEST_P(TestECFailoverWithPeering, ExtentCacheGrowthHoleErasedByLineDeath) {
   std::string expected_y(sw, 'b');
   expected_y.replace(stripe_unit, y_data.size(), y_data);
   verify_object("Y", expected_y, 0, sw);
+}
+
+/**
+ * Recreate for https://tracker.ceph.com/issues/84325
+ *
+ * PrimaryLogPG::eval_repop() needs versions to commit in order. A log-only
+ * entry is submitted while a write waits for its read, then an attribute is
+ * written, which shard 1 can skip. Shard 1 is slow to reply.
+ */
+TEST_P(TestECFailoverWithPeering, LogOnlyEntryCommitsBeforeLaterWrite) {
+  const uint64_t sw = get_stripe_width();
+  const int primary = get_primary_shard_from_osdmap();
+  const int slow_shard = 1;
+
+  // The shrinking truncate drops the object from the extent cache, so that
+  // the next write has to read.
+  create_and_write_verify("obj", std::string(2 * sw, 'a'));
+  ASSERT_EQ(0, truncate_and_write("obj", 2 * sw, sw, {}));
+
+  const eversion_t head = get_peering_state(primary)->get_info().last_update;
+  commit_order.clear();
+  suspend_osd(primary);
+  event_loop->suspend_from_to_osd(slow_shard, primary);
+
+  // Reads only chunk 0, from the primary.
+  ASSERT_EQ(-EINPROGRESS, write("obj", stripe_unit,
+                                std::string(sw - stripe_unit, 'b'), sw));
+  ASSERT_EQ(head, get_peering_state(primary)->get_info().last_update)
+    << "The write should be waiting for its read";
+  log_error_entry("nonexistent");
+  ASSERT_EQ(-EINPROGRESS, write_attribute("obj", "attr", "value", false));
+
+  unsuspend_osd(primary);
+  event_loop->run_until_idle();
+  event_loop->unsuspend_from_to_osd(slow_shard, primary);
+  event_loop->run_until_idle();
+
+  EXPECT_EQ(3u, commit_order.size());
+  EXPECT_TRUE(std::ranges::is_sorted(commit_order)) << commit_order;
 }
 
 // ---------------------------------------------------------------------------
