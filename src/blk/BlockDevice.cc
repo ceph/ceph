@@ -127,13 +127,13 @@ BlockDevice::device_type_from_name(const std::string& blk_dev_name)
 
 BlockDevice* BlockDevice::create_with_type(block_device_t device_type,
   CephContext* cct, const std::string& path, aio_callback_t cb,
-  void *cbpriv, aio_callback_t d_cb, void *d_cbpriv, const char* dev_name)
+  void *cbpriv, const char* dev_name)
 {
 
   switch (device_type) {
 #if defined(HAVE_LIBAIO) || defined(HAVE_POSIXAIO)
   case block_device_t::aio:
-    return new KernelDevice(cct, cb, cbpriv, d_cb, d_cbpriv, dev_name);
+    return new KernelDevice(cct, cb, cbpriv, dev_name);
 #endif
 #if defined(HAVE_SPDK)
   case block_device_t::spdk:
@@ -147,7 +147,7 @@ BlockDevice* BlockDevice::create_with_type(block_device_t device_type,
 
 BlockDevice *BlockDevice::create(
     CephContext* cct, const string& path, aio_callback_t cb,
-    void *cbpriv, aio_callback_t d_cb, void *d_cbpriv, const char* dev_name)
+    void *cbpriv, const char* dev_name)
 {
   const string blk_dev_name = cct->_conf.get_val<string>("bdev_type");
   block_device_t device_type = block_device_t::unknown;
@@ -156,7 +156,7 @@ BlockDevice *BlockDevice::create(
   } else {
     device_type = device_type_from_name(blk_dev_name);
   }
-  return create_with_type(device_type, cct, path, cb, cbpriv, d_cb, d_cbpriv, dev_name);
+  return create_with_type(device_type, cct, path, cb, cbpriv, dev_name);
 }
 
 bool BlockDevice::is_valid_io(uint64_t off, uint64_t len) const {
@@ -207,27 +207,6 @@ void BlockDevice::collect_alerts(osd_alert_list_t& alerts, const std::string& de
       ss << "observed stalled read indications in "
         << device_name << " device";
       alerts.emplace(device_name + "_DEVICE_STALLED_READ_ALERT", ss.str());
-    }
-  }
-  if (support_discard && cct->_conf->bdev_enable_discard) {
-    size_t current_discarded_bytes = discard_queue_bytes.load();
-    uint64_t current_discard_queue_items = discard_queue_length.load();
-
-    size_t discard_bytes_warn_threshold = static_cast<size_t>(0.8 * cct->_conf->bdev_discard_max_bytes);
-    uint64_t discard_items_warn_threshold =
-      static_cast<uint64_t>(0.8 * cct->_conf->bdev_async_discard_max_pending);
-
-    bool discard_queue_overload =
-      (current_discarded_bytes >= discard_bytes_warn_threshold) ||
-      (cct->_conf->bdev_async_discard_max_pending > 0 &&
-       current_discard_queue_items >= discard_items_warn_threshold);
-
-    if (discard_queue_overload) {
-      std::ostringstream ss;
-      ss << "Slow discard on " << device_name
-         << ", queue: " << current_discard_queue_items
-	 << " items " << byte_u_t(current_discarded_bytes);
-      alerts.emplace(device_name + "_DEVICE_DISCARD_QUEUE", ss.str());
     }
   }
 }

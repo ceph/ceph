@@ -23,6 +23,7 @@
 #include "include/hash.h"
 
 class Allocator;
+class Discarder;
 
 enum {
   l_bluefs_first = 732600,
@@ -661,6 +662,7 @@ private:
    *  BDEV_SLOW db.slow/ - a big, slow device, to spill over to as BDEV_DB fills
    */
   std::vector<BlockDevice*> bdev;                  ///< block devices we can use
+  std::vector<Discarder*> discarder;               ///< discard queue for each bdev
   std::vector<IOContext*> ioc;                     ///< IOContexts for bdevs
   std::vector<Allocator*> alloc;                   ///< allocators for bdevs
   std::vector<uint64_t> alloc_size;                ///< alloc size for each device
