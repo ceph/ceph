@@ -276,6 +276,7 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
                                 ingress_placement: Optional[str] = None,
                                 networks: Optional[List[str]] = None,
                                 clients_per_pool: Optional[int] = None,
+                                haproxy_health_check_interval: Optional[str] = None,
                                 inbuf: Optional[str] = None,
                                 ) -> None:
         """Create an NFS Cluster"""
@@ -324,7 +325,8 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
                                            rdma_port=rdma_port,
                                            ingress_placement=ingress_placement,
                                            networks=networks,
-                                           clients_per_pool=clients_per_pool)
+                                           clients_per_pool=clients_per_pool,
+                                           haproxy_health_check_interval=haproxy_health_check_interval)
 
     @NFSCLICommand('nfs cluster rm', perm='rw')
     @object_format.EmptyResponder()
@@ -411,7 +413,8 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
                        enable_nfsv3: bool = False,
                        ingress_placement: Optional[Union[str, Dict]] = None,
                        networks: Optional[Union[str, List[str]]] = None,
-                       clients_per_pool: Optional[int] = None) -> None:
+                       clients_per_pool: Optional[int] = None,
+                       haproxy_health_check_interval: Optional[str] = None) -> None:
         """Python API for creating an NFS cluster (no CLI EmptyResponder wrapper).
 
         All placement/address/network parameters accept either their native JSON
@@ -435,6 +438,7 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
             ingress_placement=_normalize_placement(ingress_placement),
             networks=_normalize_networks(networks),
             clients_per_pool=clients_per_pool,
+            haproxy_health_check_interval=haproxy_health_check_interval,
         )
 
     def cluster_update(self,
