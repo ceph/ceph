@@ -1009,8 +1009,9 @@ options:
   level: advanced
   desc: Allow OSD daemon to send an aggregated slow ops to the cluster log
   fmt_desc: If set to ``true``, the OSD daemon will send slow ops information in
-    an aggregated format to the cluster log; otherwise, it sends every slow op to the
-    cluster log.
+    an aggregated format to the cluster log; otherwise, it sends one line for each
+    slow op to the cluster log, at most ``osd_op_log_threshold`` lines at a time.
+    Each op's line repeats after twice the interval of the one before.
   default: true
   with_legacy: true
 - name: osd_op_num_threads_per_shard
