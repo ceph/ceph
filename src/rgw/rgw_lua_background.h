@@ -8,18 +8,247 @@
 #include <unordered_map>
 #include <variant>
 #include <shared_mutex>
+#include <mutex>
+#include <atomic>
 #include <boost/lockfree/queue.hpp>
 #include "rgw_lua_utils.h"
 #include "rgw_realm_reloader.h"
+#include "rgw_sal.h"
+#include <tbb/concurrent_unordered_map.h>
+#include <tbb/spin_rw_mutex.h>
 
 namespace rgw::lua {
 
 //Interval between each execution of the script is set to 5 seconds
 constexpr const int INIT_EXECUTE_INTERVAL = 5;
 
-//Writeable meta table named RGW with mutex protection
 using BackgroundMapValue = std::variant<std::string, long long int, double, bool>;
-using BackgroundMap  = std::unordered_map<std::string, BackgroundMapValue>;
+
+//Writeable meta table named RGW
+class BackgroundMap {
+
+  struct backgroundMapEntry {
+    mutable tbb::spin_rw_mutex mtx;
+    BackgroundMapValue value{};
+    bool alive = false;
+    bool erased = false;
+    std::uint64_t erased_gen = 0;
+  };
+
+  struct KeyHash {
+    using transparent_key_equal = std::equal_to<>;
+    std::size_t operator()(std::string_view key) const {
+      return std::hash<std::string_view>{}(key);
+    }
+  };
+
+  tbb::concurrent_unordered_map<std::string, backgroundMapEntry, KeyHash> map_;
+  alignas(64) mutable tbb::spin_rw_mutex purge_mtx_;
+  alignas(64) std::atomic<std::size_t> live_{0};
+  alignas(64) std::atomic<std::size_t> dead_{0};
+  std::atomic<std::uint64_t> gen_{0};
+
+  void kill(backgroundMapEntry& e) {
+    if (e.alive) {
+      e.alive = false;
+      e.erased = true;
+      e.erased_gen = gen_.load();
+      live_.fetch_sub(1, std::memory_order_relaxed);
+      dead_.fetch_add(1, std::memory_order_relaxed);
+    }
+    e.value = BackgroundMapValue{};
+  }
+
+public:
+  // Write to one element
+  class accessor {
+    std::shared_lock<tbb::spin_rw_mutex> purge_lock_;
+    tbb::spin_rw_mutex::scoped_lock lock_;
+    backgroundMapEntry* entry_ = nullptr;
+    friend class BackgroundMap;
+
+  public:
+    BackgroundMapValue& operator*() const { return entry_->value; }
+    BackgroundMapValue* operator->() const { return &entry_->value; }
+    void release() {
+      if (entry_) {
+        lock_.release();
+        entry_ = nullptr;
+      }
+      if (purge_lock_.owns_lock()) {
+        purge_lock_.unlock();
+      }
+    }
+  };
+
+  // Read from one element
+  class const_accessor {
+    std::shared_lock<tbb::spin_rw_mutex> purge_lock_;
+    tbb::spin_rw_mutex::scoped_lock lock_;
+    const backgroundMapEntry* entry_ = nullptr;
+    friend class BackgroundMap;
+  public:
+    const BackgroundMapValue& operator*() const { return entry_->value; }
+    const BackgroundMapValue* operator->() const { return &entry_->value; }
+    void release() {
+      if (entry_) {
+        lock_.release();
+        entry_ = nullptr;
+      }
+      if (purge_lock_.owns_lock()) {
+        purge_lock_.unlock();
+      }
+    }
+  };
+
+  bool insert(accessor& a, std::string_view key) {
+    std::shared_lock l(purge_mtx_);
+    auto it = map_.emplace(std::piecewise_construct,
+      std::forward_as_tuple(key), std::forward_as_tuple()).first;
+    a.lock_.acquire(it->second.mtx, true);
+    a.purge_lock_ = std::move(l);
+    a.entry_ = &it->second;
+    bool fresh = !it->second.alive;
+    if (fresh) {
+      it->second.alive = true;
+      live_.fetch_add(1, std::memory_order_relaxed);
+      if (it->second.erased) {
+        it->second.erased = false;
+        dead_.fetch_sub(1, std::memory_order_relaxed);
+      }
+    }
+    return fresh;
+  }
+
+  bool insert_or_assign(std::string_view key, BackgroundMapValue value) {
+    accessor a;
+    const bool fresh = insert(a, key);
+    *a = std::move(value);
+    return fresh;
+  }
+
+  bool find(accessor& a, std::string_view key) {
+    std::shared_lock l(purge_mtx_);
+    auto it = map_.find(key);
+    if (it == map_.end()) {
+      return false;
+    }
+    a.lock_.acquire(it->second.mtx, true);
+    if (!it->second.alive) {
+      a.lock_.release();
+      return false;
+    }
+    a.purge_lock_ = std::move(l);
+    a.entry_ = &it->second;
+    return true;
+  }
+
+  bool find(const_accessor& a, std::string_view key) const {
+    std::shared_lock l(purge_mtx_);
+    auto it = map_.find(key);
+    if (it == map_.end()) {
+      return false;
+    }
+    a.lock_.acquire(it->second.mtx, false);
+    if (!it->second.alive) {
+      a.lock_.release();
+      return false;
+    }
+    a.purge_lock_ = std::move(l);
+    a.entry_ = &it->second;
+    return true;
+  }
+
+  bool erase(std::string_view key) {
+    std::shared_lock pl(purge_mtx_);
+    auto it = map_.find(key);
+    if (it == map_.end()) {
+      return false;
+    }
+    tbb::spin_rw_mutex::scoped_lock l(it->second.mtx, true);
+    const bool was = it->second.alive;
+    kill(it->second);
+    return was;
+  }
+
+  // Erase the element held by the accessor and release its lock
+  void erase(accessor& a) {
+    if (!a.entry_) {
+      return;
+    }
+    kill(*a.entry_);
+    a.release();
+  }
+
+  std::size_t size() const {
+    return live_.load(std::memory_order_relaxed);
+  }
+
+  bool empty() const {
+    return size() == 0;
+  }
+
+  std::size_t dead() const {
+    return dead_.load(std::memory_order_relaxed);
+  }
+
+  std::size_t capacity_used() const {
+    std::shared_lock l(purge_mtx_);
+    return map_.size();
+  }
+
+  std::size_t purge(std::size_t min_dead = 1024) {
+    const auto gen = ++gen_;
+    const auto dead = dead_.load(std::memory_order_relaxed);
+    if (dead <= min_dead || dead <= size()) {
+      return 0;
+    }
+    std::unique_lock l(purge_mtx_);
+    std::size_t removed = 0;
+    for (auto it = map_.begin(); it != map_.end();) {
+      const auto& e = it->second;
+      if (e.erased && e.erased_gen + 2 <= gen) {
+        it = map_.unsafe_erase(it);
+        ++removed;
+      } else {
+        ++it;
+      }
+    }
+    dead_.fetch_sub(removed, std::memory_order_relaxed);
+    return removed;
+  }
+
+  bool next(const std::string* prev, std::string& key, BackgroundMapValue& value) const {
+    std::shared_lock pl(purge_mtx_);
+    auto it = map_.begin();
+    if (prev) {
+      it = map_.find(*prev);
+      if (it == map_.end()) {
+        return false;
+      }
+      ++it;
+    }
+    for (; it != map_.end(); ++it) {
+      tbb::spin_rw_mutex::scoped_lock l(it->second.mtx, false);
+      if (it->second.alive) {
+        key = it->first;
+        value = it->second.value;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  template <typename F> void for_each(F&& f) {
+    std::shared_lock pl(purge_mtx_);
+    for (auto& kv : map_) {
+      tbb::spin_rw_mutex::scoped_lock l(kv.second.mtx, true);
+      if (kv.second.alive) {
+        f(kv.first, kv.second.value);
+      }
+    }
+  }
+};
 
 struct RGWTable : EmptyMetaTable {
 
@@ -31,36 +260,37 @@ struct RGWTable : EmptyMetaTable {
   static int IndexClosure(lua_State* L) {
     std::ignore = table_name_upvalue(L);
     const auto map = reinterpret_cast<BackgroundMap*>(lua_touserdata(L, lua_upvalueindex(SECOND_UPVAL)));
-    auto& mtx = *reinterpret_cast<std::mutex*>(lua_touserdata(L, lua_upvalueindex(THIRD_UPVAL)));
     const auto index = lua_checkstring_view(L, 2);
     const auto is_increment = boost::iequals(index, INCREMENT);
 
     // Lua table fields are matched case-insensitively:
     if (is_increment || boost::iequals(index, DECREMENT)) {
       lua_pushlightuserdata(L, map);
-      lua_pushlightuserdata(L, &mtx);
       lua_pushboolean(L, !is_increment /*decrement*/);
-      lua_pushcclosure(L, increment_by, THREE_UPVALS);
+      lua_pushcclosure(L, increment_by, TWO_UPVALS);
       return ONE_RETURNVAL;
     }
 
-    std::lock_guard l(mtx);
-
-    const auto it = find_string_map_entry(*map, index);
-    if (it == map->end()) {
+    BackgroundMapValue value;
+    bool found;
+    {
+      BackgroundMap::const_accessor accessor;
+      found = map->find(accessor, index);
+      if (found) {
+        value = *accessor;
+      }
+    }
+    if (!found) {
       lua_pushnil(L);
       return ONE_RETURNVAL;
     }
 
-    push_lua_value(L, it->second);
+    std::visit([L](auto&& value) { push_lua_value(L, value); }, value);
     return ONE_RETURNVAL;
   }
 
   static int LenClosure(lua_State* L) {
     const auto map = reinterpret_cast<BackgroundMap*>(lua_touserdata(L, lua_upvalueindex(FIRST_UPVAL)));
-    auto& mtx = *reinterpret_cast<std::mutex*>(lua_touserdata(L, lua_upvalueindex(SECOND_UPVAL)));
-
-    std::lock_guard l(mtx);
 
     lua_pushinteger(L, map->size());
 
@@ -68,9 +298,8 @@ struct RGWTable : EmptyMetaTable {
   }
 
   static int NewIndexClosure(lua_State* L) {
-    const auto name = table_name_upvalue(L);
+    std::ignore = table_name_upvalue(L);
     const auto map = reinterpret_cast<BackgroundMap*>(lua_touserdata(L, lua_upvalueindex(SECOND_UPVAL)));
-    auto& mtx = *reinterpret_cast<std::mutex*>(lua_touserdata(L, lua_upvalueindex(THIRD_UPVAL)));
     const auto index = lua_checkstring_view(L, 2);
     
     // Lua table fields are matched case-insensitively:
@@ -79,13 +308,8 @@ struct RGWTable : EmptyMetaTable {
     }
 
     if (lua_isnil(L, 3)) {
-      std::unique_lock l(mtx);
-
       // In Lua, "t[index] = nil" removes the entry at "t[index]".
-      if (const auto it = find_string_map_entry(*map, index); it != map->end()) {
-        update_erased_iterator<BackgroundMap>(L, name, it, map->erase(it));
-      }
-
+      map->erase(index);
       return NO_RETURNVAL;
     }
 
@@ -123,22 +347,21 @@ struct RGWTable : EmptyMetaTable {
       return luaL_error(L, "Lua maximum size of entry limit exceeded");
     }
 
-    // Lock only for shared-map inspection and mutation, after Lua value validation.
-    std::unique_lock l(mtx);
-    if (const auto existing = find_string_map_entry(*map, index);
-        existing == map->end() && MAX_LUA_KEY_ENTRIES <= std::size(*map)) {
-      l.unlock();
+    bool found = false;
+    {
+      BackgroundMap::const_accessor const_accessor;
+      found = map->find(const_accessor, index);
+    }
+    if (!found && MAX_LUA_KEY_ENTRIES <= map->size()) {
       return luaL_error(L, "Lua max number of entries limit exceeded");
     }
 
-    map->insert_or_assign(std::string { index }, std::move(value));
-
+    map->insert_or_assign(index, std::move(value));
     return NO_RETURNVAL;
   }
 
-  static int PairsClosure(lua_State* L) {
-    return Pairs<BackgroundMap>(L);
-  }
+  static int PairsClosure(lua_State* L);
+  static int iterator_next(lua_State* L);
 };
 
 class Background : public RGWRealmReloader::Pauser {
@@ -155,7 +378,6 @@ private:
   rgw::sal::LuaManager* lua_manager; 
   CephContext* const cct;
   std::thread runner;
-  mutable std::mutex table_mutex;
   std::mutex cond_mutex;
   std::mutex pause_mutex;
   std::condition_variable cond;
@@ -183,11 +405,11 @@ private:
   void start();
   void shutdown();
   void create_background_metatable(lua_State* L);
-  const BackgroundMapValue& get_table_value(const std::string& key) const;
+  BackgroundMapValue get_table_value(const std::string& key) const;
+
   template<typename T>
   void put_table_value(const std::string& key, T value) {
-    std::unique_lock cond_lock(table_mutex);
-    rgw_map[key] = value;
+    rgw_map.insert_or_assign(key, std::move(value));
   }
 
   // update the manager after 

@@ -9,6 +9,7 @@ import subprocess
 import os
 import stat
 import string
+from concurrent.futures import ThreadPoolExecutor
 import pytest
 import boto3
 
@@ -744,3 +745,48 @@ def test_script_recreated_after_rm():
         assert err == 0
         conn.delete_object(Bucket=bucket_name, Key=key)
         conn.delete_bucket(Bucket=bucket_name)
+
+
+@pytest.mark.request_test
+def test_concurrent_pairs():
+    script = '''
+if Request.RGWOp == "put_obj" then
+    if Request.Object.Name == "setup" then
+        RGW["counter"] = 0
+        for i = 1, 5000 do
+            RGW["item" .. i] = "item"
+        end
+    elseif Request.Object.Name == "result" then
+        Request.HTTP.Metadata["x-amz-meta-counter"] = tostring(RGW["counter"])
+    else
+        for k, v in pairs(RGW) do
+            if v == "item" then
+                RGW.increment("counter")
+            end
+        end
+    end
+end
+'''
+    result = put_script(script, "prerequest")
+    assert result[1] == 0
+    time.sleep(LUA_BYTECODE_CACHE_SYNC_TIME)
+
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    conn.create_bucket(Bucket=bucket_name)
+
+    conn.put_object(Bucket=bucket_name, Key="setup")
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        for i in range(100):
+            executor.submit(conn.put_object, Bucket=bucket_name, Key=str(i))
+    conn.put_object(Bucket=bucket_name, Key="result")
+
+    # 100 requests each counted 5000 items
+    result = conn.head_object(Bucket=bucket_name, Key="result")
+    assert result['Metadata']['counter'] == str(100 * 5000)
+
+    # cleanup
+    delete_all_objects(conn, bucket_name)
+    conn.delete_bucket(Bucket=bucket_name)
+    result = admin(['script', 'rm', '--context', 'prerequest'])
+    assert result[1] == 0
