@@ -95,6 +95,9 @@ export class NfsClusterFormComponent extends CdForm implements OnInit {
     invalidCidr: $localize`Enter a valid IPv4 address, optionally with a prefix length (e.g. 10.20.0.100/24).`
   };
 
+  serviceCountHelp = $localize`Additional instances can provide more capacity and improve service availability.`;
+  keepaliveCountHelp = $localize`Keepalive only supports one service instance.`;
+
   readonly PLACEMENT = Placement;
   readonly CUSTOM_PLACEMENT_RADIO = CustomPlacementType;
 
@@ -389,7 +392,34 @@ export class NfsClusterFormComponent extends CdForm implements OnInit {
       this.nfsForm
         .get(controlName)
         .valueChanges.pipe(takeUntilDestroyed(this.destroyRef))
-        .subscribe(() => this.cdr.markForCheck());
+        .subscribe(() => {
+          this.syncKeepaliveCount();
+          this.cdr.markForCheck();
+        });
+    }
+  }
+
+  get keepaliveOnly(): boolean {
+    return (
+      !!this.nfsForm?.get('ingress')?.value &&
+      this.nfsForm?.get('ingress_mode')?.value === IngressMode.KeepaliveOnly
+    );
+  }
+
+  private syncKeepaliveCount(): void {
+    const countCtrl = this.nfsForm?.get('count');
+    if (!countCtrl) {
+      return;
+    }
+    if (this.keepaliveOnly) {
+      if (countCtrl.value !== 1) {
+        countCtrl.setValue(1);
+      }
+      if (countCtrl.enabled) {
+        countCtrl.disable({ emitEvent: false });
+      }
+    } else if (countCtrl.disabled) {
+      countCtrl.enable({ emitEvent: false });
     }
   }
 
@@ -588,7 +618,9 @@ export class NfsClusterFormComponent extends CdForm implements OnInit {
 
   getPlacementSpec(values: NfsClusterFormValue): NFSClusterPlacement {
     const placement: NFSClusterPlacement = {};
-    if (values.count != null) {
+    if (this.keepaliveOnly) {
+      placement.count = 1;
+    } else if (values.count != null) {
       placement.count = values.count;
     } else if (values.placement === Placement.Auto) {
       placement.count = 1;
@@ -648,7 +680,7 @@ export class NfsClusterFormComponent extends CdForm implements OnInit {
     const placement: NFSClusterPlacement = {};
     if (this.selectedIngressHosts.length > 0) {
       placement.hosts = this.selectedIngressHosts;
-      placement.count = this.selectedIngressHosts.length;
+      placement.count = this.keepaliveOnly ? 1 : this.selectedIngressHosts.length;
     }
     return placement;
   }

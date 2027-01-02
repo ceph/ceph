@@ -85,8 +85,7 @@
             label="Service instances"
             i18n-label
             [min]="1"
-            helperText="Additional instances can provide more capacity and improve service availability."
-            i18n-helperText
+            [helperText]="keepaliveOnly ? keepaliveCountHelp : serviceCountHelp"
           ></cds-number>
         </div>
 
