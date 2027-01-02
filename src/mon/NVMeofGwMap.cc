@@ -1546,11 +1546,19 @@ struct CMonRequestProposal : public Context {
     NVMeofGwMap *mon , entity_addrvec_t addr_vector, utime_t until)
     : m(mon), addr_vect(addr_vector), expires (until)  {}
   void finish(int r) {
-    dout(10) << "osdmon is  writable? "
+    if (r < 0) {
+      // wait was cancelled (election restart/shutdown): the pending map that
+      // requested this blocklist was discarded, so do not blocklist and do
+      // not re-queue
+      dout(1) << "wait cancelled r=" << r << ", drop blocklist request"
+               << dendl;
+      return;
+    }
+    dout(1) << "osdmon is  writable? "
 	     << m->mon->osdmon()->is_writeable() << dendl;
     if (m->mon->osdmon()->is_writeable()) {
       epoch_t epoch = m->mon->osdmon()->blocklist(addr_vect, expires);
-      dout(10) << "epoch " << epoch << dendl;
+      dout(1) << "epoch " << epoch << dendl;
       m->mon->nvmegwmon()->request_proposal(m->mon->osdmon());
     } else {
       m->mon->osdmon()->wait_for_writeable_ctx(
@@ -1680,7 +1688,7 @@ int NVMeofGwMap::blocklist_gw(
     }
 
     if (!mon->osdmon()->is_writeable()) {
-      dout(10) << "osdmon is not writable, waiting, epoch = " << epoch << dendl;
+      dout(1) << "osdmon is not writable, waiting, epoch = " << epoch << dendl;
       mon->osdmon()->wait_for_writeable_ctx(
 	new CMonRequestProposal(this, addr_vect, expires)
       );
@@ -1707,6 +1715,40 @@ int NVMeofGwMap::blocklist_gw(
     return 1;
   }
   return 0;
+}
+
+bool NVMeofGwMap::gw_nonces_blocklisted(const NvmeGwMonState& gw_state) const
+{
+  if (!mon) {
+    return false;
+  }
+  NvmeNonceVector nonces;
+  for (const auto& sub: gw_state.subsystems) {
+    for (const auto& ns: sub.namespaces) {
+      if (std::find(nonces.begin(), nonces.end(), ns.nonce) == nonces.end()) {
+        nonces.push_back(ns.nonce);
+      }
+    }
+  }
+  if (nonces.empty()) {
+    return false;
+  }
+  std::string str = "[";
+  for (const auto& nonce: nonces) {
+    if (str != "[") str += ",";
+    str += nonce;
+  }
+  str += "]";
+  entity_addrvec_t addr_vect;
+  if (!addr_vect.parse(&str[0]) || addr_vect.size() == 0) {
+    return false;
+  }
+  bool rc = mon->osdmon()->osdmap.is_blocklisted(addr_vect);
+  if (rc) {
+    dout(20) << "nonces blocklisted rc " << rc << " for GW ana grp "
+             << gw_state.ana_grp_id << dendl;
+  }
+  return rc;
 }
 
 void  NVMeofGwMap::validate_gw_map(const NvmeGroupKey& group_key)
