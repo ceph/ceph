@@ -2,7 +2,6 @@ import argparse
 import json
 import os
 import sys
-import tempfile
 from textwrap import dedent
 from typing import Any, Dict, List, Optional
 
@@ -74,35 +73,22 @@ def replace_lockbox_tag(lv: Volume, secret: str) -> None:
 
 
 def sync_lockbox_keyring(path: str, osd_fsid: str, secret: str) -> Optional[str]:
-    """Rewrite an existing lockbox keyring. A missing file is left absent."""
-    if not os.path.exists(path):
+    """
+    Rewrite an existing lockbox keyring. A missing file is left absent.
+
+    The OSD directory belongs to the ceph user, who can put a symbolic link
+    at any name in it at any time, so the keyring is always replaced by a new
+    file whose owner is set on its open descriptor, never by name.
+    """
+    if not os.path.lexists(path):
         return None
     contents = '[client.osd-lockbox.%s]\n\tkey = %s\n' % (osd_fsid, secret)
-    with open(path) as keyring:
-        current = keyring.read()
-    if current != contents:
-        tmp_path = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode='w',
-                dir=os.path.dirname(path),
-                prefix='.lockbox.',
-                delete=False,
-            ) as keyring:
-                tmp_path = keyring.name
-                keyring.write(contents)
-                keyring.flush()
-                os.fsync(keyring.fileno())
-
-            os.chmod(tmp_path, 0o600)
-            system.chown(tmp_path, recursive=False)
-            os.replace(tmp_path, path)
-        finally:
-            if tmp_path is not None and os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-    else:
-        os.chmod(path, 0o600)
-        system.chown(path, recursive=False)
+    system.write_file_nofollow(
+        os.path.dirname(path),
+        os.path.basename(path),
+        contents.encode('utf-8'),
+        owner=system.get_ceph_user_ids(),
+    )
     return path
 
 

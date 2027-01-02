@@ -122,6 +122,8 @@ class Raw(BaseObjectStore):
         return nvme_utils.preformat(self.block_device_path)
 
     def _activate(self) -> None:
+        self.osd_path = '/var/lib/ceph/osd/%s-%s' % (conf.cluster, self.osd_id)
+        prepare_utils.check_osd_path(self.osd_path)
         mappers: Optional[RawOsdCryptMappers] = None
         if RawOsdCryptMappers.backing_device_path(self.block_device_path):
             mappers = RawOsdCryptMappers(
@@ -151,7 +153,6 @@ class Raw(BaseObjectStore):
             ) = mappers.mapper_paths()
 
         # mount on tmpfs the osd directory
-        self.osd_path = '/var/lib/ceph/osd/%s-%s' % (conf.cluster, self.osd_id)
         if not system.path_is_mounted(self.osd_path):
             # mkdir -p and mount as tmpfs
             prepare_utils.create_osd_path(self.osd_id, tmpfs=not self.args.no_tmpfs)
@@ -164,7 +165,7 @@ class Raw(BaseObjectStore):
         # Once symlinks are removed, the osd dir can be 'primed again. chown
         # first, regardless of what currently exists so that ``prime-osd-dir``
         # can succeed even if permissions are somehow messed up
-        system.chown(self.osd_path)
+        system.chown(self.osd_path, follow_symlinks=False)
         prime_command = [
             'ceph-bluestore-tool',
             'prime-osd-dir',
@@ -185,7 +186,7 @@ class Raw(BaseObjectStore):
         if self.wal_device_path:
             prepare_utils.link_wal(self.wal_device_path, self.osd_id, self.osd_fsid)
 
-        system.chown(self.osd_path)
+        system.chown(self.osd_path, follow_symlinks=False)
         terminal.success("ceph-volume raw activate "
                          "successful for osd ID: %s" % self.osd_id)
 
