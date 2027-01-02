@@ -995,6 +995,10 @@ public:
       if (missing_empty) {
 	log.complete_to = log.log.end();
 	info.last_complete = info.last_update;
+      } else if (log.complete_to == log.log.end()) {
+        // the log was empty when complete_to was last set, and has had
+        // entries added since
+        log.complete_to = log.log.begin();
       }
       auto oldest_need = missing.get_oldest_need();
       while (log.complete_to != log.log.end()) {
