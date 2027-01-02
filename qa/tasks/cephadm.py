@@ -29,7 +29,7 @@ from tasks.util import chacra
 from tasks import template
 
 # these items we use from ceph.py should probably eventually move elsewhere
-from tasks.ceph import get_mons, healthy
+from tasks.ceph import get_mons, healthy, log_rotation
 
 CEPH_ROLE_TYPES = ['mon', 'mgr', 'osd', 'mds', 'rgw', 'prometheus']
 
@@ -372,7 +372,13 @@ def ceph_log(ctx, config):
     update_archive_setting(ctx, 'log', '/var/log/ceph')
 
     try:
-        yield
+        # cephadm only rotates daemon logs daily, which is not nearly
+        # enough for jobs running with high debug levels. Daemons log under
+        # the fsid directory, whereas clients on the host log directly under
+        # /var/log/ceph.
+        log_dirs = ['/var/log/ceph', '/var/log/ceph/{fsid}'.format(fsid=fsid)]
+        with log_rotation(ctx, log_dirs):
+            yield
 
     except Exception:
         # we need to know this below
