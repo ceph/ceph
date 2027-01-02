@@ -2248,12 +2248,10 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
   // OSD_STRETCH_ZONES (POOL_MIGRATION) promises the whole current format:
   // a peer that has it reads the migration fields and the zones whatever
   // release it is, as a kernel client of an earlier release does. Without
-  // the bit the format steps down by release.
+  // the bit the format steps down by release, and leaves out the migration
+  // fields, which a pool only has once the cluster requires the bit.
   if (!HAVE_SIGNIFICANT_FEATURE(features, OSD_STRETCH_ZONES)) {
-    v = 34;
-    if (!HAVE_SIGNIFICANT_FEATURE(features, SERVER_VAMPIRE)) {
-      v = 33;
-    }
+    v = 33;
     if (!HAVE_SIGNIFICANT_FEATURE(features, SERVER_UMBRELLA)) {
       v = 32;
     }

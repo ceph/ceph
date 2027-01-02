@@ -1965,3 +1965,142 @@ TEST(OSDMonitorJoinTest, WhyOsdCannotJoin) {
   EXPECT_EQ("is of a release before vampire",
             OSDMonitor::why_osd_cannot_join(umbrella, v, true));
 }
+
+// Pool migration is gated on feature bit 54 (POOL_MIGRATION), which every
+// monitor and OSD has once the upgrade to pools over zones is committed, and
+// not on a release: a release that backports pool migration commits that
+// upgrade at its own release, and keeps its migrations across an upgrade
+class OSDMonitorPoolMigrationTest : public ::testing::Test {
+protected:
+  unique_ptr<CephContext> cct;
+
+  void SetUp() override {
+    cct.reset(new CephContext(CEPH_ENTITY_TYPE_MON));
+    g_ceph_context = cct.get();
+    common_init_finish(g_ceph_context);
+  }
+
+  void TearDown() override {
+    g_ceph_context = nullptr;
+  }
+
+  void make_map(OSDMap& m, ceph_release_t release, bool stretch_zones,
+                bool require_pool_migration,
+                ceph_release_t min_compat_client = ceph_release_t::reef) {
+    uuid_d fsid;
+    m.build_simple(g_ceph_context, 1, fsid, 3);
+    OSDMap::Incremental inc(m.get_epoch() + 1);
+    inc.fsid = m.get_fsid();
+    inc.new_require_osd_release = release;
+    inc.new_require_min_compat_client = min_compat_client;
+    inc.new_flags = m.get_flags() &
+      ~(CEPH_OSDMAP_STRETCH_ZONES | CEPH_OSDMAP_REQUIRE_POOL_MIGRATION);
+    if (stretch_zones) {
+      inc.new_flags |= CEPH_OSDMAP_STRETCH_ZONES;
+    }
+    if (require_pool_migration) {
+      inc.new_flags |= CEPH_OSDMAP_REQUIRE_POOL_MIGRATION;
+    }
+    ASSERT_EQ(0, m.apply_incremental(inc));
+  }
+
+  // newmap is m with its CRUSH map changed
+  void change_crush(const OSDMap& m, OSDMap& newmap,
+                    const std::function<void(CrushWrapper&)>& change) {
+    CrushWrapper crush;
+    bufferlist bl;
+    m.crush->encode(bl, CEPH_FEATURES_SUPPORTED_DEFAULT);
+    auto p = bl.cbegin();
+    crush.decode(p);
+    change(crush);
+    OSDMap::Incremental inc(m.get_epoch() + 1);
+    inc.fsid = m.get_fsid();
+    crush.encode(inc.crush, CEPH_FEATURES_SUPPORTED_DEFAULT);
+    newmap.deepish_copy_from(m);
+    ASSERT_EQ(0, newmap.apply_incremental(inc));
+  }
+};
+
+// Test osd pool migrate is refused until the upgrade is committed, and
+// allowed once it is, whatever require_osd_release is
+TEST_F(OSDMonitorPoolMigrationTest, MigrateNeedsUpgradeCommitted) {
+  const auto hint = OSDMonitor::num_zones_upgrade_hint();
+  for (auto release : {ceph_release_t::umbrella, ceph_release_t::vampire}) {
+    SCOPED_TRACE(release);
+    OSDMap before;
+    make_map(before, release, false, true);
+    EXPECT_NE(string::npos,
+              OSDMonitor::why_pool_migration_refused(before).find(hint));
+    OSDMap committed;
+    make_map(committed, release, true, true);
+    EXPECT_EQ("", OSDMonitor::why_pool_migration_refused(committed));
+  }
+}
+
+// Test osd pool migrate names the command that requires clients that can
+// follow a migration once the upgrade is committed, and the upgrade before
+TEST_F(OSDMonitorPoolMigrationTest, MigrateNeedsClientRequirement) {
+  OSDMap committed;
+  make_map(committed, ceph_release_t::umbrella, true, false);
+  EXPECT_NE(string::npos, OSDMonitor::why_pool_migration_refused(committed)
+              .find("ceph osd set-require-min-compat-client"));
+  OSDMap before;
+  make_map(before, ceph_release_t::umbrella, false, false);
+  EXPECT_NE(string::npos, OSDMonitor::why_pool_migration_refused(before)
+              .find(OSDMonitor::num_zones_upgrade_hint()));
+}
+
+// Test clients that can follow a pool migration can be required once the
+// upgrade is committed, or in the update that commits it, whatever
+// require_osd_release is
+TEST_F(OSDMonitorPoolMigrationTest, RequireClientsNeedsUpgradeCommitted) {
+  for (auto release : {ceph_release_t::umbrella, ceph_release_t::vampire}) {
+    SCOPED_TRACE(release);
+    OSDMap before;
+    make_map(before, release, false, false);
+    OSDMap::Incremental pending(before.get_epoch() + 1);
+    EXPECT_NE(string::npos,
+              OSDMonitor::why_cannot_require_pool_migration(before, pending)
+                .find("finish the upgrade first"));
+    OSDMap committed;
+    make_map(committed, release, true, false);
+    EXPECT_EQ("", OSDMonitor::why_cannot_require_pool_migration(committed,
+                                                                 pending));
+  }
+  OSDMap before;
+  make_map(before, ceph_release_t::umbrella, false, false);
+  OSDMap::Incremental commit(before.get_epoch() + 1);
+  commit.new_require_osd_release = ceph_release_t::vampire;
+  EXPECT_EQ("", OSDMonitor::why_cannot_require_pool_migration(before, commit));
+}
+
+// Test a cluster whose pool migration requirement was set by a release that
+// backports it, below the release get_min_compat_client() names for it, can
+// still change its CRUSH map, and a change that needs newer clients is still
+// refused
+TEST_F(OSDMonitorPoolMigrationTest, CrushChangeAfterBackportedRequirement) {
+  OSDMap backport;
+  make_map(backport, ceph_release_t::umbrella, true, true,
+           ceph_release_t::umbrella);
+  ASSERT_GT(backport.get_min_compat_client(),
+            backport.get_require_min_compat_client());
+  OSDMap newmap;
+  change_crush(backport, newmap, [](CrushWrapper& crush) {
+    ASSERT_LE(0, crush.add_simple_rule("other", "default", "osd", "",
+                                       "firstn", pg_pool_t::TYPE_REPLICATED));
+  });
+  EXPECT_EQ("", OSDMonitor::why_crush_needs_newer_clients(backport, newmap));
+
+  OSDMap jewel;
+  make_map(jewel, ceph_release_t::vampire, true, false,
+           ceph_release_t::jewel);
+  ASSERT_GE(ceph_release_t::jewel, jewel.get_min_compat_client());
+  change_crush(jewel, newmap, [](CrushWrapper& crush) {
+    std::stringstream ss;
+    ASSERT_LE(0, crush.add_indep_multi_osd_per_failure_domain_rule(
+                "msr", "default", "host", 2, 1, "", &ss)) << ss.str();
+  });
+  EXPECT_EQ("new crush map requires client version squid but "
+            "require_min_compat_client is jewel",
+            OSDMonitor::why_crush_needs_newer_clients(jewel, newmap));
+}
