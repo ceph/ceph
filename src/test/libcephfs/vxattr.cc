@@ -457,6 +457,81 @@ TEST(LibCephFS, Removexattr) {
   ceph_shutdown(cmount);
 }
 
+static int get_auth_mds(struct ceph_mount_info *cmount, const char *path, long *rank)
+{
+  char value[64];
+  int r = ceph_getxattr(cmount, path, "ceph.auth_mds", (void*)value, sizeof(value) - 1);
+  if (r <= 0) {
+    return r ? r : -ENODATA;
+  }
+  value[r] = '\0';
+  char *end = nullptr;
+  *rank = strtol(value, &end, 10);
+  if (end == value || *end != '\0') {
+    return -EINVAL;
+  }
+  return r;
+}
+
+TEST(LibCephFS, GetAuthMds) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(ceph_create(&cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(ceph_mount(cmount, NULL), 0);
+
+  char test_dir[NAME_MAX];
+  sprintf(test_dir, "test_auth_mds_dir_%d", getpid());
+  ASSERT_EQ(0, ceph_mkdir(cmount, test_dir, 0777));
+
+  // this suite runs with one active MDS, so pin the directory to rank 0
+  ASSERT_EQ(0, ceph_setxattr(cmount, test_dir, "ceph.dir.pin", "0", 1, 0));
+
+  char test_file[PATH_MAX];
+  sprintf(test_file, "%s/file", test_dir);
+  int fd = ceph_open(cmount, test_file, O_RDWR|O_CREAT, 0666);
+  ASSERT_GT(fd, 0);
+
+  // The pin is stored when setxattr returns, but the subtree moves later,
+  // so poll until the vxattr shows the pinned rank.
+  const char *paths[] = {test_dir, test_file};
+  for (const char *path : paths) {
+    long rank = -1;
+    int r = 0;
+    for (int i = 0; i < 30; ++i) {
+      r = get_auth_mds(cmount, path, &rank);
+      ASSERT_GT(r, 0);
+      if (rank == 0) {
+        break;
+      }
+      sleep(1);
+    }
+    ASSERT_EQ(0, rank);
+
+    // a zero-sized buffer returns the length of the value
+    ASSERT_EQ(r, ceph_getxattr(cmount, path, "ceph.auth_mds", nullptr, 0));
+
+    // the vxattr is read-only
+    ASSERT_EQ(-EOPNOTSUPP, ceph_setxattr(cmount, path, "ceph.auth_mds", "0", 1, 0));
+    ASSERT_EQ(-EOPNOTSUPP, ceph_removexattr(cmount, path, "ceph.auth_mds"));
+  }
+
+  // the same rank through an open file handle
+  {
+    char value[64];
+    int r = ceph_fgetxattr(cmount, fd, "ceph.auth_mds", (void*)value, sizeof(value) - 1);
+    ASSERT_GT(r, 0);
+    value[r] = '\0';
+    ASSERT_STREQ("0", value);
+  }
+
+  ASSERT_EQ(0, ceph_close(cmount, fd));
+  ASSERT_EQ(0, ceph_unlink(cmount, test_file));
+  ASSERT_EQ(0, ceph_rmdir(cmount, test_dir));
+  ASSERT_EQ(0, ceph_unmount(cmount));
+  ceph_shutdown(cmount);
+}
+
 TEST(LibCephFS, MksnapSubvolumeSnapshotVisibility) {
   struct ceph_mount_info *cmount;
   ASSERT_EQ(0, ceph_create(&cmount, NULL));
