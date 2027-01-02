@@ -12,6 +12,7 @@
 
 #include "common/errno.h"
 #include "common/ceph_json.h"
+#include "include/scope_guard.h"
 #include "include/timegm.h"
 #include "include/types.h"
 #include "include/str_list.h"
@@ -120,7 +121,8 @@ int Service::get_admin_token(const DoutPrefixProvider *dpp,
   TokenEnvelope t;
 
   /* Try cache first before calling Keystone for a new admin token. */
-  if (token_cache.find_admin(t)) {
+  auto once = token_cache.admin_request(t);
+  if (! once) {
     ldpp_dout(dpp, 20) << "found cached admin token" << dendl;
     token = t.token.id;
     token_cached = true;
@@ -128,10 +130,19 @@ int Service::get_admin_token(const DoutPrefixProvider *dpp,
   }
 
   /* Call Keystone now. */
-  const auto ret = issue_admin_token_request(dpp, config, y, t);
+  const auto [ret, id] = call_once(*once, y, [&] {
+    // a failed request is retired on the way out, so the next miss
+    // starts a new one instead of replaying it
+    auto done = make_scope_guard([&] { token_cache.admin_request_done(); });
+    const int r = issue_admin_token_request(dpp, config, y, t);
+    if (r == 0) {
+      token_cache.add_admin(t);
+      done.dismiss();
+    }
+    return TokenCache::admin_result{r, t.token.id};
+  });
   if (! ret) {
-    token_cache.add_admin(t);
-    token = t.token.id;
+    token = id;
   }
 
   return ret;
@@ -371,13 +382,6 @@ bool TokenCache::find_locked(const std::string& token_id, rgw::keystone::TokenEn
   return true;
 }
 
-bool TokenCache::find_admin(rgw::keystone::TokenEnvelope& token)
-{
-  std::lock_guard l{lock};
-
-  return find_locked(admin_token_id, token, tokens, tokens_lru);
-}
-
 bool TokenCache::find_barbican(rgw::keystone::TokenEnvelope& token)
 {
   std::lock_guard l{lock};
@@ -429,6 +433,9 @@ void TokenCache::add_admin(const rgw::keystone::TokenEnvelope& token)
 
   rgw_get_token_id(token.token.id, admin_token_id);
   add_locked(admin_token_id, token, tokens, tokens_lru);
+  // retire the request that fetched it under the same lock, so a miss
+  // after an invalidate starts a new one
+  admin_request_once.reset();
 }
 
 void TokenCache::add_barbican(const rgw::keystone::TokenEnvelope& token)
@@ -455,6 +462,25 @@ void TokenCache::invalidate(const DoutPrefixProvider *dpp, const std::string& to
 void TokenCache::invalidate_admin(const DoutPrefixProvider *dpp)
 {
   invalidate(dpp, admin_token_id);
+}
+
+std::shared_ptr<TokenCache::admin_once>
+TokenCache::admin_request(rgw::keystone::TokenEnvelope& token)
+{
+  std::lock_guard l{lock};
+  if (find_locked(admin_token_id, token, tokens, tokens_lru)) {
+    return nullptr;
+  }
+  if (! admin_request_once) {
+    admin_request_once = std::make_shared<admin_once>();
+  }
+  return admin_request_once;
+}
+
+void TokenCache::admin_request_done()
+{
+  std::lock_guard l{lock};
+  admin_request_once.reset();
 }
 
 bool TokenCache::going_down() const
