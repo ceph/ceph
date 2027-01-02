@@ -24,7 +24,8 @@ paths:
                   description: Password
                   type: string
                 ttl:
-                  description: Token Time to Live (in hours)
+                  description: 'Deprecated and ignored: the token lifetime is set
+                    by the jwt_token_ttl option'
                   type: integer
                 username:
                   description: Username
@@ -14047,8 +14048,6 @@ paths:
                 ssl_verify:
                   default: false
                   type: boolean
-                ttl:
-                  type: string
                 url:
                   type: string
                 username:
@@ -14093,6 +14092,7 @@ paths:
       - Multi-cluster
   /api/multi-cluster/check_token_status:
     get:
+      description: API 2.0 is keyed by fsid and user, API 1.0 by fsid only.
       parameters: []
       responses:
         '200':
@@ -14223,6 +14223,7 @@ paths:
       - Multi-cluster
   /api/multi-cluster/get_config:
     get:
+      description: API 2.0 returns current_name too, API 1.0 does not.
       parameters: []
       responses:
         '200':
@@ -14281,7 +14282,7 @@ paths:
           application/json:
             schema:
               properties:
-                cluster_token:
+                name:
                   type: string
                 password:
                   type: string
@@ -14290,8 +14291,6 @@ paths:
                 ssl_verify:
                   default: false
                   type: boolean
-                ttl:
-                  type: string
                 url:
                   type: string
                 username:
@@ -14359,6 +14358,8 @@ paths:
       - Multi-cluster
   /api/multi-cluster/set_config:
     put:
+      description: API 2.0 needs the cluster name and returns current_name, API 1.0
+        does not.
       parameters: []
       requestBody:
         content:
