@@ -10129,6 +10129,18 @@ MDRequestRef MDCache::request_start(const cref_t<MClientRequest>& req)
     if (mdr->is_peer()) {
       dout(10) << "request_start already had " << *mdr << ", waiting for finish" << dendl;
       mdr->more()->waiting_for_finish.push_back(new C_MDS_RetryMessage(mds, req));
+    } else if (mdr->aborted && !mdr->session) {
+      /*
+       * request_kill() could not kill the old attempt yet, because it
+       * waits for a peer reply, and detached it from its session: it
+       * will be cleaned up without replying to anyone.  The client sent
+       * this one again after its session went away (e.g. it was closed
+       * or reset), and it is the only attempt that can be answered.
+       * The aborted request has done nothing yet: once it is gone, run
+       * this one.
+       */
+      dout(10) << "request_start aborted " << *mdr << ", waiting for finish" << dendl;
+      mdr->more()->waiting_for_finish.push_back(new C_MDS_RetryMessage(mds, req));
     } else {
       dout(10) << "request_start already processing " << *mdr << ", dropping new msg" << dendl;
     }

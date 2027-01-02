@@ -14,12 +14,14 @@ import string
 import os
 import unittest
 import json
+from io import StringIO
 
 from teuthology import contextutil
 from teuthology.orchestra import run
 from teuthology.exceptions import CommandFailedError
 from tasks.cephfs.fuse_mount import FuseMount
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
+from tasks.ceph_test_case import TestTimeoutError
 from teuthology.packaging import get_package_version
 
 log = logging.getLogger(__name__)
@@ -835,6 +837,244 @@ class TestClientRecovery(CephFSTestCase):
             time.sleep(self.fs.get_var("session_timeout") * 1.5)
             self.assertEqual(len(self.fs.mds_tell(["session", "ls"])), 0)
         self.mount_a.umount_wait(force=True)
+
+
+class TestClientRequestRetry(CephFSTestCase):
+    """
+    A client sends a request again, with num_retry set, after it lost
+    the reply of the first attempt (its session was reset or closed, or
+    the MDS failed over).  The MDS must answer the retry.
+    """
+    CLIENTS_REQUIRED = 1
+    MDSS_REQUIRED = 3
+
+    def _config_set(self, section, key, value):
+        self.config_set(section, key, value)
+        self.addCleanup(self.config_rm, section, key)
+
+    def _mds_log_count(self, name, pattern):
+        """
+        Count the lines matching `pattern` in the log of MDS `name`.  The
+        daemon reports its own log path, which differs between teuthology
+        and vstart_runner.
+        """
+        if not hasattr(self, '_log_files'):
+            self._log_files = {}
+        if name not in self._log_files:
+            self._log_files[name] = self.fs.mds_tell(
+                ['config', 'get', 'log_file'], mds_id=name)['log_file']
+        log_file = self._log_files[name]
+        remote = self.fs.mon_manager.find_remote('mds', name)
+        out = remote.run(args=['grep', '-c', pattern, log_file],
+                         stdout=StringIO(), check_status=False)
+        return int(out.stdout.getvalue().strip() or 0)
+
+    def _stop_python(self, p):
+        """
+        Leave a script that still runs to the teardown of the mount.  It
+        hangs in a system call that cannot be killed: closing its stdin
+        makes stdin-killer give up and exit, and reading the output of
+        the script then waits for it forever.  The unmount aborts the call.
+        """
+        if not p.finished:
+            log.warning("the script still runs, left to the mount teardown")
+
+    def test_retry_of_aborted_request(self):
+        """
+        When a session is killed, a request of it that waits for a peer
+        reply (a remote authpin or xlock) cannot be killed at once: it is
+        marked aborted and detached from the session.  The client sends the
+        request again on a new session, to the same rank (the retry must
+        run once the aborted attempt is gone, not be dropped as a
+        duplicate) or to the peer rank (which must still answer the
+        aborted attempt, so that it goes away).
+        """
+
+        # rank 1 is stopped below: it must not be replaced meanwhile
+        self._config_set('global', 'mds_beacon_grace', 300)
+        # the evicted client must be able to open a new session
+        self._config_set('mds', 'mds_session_blocklist_on_evict', False)
+
+        if isinstance(self.mount_a, FuseMount):
+            # reopen the session when the MDS resets the connection
+            self.mount_a.umount_wait()
+            self.mount_a.mount_wait(mntargs=['--client_reconnect_stale=1'])
+
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+        self.mount_a.run_shell_payload("mkdir a b && echo data > b/f")
+        self.mount_a.setfattr("b", "ceph.dir.pin", "1")
+        self._wait_subtrees([('/b', 1)], status=status, rank=1)
+        # A first link makes rank 0 replicate the inode of b/f: rank 0
+        # then needs rank 1 only for the xlock of its linklock.  Cache
+        # what link() needs, so that only the link request goes out.
+        self.mount_a.run_shell_payload("ln b/f a/l0 && ls -l a b/f")
+
+        client_id = self.mount_a.get_global_id()
+        rank0 = self.fs.get_rank(rank=0, status=status)['name']
+        rank1 = self.fs.get_rank(rank=1, status=status)['name']
+        aborted = ("request_kill request(client.{0}:.* -- waiting for peer "
+                   "reply, delaying".format(client_id))
+        retried = "request_start aborted request(client.{0}".format(client_id)
+        dropped = "client.{0}:[0-9]* .*dropping new msg".format(client_id)
+        peer_waits = ("local request request(client.{0}:.* not peer to mds.0, "
+                      "waiting for finish".format(client_id))
+        peer_dropped = ("local request request(client.{0}:.* not peer to "
+                        "mds.0$".format(client_id))
+        client_waits = ("request_start already had request(client.{0}:"
+                        .format(client_id))
+
+        # rank 0 authpins and xlocks the linklock of b/f on rank 1, and waits for it
+        self.fs.mds_signal(rank1, signal.SIGSTOP)
+        stopped = True
+        p = None
+        try:
+            p = self.mount_a._run_python(dedent("""
+                import os
+                os.link("{src}", "{dst}")
+                """).format(src=os.path.join(self.mount_a.mountpoint, "b/f"),
+                            dst=os.path.join(self.mount_a.mountpoint, "a/l")))
+
+            def link_waits():
+                ops = self.fs.mds_tell(['ops'], mds_id=rank0)['ops']
+                return any(" link " in o['description'] for o in ops)
+            self.wait_until_true(link_waits, timeout=60, period=1)
+
+            # the session is killed while its link waits for rank 1
+            self.fs.mds_tell(['client', 'evict', 'id={0}'.format(client_id)],
+                             mds_id=rank0)
+
+            self.assertGreater(self._mds_log_count(rank0, aborted), 0)
+
+            # The client opens a new session and sends the link again, to
+            # rank 0 or to the stopped rank 1, which then gets the retry
+            # and the peer request of the aborted attempt in either order.
+            try:
+                self.wait_until_true(
+                    lambda: self._mds_log_count(rank0, retried) +
+                            self._mds_log_count(rank0, dropped) > 0,
+                    timeout=30, period=2)
+            except TestTimeoutError:
+                log.info("no retry on rank 0, the client sent it to rank 1")
+            self.assertFalse(p.finished)
+
+            self.fs.mds_signal(rank1, signal.SIGCONT)
+            stopped = False
+
+            # the aborted attempt is cleaned up, then the retry runs
+            try:
+                self.wait_until_true(lambda: p.finished, timeout=60, period=2)
+            except TestTimeoutError:
+                self.fail("link() still blocked 60 s after rank 1 resumed")
+            p.wait()
+        finally:
+            if stopped:
+                self.fs.mds_signal(rank1, signal.SIGCONT)
+            if p is not None:
+                self._stop_python(p)
+
+        counts = {n: self._mds_log_count(r, pat) for n, (r, pat) in {
+            'retried': (rank0, retried), 'dropped': (rank0, dropped),
+            'peer_waits': (rank1, peer_waits),
+            'peer_dropped': (rank1, peer_dropped),
+            'client_waits': (rank1, client_waits)}.items()}
+        log.info("retry paths: %s", counts)
+        self.assertEqual(counts['dropped'], 0)
+        self.assertEqual(counts['peer_dropped'], 0)
+        self.assertGreater(counts['retried'] + counts['peer_waits'] +
+                           counts['client_waits'], 0)
+        self.assertEqual(self.mount_a.path_to_ino("a/l"),
+                         self.mount_a.path_to_ino("b/f"))
+        self.assertEqual(self.mount_a.stat("b/f")['st_nlink'], 3)
+
+    def test_retried_create_of_existing_file(self):
+        """
+        A CREATE without O_EXCL of an existing file opens it and records
+        no created inode in the session's completed requests.  When the
+        client sends it again after it lost the reply, the MDS must open
+        the file again, not assert that the request created an inode.
+        """
+        if isinstance(self.mount_a, FuseMount):
+            # libcephfs looks the name up first and sends an OPEN for an
+            # existing file; the kernel client sends a CREATE for O_CREAT
+            # when it has no dentry of the name cached.
+            self.skipTest("Requires the kernel client")
+        if self.mount_a.nsid == -1:
+            # the replies to the client are dropped by its address
+            self.skipTest("Requires the client in its own netns")
+
+        self.mount_a.run_shell_payload("mkdir d && echo data > d/f")
+        ino = self.mount_a.path_to_ino("d/f")
+        # a new mount caches no dentry of d/f; look d up now, so that the
+        # CREATE of d/f is the only request sent below
+        self.mount_a.umount_wait()
+        self.mount_a.mount_wait()
+        self.mount_a.stat("d")
+
+        status = self.fs.status()
+        rank0 = self.fs.get_rank(rank=0, status=status)['name']
+        client_id = self.mount_a.get_global_id()
+
+        def session():
+            for s in self.fs.mds_tell(['session', 'ls'], mds_id=rank0):
+                if s['id'] == client_id:
+                    return s
+            self.fail("no session of client.{0}".format(client_id))
+        completed = session()['num_completed_requests']
+        # "client.4242 192.168.144.1:0/1234", maybe with a "v1:" prefix
+        client_addr = session()['inst'].split()[1]
+        client_ip = re.sub('^[a-z0-9]+:(?=.*:)', '', client_addr).rsplit(':', 1)[0]
+
+        # Drop what rank 0 sends to the client from now on: the client never
+        # gets the reply.  The rules stay until the end of the test: once
+        # rank 0 is gone, the kernel still sends what was queued on its
+        # sockets, and the client must send the CREATE again instead.
+        remote = self.fs.mon_manager.find_remote('mds', rank0)
+        for addr in status.get_mds_addrs(rank0):
+            rule = ['OUTPUT', '-p', 'tcp', '--sport', addr.split(':')[-1],
+                    '-d', client_ip, '-j', 'DROP']
+            remote.run(args=['sudo', 'iptables', '-I'] + rule,
+                       omit_sudo=False)
+            self.addCleanup(remote.run, args=['sudo', 'iptables', '-D'] + rule,
+                            omit_sudo=False)
+
+        p = self.mount_a._run_python(dedent("""
+            import os
+            fd = os.open("{path}", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            os.close(fd)
+            """).format(path=os.path.join(self.mount_a.mountpoint, "d/f")))
+        try:
+            # rank 0 truncates the file and records the request
+            self.wait_until_true(
+                lambda: session()['num_completed_requests'] > completed,
+                timeout=60, period=1)
+            self.assertFalse(p.finished)
+            # The request is in the session's completed requests once it
+            # is replied, but the new rank 0 learns of it only from the
+            # journal: let the event reach it first.
+            self.fs.rank_tell(['flush', 'journal'], rank=0)
+
+            # the new rank 0 reads the completed request from the journal,
+            # and the client sends the CREATE again when it reconnects
+            self.fs.rank_fail(rank=0)
+            try:
+                self.wait_until_true(lambda: p.finished, timeout=180,
+                                     period=2)
+            except TestTimeoutError:
+                self.fail("open() still blocked 180 s after the failover")
+            p.wait()
+        finally:
+            self._stop_python(p)
+
+        status = self.fs.wait_for_daemons()
+        new_rank0 = self.fs.get_rank(rank=0, status=status)['name']
+        self.assertNotEqual(new_rank0, rank0)
+        self.assertGreater(
+            self._mds_log_count(new_rank0,
+                                "completed create client.{0}:".format(client_id)),
+            0)
+        self.assertEqual(self.mount_a.path_to_ino("d/f"), ino)
+        self.assertEqual(self.mount_a.stat("d/f")['st_size'], 0)
 
 
 @unittest.skip("Feature is not maintained and requires a full overhaul (see: "
