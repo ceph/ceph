@@ -280,8 +280,15 @@ namespace rgw { namespace cksum {
       DECODE_START(2, p);
       uint16_t tt;
       decode(tt, p);
+      if (tt >= checksums.size()) {
+	throw buffer::malformed_input("rgw::cksum::Cksum: unknown checksum type");
+      }
       type = cksum::Type(tt);
-      decode(tt, p); /* <= max_digest_size */
+      decode(tt, p);
+      if (tt != checksums[uint16_t(type)].digest_size) {
+	throw buffer::malformed_input(
+	  "rgw::cksum::Cksum: digest size does not match the checksum type");
+      }
       p.copy(tt, (char*)digest.data());
       if (struct_v < 2) {
 	flags = 0;
