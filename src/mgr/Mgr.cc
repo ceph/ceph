@@ -24,7 +24,6 @@
 #include "include/stringify.h"
 #include "include/str_map.h"
 #include "global/global_context.h"
-#include "global/signal_handler.h"
 
 #ifdef WITH_LIBCEPHSQLITE
 #  include <sqlite3.h>
@@ -297,26 +296,11 @@ std::map<std::string, std::string> Mgr::load_store()
   return loaded;
 }
 
-static void handle_mgr_signal(int signum)
-{
-  derr << " *** Got signal " << sig_str(signum) << " ***" << dendl;
-
-  // The python modules don't reliably shut down, so don't even
-  // try. The mon will blocklist us (and all of our rados/cephfs
-  // clients) anyway. Just exit!
-
-  _exit(0);  // exit with 0 result code, as if we had done an orderly shutdown
-}
-
 void Mgr::init()
 {
   std::unique_lock l(lock);
   ceph_assert(initializing);
   ceph_assert(!initialized);
-
-  // Enable signal handlers
-  register_async_signal_handler_oneshot(SIGINT, handle_mgr_signal);
-  register_async_signal_handler_oneshot(SIGTERM, handle_mgr_signal);
 
   // Only pacific+ monitors support subscribe to kv updates
   bool mon_allows_kv_sub = false;
