@@ -3,6 +3,7 @@
 
 #include "test/rbd_mirror/test_mock_fixture.h"
 #include "include/rbd/librbd.hpp"
+#include "include/rbd_types.h"
 #include "librbd/ImageState.h"
 #include "librbd/Operations.h"
 #include "test/librados_test_stub/MockTestMemIoCtxImpl.h"
@@ -15,6 +16,7 @@
 #include "tools/rbd_mirror/image_replayer/OpenLocalImageRequest.h"
 #include "librbd/image/CreateRequest.h"
 #include "librbd/image/CloneRequest.h"
+#include "librbd/image/GetMetadataRequest.h"
 #include "tools/rbd_mirror/Threads.h"
 
 namespace librbd {
@@ -35,6 +37,8 @@ template<>
 struct CreateRequest<librbd::MockTestImageCtx> {
   static CreateRequest *s_instance;
   Context *on_finish = nullptr;
+  std::string data_pool;
+  std::string journal_pool;
 
   static CreateRequest *create(const ConfigProxy& config, IoCtx &ioctx,
                                const std::string &imgname,
@@ -50,6 +54,8 @@ struct CreateRequest<librbd::MockTestImageCtx> {
     EXPECT_FALSE(non_primary_global_image_id.empty());
     EXPECT_FALSE(primary_mirror_uuid.empty());
     EXPECT_FALSE(skip_mirror_enable);
+    image_options.get(RBD_IMAGE_OPTION_DATA_POOL, &s_instance->data_pool);
+    s_instance->journal_pool = config.get_val<std::string>("rbd_journal_pool");
     s_instance->on_finish = on_finish;
     s_instance->construct(ioctx);
     return s_instance;
@@ -107,6 +113,42 @@ struct CloneRequest<librbd::MockTestImageCtx> {
 
 CloneRequest<librbd::MockTestImageCtx>*
   CloneRequest<librbd::MockTestImageCtx>::s_instance = nullptr;
+
+template <>
+struct GetMetadataRequest<librbd::MockTestImageCtx> {
+  static GetMetadataRequest* s_instance;
+  std::map<std::string, bufferlist>* pairs = nullptr;
+  Context* on_finish = nullptr;
+
+  static GetMetadataRequest* create(librados::IoCtx& io_ctx,
+                                    const std::string& oid,
+                                    bool filter_internal,
+                                    const std::string& filter_key_prefix,
+                                    const std::string& last_key,
+                                    uint32_t max_results,
+                                    std::map<std::string, bufferlist>* pairs,
+                                    Context* on_finish) {
+    ceph_assert(s_instance != nullptr);
+    EXPECT_EQ(RBD_INFO, oid);
+    EXPECT_EQ("", io_ctx.get_namespace());
+    s_instance->pairs = pairs;
+    s_instance->on_finish = on_finish;
+    return s_instance;
+  }
+
+  GetMetadataRequest() {
+    s_instance = this;
+  }
+
+  ~GetMetadataRequest() {
+    s_instance = nullptr;
+  }
+
+  MOCK_METHOD0(send, void());
+};
+
+GetMetadataRequest<librbd::MockTestImageCtx>*
+  GetMetadataRequest<librbd::MockTestImageCtx>::s_instance = nullptr;
 
 } // namespace image
 } // namespace librbd
@@ -217,6 +259,7 @@ public:
   typedef Threads<librbd::MockTestImageCtx> MockThreads;
   typedef librbd::image::CreateRequest<librbd::MockTestImageCtx> MockCreateRequest;
   typedef librbd::image::CloneRequest<librbd::MockTestImageCtx> MockCloneRequest;
+  typedef librbd::image::GetMetadataRequest<librbd::MockTestImageCtx> MockGetMetadataRequest;
   typedef CreateImageRequest<librbd::MockTestImageCtx> MockCreateImageRequest;
   typedef OpenImageRequest<librbd::MockTestImageCtx> MockOpenImageRequest;
   typedef CloseImageRequest<librbd::MockTestImageCtx> MockCloseImageRequest;
@@ -247,6 +290,16 @@ public:
                          snap_name.c_str(), m_remote_io_ctx,
                          clone_name.c_str(), parent_image_ctx->features,
                          &order, 0, 0);
+  }
+
+  void expect_get_pool_metadata(
+      MockGetMetadataRequest &mock_get_metadata_request,
+      const std::map<std::string, bufferlist>& pairs, int r) {
+    EXPECT_CALL(mock_get_metadata_request, send())
+      .WillOnce(Invoke([this, &mock_get_metadata_request, pairs, r]() {
+            *mock_get_metadata_request.pairs = pairs;
+            m_threads->work_queue->queue(mock_get_metadata_request.on_finish, r);
+          }));
   }
 
   void expect_create_image(MockCreateRequest &mock_create_request,
@@ -356,7 +409,9 @@ TEST_F(TestMockImageReplayerCreateImageRequest, Create) {
   librbd::MockTestImageCtx mock_remote_image_ctx(*m_remote_image_ctx);
   MockCreateRequest mock_create_request;
 
+  MockGetMetadataRequest mock_get_metadata_request;
   InSequence seq;
+  expect_get_pool_metadata(mock_get_metadata_request, {}, 0);
   expect_create_image(mock_create_request, m_local_io_ctx, 0);
 
   C_SaferCond ctx;
@@ -369,11 +424,64 @@ TEST_F(TestMockImageReplayerCreateImageRequest, Create) {
   ASSERT_EQ(0, ctx.wait());
 }
 
+TEST_F(TestMockImageReplayerCreateImageRequest, CreatePoolConfigOverrides) {
+  // "rbd config pool set <pool> <key> <value>" stores the override in the
+  // pool itself, not in the daemon's config. Neither option can change at
+  // runtime, so both must reach image creation through the request's own
+  // copy of the config.
+  std::map<std::string, bufferlist> pool_metadata;
+  pool_metadata["conf_rbd_default_data_pool"].append("local-data-pool");
+  pool_metadata["conf_rbd_journal_pool"].append("local-journal-pool");
+
+  librbd::MockTestImageCtx mock_remote_image_ctx(*m_remote_image_ctx);
+  MockCreateRequest mock_create_request;
+
+  MockGetMetadataRequest mock_get_metadata_request;
+  InSequence seq;
+  expect_get_pool_metadata(mock_get_metadata_request, pool_metadata, 0);
+  expect_create_image(mock_create_request, m_local_io_ctx, 0);
+
+  C_SaferCond ctx;
+  MockThreads mock_threads(m_threads);
+  MockCreateImageRequest *request = create_request(&mock_threads, "global uuid",
+                                                   "remote uuid", "image name",
+                                                   "101241a7c4c9",
+                                                   mock_remote_image_ctx, &ctx);
+  request->send();
+  ASSERT_EQ(0, ctx.wait());
+  ASSERT_EQ("local-data-pool", mock_create_request.data_pool);
+  ASSERT_EQ("local-journal-pool", mock_create_request.journal_pool);
+}
+
+TEST_F(TestMockImageReplayerCreateImageRequest, CreatePoolConfigOverridesError) {
+  // failing to read the overrides should not fail the bootstrap: the image
+  // is created with the daemon's config, as librbd would do
+  librbd::MockTestImageCtx mock_remote_image_ctx(*m_remote_image_ctx);
+  MockCreateRequest mock_create_request;
+
+  MockGetMetadataRequest mock_get_metadata_request;
+  InSequence seq;
+  expect_get_pool_metadata(mock_get_metadata_request, {}, -EIO);
+  expect_create_image(mock_create_request, m_local_io_ctx, 0);
+
+  C_SaferCond ctx;
+  MockThreads mock_threads(m_threads);
+  MockCreateImageRequest *request = create_request(&mock_threads, "global uuid",
+                                                   "remote uuid", "image name",
+                                                   "101241a7c4c9",
+                                                   mock_remote_image_ctx, &ctx);
+  request->send();
+  ASSERT_EQ(0, ctx.wait());
+  ASSERT_EQ("", mock_create_request.journal_pool);
+}
+
 TEST_F(TestMockImageReplayerCreateImageRequest, CreateError) {
   librbd::MockTestImageCtx mock_remote_image_ctx(*m_remote_image_ctx);
   MockCreateRequest mock_create_request;
 
+  MockGetMetadataRequest mock_get_metadata_request;
   InSequence seq;
+  expect_get_pool_metadata(mock_get_metadata_request, {}, 0);
   expect_create_image(mock_create_request, m_local_io_ctx, -EINVAL);
 
   C_SaferCond ctx;
@@ -396,7 +504,9 @@ TEST_F(TestMockImageReplayerCreateImageRequest, CloneGetGlobalImageIdError) {
 
   librbd::MockTestImageCtx mock_remote_clone_image_ctx(*remote_clone_image_ctx);
 
+  MockGetMetadataRequest mock_get_metadata_request;
   InSequence seq;
+  expect_get_pool_metadata(mock_get_metadata_request, {}, 0);
   expect_ioctx_create(m_remote_io_ctx);
   expect_ioctx_create(m_local_io_ctx);
   expect_get_parent_global_image_id(m_remote_io_ctx, "global uuid", -ENOENT);
@@ -422,7 +532,9 @@ TEST_F(TestMockImageReplayerCreateImageRequest, CloneGetLocalParentImageIdError)
 
   librbd::MockTestImageCtx mock_remote_clone_image_ctx(*remote_clone_image_ctx);
 
+  MockGetMetadataRequest mock_get_metadata_request;
   InSequence seq;
+  expect_get_pool_metadata(mock_get_metadata_request, {}, 0);
   expect_ioctx_create(m_remote_io_ctx);
   expect_ioctx_create(m_local_io_ctx);
   expect_get_parent_global_image_id(m_remote_io_ctx, "global uuid", 0);
@@ -451,7 +563,9 @@ TEST_F(TestMockImageReplayerCreateImageRequest, CloneOpenRemoteParentError) {
   librbd::MockTestImageCtx mock_remote_clone_image_ctx(*remote_clone_image_ctx);
   MockOpenImageRequest mock_open_image_request;
 
+  MockGetMetadataRequest mock_get_metadata_request;
   InSequence seq;
+  expect_get_pool_metadata(mock_get_metadata_request, {}, 0);
   expect_ioctx_create(m_remote_io_ctx);
   expect_ioctx_create(m_local_io_ctx);
   expect_get_parent_global_image_id(m_remote_io_ctx, "global uuid", 0);
@@ -495,7 +609,9 @@ TEST_F(TestMockImageReplayerCreateImageRequest, CloneParentImageSyncing) {
   MockOpenImageRequest mock_open_image_request;
   MockCloseImageRequest mock_close_image_request;
 
+  MockGetMetadataRequest mock_get_metadata_request;
   InSequence seq;
+  expect_get_pool_metadata(mock_get_metadata_request, {}, 0);
   expect_ioctx_create(m_remote_io_ctx);
   expect_ioctx_create(m_local_io_ctx);
   expect_get_parent_global_image_id(m_remote_io_ctx, "global uuid", 0);
@@ -539,7 +655,9 @@ TEST_F(TestMockImageReplayerCreateImageRequest, CloneError) {
   MockOpenImageRequest mock_open_image_request;
   MockCloseImageRequest mock_close_image_request;
 
+  MockGetMetadataRequest mock_get_metadata_request;
   InSequence seq;
+  expect_get_pool_metadata(mock_get_metadata_request, {}, 0);
   expect_ioctx_create(m_remote_io_ctx);
   expect_ioctx_create(m_local_io_ctx);
   expect_get_parent_global_image_id(m_remote_io_ctx, "global uuid", 0);
@@ -585,7 +703,9 @@ TEST_F(TestMockImageReplayerCreateImageRequest, CloneRemoteParentCloseError) {
   MockOpenImageRequest mock_open_image_request;
   MockCloseImageRequest mock_close_image_request;
 
+  MockGetMetadataRequest mock_get_metadata_request;
   InSequence seq;
+  expect_get_pool_metadata(mock_get_metadata_request, {}, 0);
   expect_ioctx_create(m_remote_io_ctx);
   expect_ioctx_create(m_local_io_ctx);
   expect_get_parent_global_image_id(m_remote_io_ctx, "global uuid", 0);
