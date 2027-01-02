@@ -67,8 +67,13 @@ function write_during_backfill() {
     local action=$2
 
     # Start writes before changing placement, so requests can be requeued
-    # and compete with recovery while the throttle is saturated.
-    timeout 90 rados -p throttle bench 10 write -t 32 -b 4096 \
+    # and compete with recovery while the throttle is saturated. Cyanstore
+    # takes 64K for each object, whatever its size, so let the objects be that
+    # large. osd.0 can get a copy of every object, and its store has 1G: a fast
+    # host would fill it in these 5 seconds, and the write after that waits for
+    # ever. So stop after 5000 objects, which are 80000 writes.
+    timeout 90 rados -p throttle bench 5 write -t 32 -b 4096 -O 65536 \
+        --max-objects 5000 \
         --run-name "$action" --no-cleanup \
         > "$dir/write-$action.log" 2>&1 &
     bench_pid=$!
@@ -94,7 +99,7 @@ function test_throttle_backfill() {
     local id
     for id in 0 1 2 3; do
         run_crimson_osd $dir $id --osd-objectstore=cyanstore \
-            --crimson-memory=512M \
+            --crimson-memory=2G \
             --crimson-reactor-backend=epoll --crimson-osd-scheduler-concurrency=3 \
             --osd-op-queue="$scheduler" --osd-op-queue-cut-off=high \
             --osd-mclock-profile=high_recovery_ops || return 1
