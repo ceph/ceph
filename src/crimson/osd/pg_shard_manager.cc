@@ -4,6 +4,9 @@
 #include "crimson/osd/pg_shard_manager.h"
 
 #include <functional>
+#include <vector>
+
+#include <seastar/coroutine/parallel_for_each.hh>
 
 #include "crimson/osd/pg.h"
 
@@ -15,11 +18,121 @@ namespace {
 
 namespace crimson::osd {
 
+using crimson::os::FuturizedStore;
+
+/**
+ * remove_pg_if_marked
+ *
+ * ceph-objectstore-tool marks a PG while it imports or removes it, with the
+ * key "_remove" in the omap of the pgmeta object. A PG that still has the
+ * mark is not complete. As the classic OSD (see PG::_has_removal_flag()),
+ * remove what is left of it.
+ *
+ * Must run on the core that owns the collection.
+ *
+ * @return true if the PG was marked, and was removed
+ */
+static seastar::future<bool> remove_pg_if_marked(
+  FuturizedStore &store,
+  store_index_t store_index,
+  spg_t pgid)
+{
+  using Shard = FuturizedStore::Shard;
+  const auto backend = store.get_backend_store(store_index);
+  const coll_t cid{pgid};
+  const ghobject_t pgmeta_oid = pgid.make_pgmeta_oid();
+
+  auto coll = co_await crimson::os::with_store<&Shard::open_collection>(
+    backend, cid);
+  const Shard::omap_keys_t mark{"_remove"};
+  const auto found = co_await crimson::os::with_store<&Shard::omap_get_values>(
+    backend, coll, pgmeta_oid, mark, 0
+  ).handle_error(
+    crimson::ct_error::enoent::handle([] {
+      return Shard::omap_values_t{};
+    }),
+    crimson::ct_error::assert_all("error reading the pgmeta object"));
+  if (found.empty()) {
+    co_return false;
+  }
+
+  logger().warn(
+    "load_pgs: removing {}: its import or removal by ceph-objectstore-tool "
+    "was not completed", pgid);
+  const uint64_t max_objects =
+    crimson::common::local_conf()->osd_target_transaction_size;
+  uint64_t num_removed = 0;
+  ghobject_t next;
+  while (true) {
+    auto [objects, after] =
+      co_await crimson::os::with_store<&Shard::list_objects>(
+        backend, coll, next, ghobject_t::get_max(), max_objects, 0);
+    if (objects.empty()) {
+      break;
+    }
+    ceph::os::Transaction t;
+    for (const auto &obj : objects) {
+      if (obj != pgmeta_oid) {
+        t.remove(cid, obj);
+        ++num_removed;
+      }
+    }
+    if (!t.empty()) {
+      co_await crimson::os::with_store_do_transaction(
+        backend, coll, std::move(t));
+    }
+    next = after;
+  }
+
+  // The mark goes last, together with the collection: if we are interrupted,
+  // the next start continues the removal.
+  ceph::os::Transaction t;
+  t.remove(cid, pgmeta_oid);
+  t.remove_collection(cid);
+  co_await crimson::os::with_store_do_transaction(
+    backend, coll, std::move(t));
+  logger().info("load_pgs: removed {} ({} objects)", pgid, num_removed);
+  co_return true;
+}
+
+/// Remove the PGs that ceph-objectstore-tool left incomplete.
+/// Returns the other collections.
+static seastar::future<std::vector<FuturizedStore::coll_core_t>>
+remove_marked_pgs(
+  FuturizedStore &store,
+  std::vector<FuturizedStore::coll_core_t> colls)
+{
+  std::vector<FuturizedStore::coll_core_t> remaining;
+  remaining.reserve(colls.size());
+  co_await seastar::coroutine::parallel_for_each(
+    colls,
+    [&store, &remaining](
+      const FuturizedStore::coll_core_t &coll_core) -> seastar::future<> {
+      const auto &[coll, location] = coll_core;
+      const auto [core, store_index] = location;
+      bool removed = false;
+      if (spg_t pgid; coll.is_pg(&pgid)) {
+        // NULL_CORE: the store is not divided among the cores
+        removed = co_await seastar::smp::submit_to(
+          core == NULL_CORE ? PRIMARY_CORE : core,
+          [&store, store_index, pgid] {
+            return remove_pg_if_marked(store, store_index, pgid);
+          });
+      }
+      if (!removed) {
+        remaining.push_back(coll_core);
+      }
+    });
+  co_return remaining;
+}
+
 seastar::future<> PGShardManager::load_pgs(crimson::os::FuturizedStore& store)
 {
   ceph_assert(seastar::this_shard_id() == PRIMARY_CORE);
   return store.list_collections(
-  ).then([this](auto colls_cores) {
+  ).then([&store](auto colls_cores) {
+    return remove_marked_pgs(store, std::move(colls_cores));
+  }).then([this](auto colls_cores) {
     return seastar::parallel_for_each(
       colls_cores,
       [this](auto coll_core) {
