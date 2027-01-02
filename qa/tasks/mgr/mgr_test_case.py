@@ -274,8 +274,13 @@ class MgrTestCase(CephTestCase):
         """
         ip_addr = cls.mgr_cluster.get_mgr_map()['active_addr'].split(':')[0]
 
+        # Stop every mgr before failing any: a standby that is still running
+        # when the active is failed takes over and opens CephFS sessions,
+        # and if it is killed before its next beacon reports them, nothing
+        # blocklists them and the MDS evicts them 300s later with a warning.
         for mgr_id in cls.mgr_cluster.mgr_ids:
             cls.mgr_cluster.mgr_stop(mgr_id)
+        for mgr_id in cls.mgr_cluster.mgr_ids:
             cls.mgr_cluster.mgr_fail(mgr_id)
 
         cls._assign_module_ports(ip_addr, module_name, config_name, min_port)
