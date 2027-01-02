@@ -21,6 +21,8 @@ class LogNode;
 using LogNodeRef = TCachedExtentRef<LogNode>;
 constexpr uint8_t OW_SIZE = 2;
 constexpr uint8_t BATCH_CREATE_SIZE = 50;
+// the most LogNodes that one walk cleans, to keep the transaction small
+constexpr unsigned MAX_CLEANED_NODES = 64;
 
 /**
  * pending_keys_t
@@ -55,6 +57,11 @@ public:
   bool empty() const { return remaining == 0; }
   size_t size() const { return remaining; }
 
+  // Whether @key was in the set at the start, struck off or not.
+  bool contains(std::string_view key) const {
+    return std::binary_search(keys.begin(), keys.end(), key);
+  }
+
   // Strike @key off the set, reporting whether it was still in it.
   bool take(std::string_view key) {
     auto iter = std::lower_bound(keys.begin(), keys.end(), key);
@@ -74,6 +81,27 @@ private:
   std::vector<std::string_view> keys;
   std::vector<bool> live;
   size_t remaining = 0;
+};
+
+/**
+ * Finds old live copies of non-log keys. visit() the LogNodes from the head to
+ * the tail: the first copy is the valid one. Log and dup keys are written once.
+ */
+class stale_keys_t {
+public:
+  // Keys of @node with a newer copy in a visited LogNode, as views into @node
+  std::vector<std::string_view> visit(const LogNode &node);
+
+  // Whether the stale value that visit() saw goes on in the next older LogNode
+  bool in_stale_value() const { return stale_value_goes_on; }
+
+private:
+  // live keys of the LogNodes visited so far
+  std::set<std::string, std::less<>> newer;
+  // the chunk with which a multi-block value goes on in the next older LogNode
+  std::string chunk_key;
+  uint64_t chunk_idx = 0;
+  bool stale_value_goes_on = false;
 };
 
 /*
@@ -167,8 +195,7 @@ public:
    *
    *  1) Resolve LOG from onode.
    *  2) Collect LOG list's key–values in the range [first, last] with find_kvs().
-   *  3) Initialize an output pair (complete flag, result map), seed it with LOG entries.
-   *  4) Merge base entries into the result map.
+   *  3) Return as many of them as @config allows, and whether these are all.
    *
    * @param root    LOG root the higher layer passed in.
    * @param t       Transaction context
@@ -230,7 +257,7 @@ public:
   /**
    * omap_clear
    *
-   * clear all entires in object's LOG list 
+   * Remove all entries and free every LogNode of both lists, also the heads.
    *
    * @param root       LOG root the higher layer passed in.
    * @param t          Transaction context 
@@ -267,6 +294,8 @@ public:
   ) final;
 
 
+  // Add the live entries with a key in [first, last] to @kvs, with the newest
+  // value of each key.
   omap_list_iertr::future<>
   find_kvs(Transaction &t, laddr_t dst, const std::optional<std::string> &first,
     const std::optional<std::string> &last, std::map<std::string, bufferlist> &kvs);
@@ -277,6 +306,7 @@ public:
   log_load_extent_iertr::future<TCachedExtentRef<T>> log_load_extent(
     Transaction &t, laddr_t laddr, std::string begin, std::string end);
 
+  // The newest live value of @key in the list at @dst
   omap_get_value_ret find_kv(Transaction &t, laddr_t dst, const std::string &key);
 
   /**
@@ -303,88 +333,64 @@ public:
     const ceph::bufferlist &value);
 
   /**
-   * remove_kv
-   *
-   * This function searches for the given @key starting from the LogNode
-   * identified by @dst and recursively traverses the prev chain until
-   * the key is found or the chain is exhausted.
-   *
-   * When the key is found, the corresponding entry is marked as removed
-   * in the node's deletion bitmap. If the node becomes empty as a result,
-   * it may be removed from the chain via remove_node().
-   * For a single-block key, the search stops at the first (newest) match,
-   * so callers must make sure that no duplicate copies of a non-log
-   * (non-time-series) key are left in the chain. For a multi-block key,
-   * every chunk node of the key is removed, including the chunks of older
-   * multi-block copies, and the search continues until it removes a
-   * single-block copy of the key or reaches the end of the chain.
-   *
-   * @param t     Transaction context.
-   * @param dst   Logical address of the LogNode to start searching from.
-   * @param key   The key to be removed.
-   * @param next  The next newer LogNode, whose prev address is @dst
-   *              (nullptr if @dst is the head).
-   */
-
-  omap_rm_key_ret remove_kv(Transaction &t, laddr_t dst, const std::string &key,
-    LogNodeRef next);
-
-  /**
    * remove_kv_set
    *
-   * Batched form of remove_kv() for an arbitrary (non-contiguous) key set:
-   * traverses the prev chain from @dst exactly once instead of once per key,
-   * and stops as soon as every key has been accounted for. Removing K keys
-   * with remove_kv() costs O(K * chain length) - and a miss always walks the
-   * whole chain - which dominates large pgmeta transactions.
+   * Remove the keys in @keys from the list at @dst in one walk: a walk for each
+   * key dominates large pgmeta transactions.
    *
    * Unlike remove_kvs(), this does not delete a key range: only keys present
    * in @keys are removed, so keys that merely sort between them are left
    * alone.
    *
-   * @param t                Transaction context.
-   * @param dst              Logical address of the LogNode to start from.
-   * @param keys             In/out. Keys to remove; each key found and
-   *                         removed is struck off, so on return the set holds
-   *                         the keys that were not present.
-   * @param multi_block_keys Out. Keys whose value spans several LogNodes.
-   *                         These are not touched here; the caller must pass
-   *                         each of them to remove_kv(), which knows how to
-   *                         unlink an entire chunk chain.
-   * @param next             The next newer LogNode, whose prev address is
-   *                         @dst (nullptr if @dst is the head).
+   * A list written by an older version can have older copies of a non-log key,
+   * which do no harm while there is a newer one. To set a key again, it is
+   * enough to remove the newest. To remove it for good, use @all_copies.
+   *
+   * @param keys        In/out. Unless @all_copies, the keys that were found are
+   *                    struck off, and the walk ends when none is left.
+   * @param all_copies  Walk the whole list and remove every copy.
+   * @param clean       Also call clean_node(). Only with @all_copies.
    */
   omap_rm_key_ret remove_kv_set(Transaction &t, laddr_t dst,
-    pending_keys_t &keys,
-    std::vector<std::string> &multi_block_keys,
-    LogNodeRef next);
+    pending_keys_t &keys, bool all_copies, bool clean = false);
+
+  struct clean_state_t {
+    stale_keys_t stale_keys;
+    unsigned cleaned = 0;
+  };
+
+  /**
+   * clean_node
+   *
+   * Clean what older versions left behind in @node: copies of non-log keys that
+   * have a newer live copy, and LogNodes without any live entry. A walk cleans
+   * only MAX_CLEANED_NODES, and the rest of the last value: no transaction
+   * leaves a value without its last chunks.
+   *
+   * @param node     In/out. Its mutable version if this changes it.
+   * @param changed  In/out. If set, and @node has no live entry, the caller
+   *                 must call remove_node().
+   */
+  void clean_node(Transaction &t, clean_state_t &state, LogNodeRef &node,
+    bool &changed, bool is_head);
 
   /**
    * remove_kvs
    *
-   * Starting at logical address dst, this loads a LogNode extent,
-   * gathers entries in the [first, last] range, and decides
-   * whether the current extent can be removed
-   * If so, it removes the extent and fixes the prev address of
-   * @next; if @next is nullptr (@dst is the head), the head is
-   * reinitialized in place instead (see remove_node()). Then it
-   * recurses to the next older extent, unless @first is a log key and
-   * every log entry in this extent is older than @first.
+   * Remove the entries with a key in [first, last] from the list at @dst, free
+   * LogNodes without live entries, and clean the others, see clean_node(). If
+   * @first is a log key, the walk ends at the first LogNode whose log entries
+   * are all older.
    *
    * @param t       Transaction context.
-   * @param dst     Logical address of the starting extent
-   * @param first   lower key bound (optional).
-   * @param last    upper key bound (optional). Empty string => unbounded.
-   * @param next    The next newer LogNode, whose prev address is dst (used to
-   *                fix the link when dst is removed). For the initial call at
-   *                the head, pass nullptr.
+   * @param dst     Head of the list
+   * @param first   lower key bound. An empty string is before all keys.
+   * @param last    upper key bound. Nothing is removed if it is before @first.
    *
    * @return omap_rm_key_ret 
    */
   omap_rm_key_ret remove_kvs(Transaction &t, laddr_t dst,
-    std::optional<std::string> first, 
-    std::optional<std::string> last,
-    LogNodeRef next);
+    std::string first, std::string last);
 
   
   /**
@@ -402,8 +408,10 @@ public:
    * @param mut   The LogNode to be removed or re-initialized.
    * @param next  The next newer LogNode, whose prev address is @mut
    *              (nullptr if @mut is the head).
+   *
+   * @return @next, as changed here, or @mut if it is the head
    */
-  LogManager::omap_rm_key_ret remove_node(Transaction &t,
+  omap_rm_key_iertr::future<LogNodeRef> remove_node(Transaction &t,
     LogNodeRef mut,
     LogNodeRef next);
 
@@ -436,15 +444,15 @@ public:
    *        |        (earlier chunk)        |
    *        +-------------------------------+
    *
+   * A chunk is the first entry of its LogNode. Only the LogNode with the last
+   * chunk can have other entries behind it, as it becomes the head of the list.
    */
-  omap_get_value_iertr::future<>
-  find_multi_block_kv(Transaction &t, const std::string &key,
-    LogNodeRef extent, bufferlist &buf);
-  omap_list_iertr::future<>
-  find_multi_block_kvs(Transaction &t, LogNodeRef extent,
-    const std::optional<std::string> &first,
-    const std::optional<std::string> &last,
-    std::map<std::string, bufferlist> &kvs);
+  // Read the value whose last chunk, which must be live, is in @extent. The
+  // chunks before it are in the next older LogNodes, one in each. Returns the
+  // LogNode with the first chunk.
+  omap_list_iertr::future<LogNodeRef>
+  read_multi_block_val(Transaction &t, LogNodeRef extent, bufferlist &val);
+
   // The address to chain a new node to, in front of node: node itself, or,
   // if node has no live entries, node's prev after node is removed.
   omap_set_key_iertr::future<laddr_t>

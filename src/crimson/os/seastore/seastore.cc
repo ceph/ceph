@@ -21,6 +21,7 @@
 
 #include "common/JSONFormatter.h"
 #include "common/safe_io.h"
+#include "include/ceph_hash.h"
 #include "include/stringify.h"
 #include "include/uuid_fmt.h"
 #include "os/Transaction.h"
@@ -1473,6 +1474,145 @@ get_ranges(CollectionRef ch,
   return ranges;
 }
 
+base_iertr::future<ghobject_t>
+SeaStore::Shard::_get_listed_name(
+  Transaction &t,
+  const coll_t cid,
+  ghobject_t listed) const
+{
+  LOG_PREFIX(SeaStoreS::_get_listed_name);
+  // An object without a locator key, as nearly all are, has the hash of its
+  // name. This misses a key only if both 32 bit hashes are the same by chance.
+  std::string hashed = listed.hobj.nspace;
+  if (!hashed.empty()) {
+    hashed += '\037';
+  }
+  hashed += listed.hobj.oid.name;
+  if (listed.hobj.is_temp() ||
+      ceph_str_hash_rjenkins(hashed.data(), hashed.length()) ==
+        listed.hobj.get_hash()) {
+    co_return listed;
+  }
+  auto onode = co_await onode_manager->get_onode(t, cid, listed
+  ).handle_error_interruptible(
+    base_iertr::pass_further{},
+    crimson::ct_error::assert_all(
+      "Invalid error in SeaStoreS::_get_listed_name: onode listed but "
+      "not found"));
+  auto bl = co_await _get_attr(t, *onode, OI_ATTR
+  ).handle_error_interruptible(
+    crimson::ct_error::enodata::handle([](auto) {
+      return seastar::make_ready_future<ceph::bufferlist>();
+    }),
+    base_iertr::pass_further{});
+  if (bl.length() == 0) {
+    co_return listed;
+  }
+  try {
+    const object_info_t oi(bl);
+    auto named = listed;
+    named.hobj.set_key(oi.soid.get_key());
+    // or it is not the info of this object
+    if (named.hobj == oi.soid) {
+      listed = std::move(named);
+    }
+  } catch (const ceph::buffer::error &e) {
+    WARNT("cannot decode the object info of {}: {}", t, listed, e.what());
+  }
+  co_return listed;
+}
+
+// A locator key takes the place of the name in the hash and in the order of the
+// objects, so the order of the onode tree is wrong only among objects with the
+// same hash and namespace. These two are where they begin and end.
+static ghobject_t get_hash_begin(const ghobject_t &oid)
+{
+  return ghobject_t(
+    oid.shard_id, oid.hobj.pool, oid.hobj.get_bitwise_key_u32(),
+    oid.hobj.nspace, std::string(), snapid_t(0), 0);
+}
+
+static ghobject_t get_hash_end(const ghobject_t &oid)
+{
+  auto ret = get_hash_begin(oid);
+  // there is no namespace between the two
+  ret.hobj.nspace.push_back('\0');
+  return ret;
+}
+
+OnodeManager::list_onodes_ret
+SeaStore::Shard::_list_objects_by_name(
+  Transaction &t,
+  const coll_t cid,
+  const ghobject_t start,
+  const ghobject_t end,
+  const uint64_t limit) const
+{
+  // More objects only have the same hash if they have the same locator key. The
+  // tree order is right then, and reading them all is slow.
+  constexpr uint64_t max_same_hash = 1024;
+  assert(!end.is_max());
+  // the caller continues from the first object that it does not get
+  const uint64_t wanted = std::max(limit, limit + 1);
+  const auto end_hash = get_hash_begin(end);
+  std::vector<ghobject_t> objects;
+  auto pos = start;
+  while (pos < end && objects.size() < wanted) {
+    if (pos < end_hash && pos == get_hash_begin(pos)) {
+      auto [listed, next] = co_await onode_manager->list_onodes(
+        t, cid, pos, end_hash, wanted - objects.size());
+      if (next.is_max()) {
+        pos = end;
+      } else {
+        // leave the objects of a hash that is not complete to the code below
+        pos = get_hash_begin(next);
+        std::erase_if(listed, [&pos](const auto &o) { return o >= pos; });
+      }
+      const auto num_sorted = objects.size();
+      for (const auto &o : listed) {
+        auto named = co_await _get_listed_name(t, cid, o);
+        objects.push_back(std::move(named));
+      }
+      std::sort(objects.begin() + num_sorted, objects.end());
+      if (pos >= end || objects.size() >= wanted) {
+        break;
+      }
+    }
+
+    // a single hash: the tree cannot tell which objects are in the range
+    const auto hash_end = get_hash_end(pos);
+    auto [listed, next] = co_await onode_manager->list_onodes(
+      t, cid, get_hash_begin(pos), hash_end, max_same_hash + 1);
+    if (listed.size() <= max_same_hash) {
+      const auto num_sorted = objects.size();
+      for (const auto &o : listed) {
+        auto named = co_await _get_listed_name(t, cid, o);
+        if (named >= pos && named < end) {
+          objects.push_back(std::move(named));
+        }
+      }
+      std::sort(objects.begin() + num_sorted, objects.end());
+      pos = hash_end;
+      continue;
+    }
+    std::tie(listed, next) = co_await onode_manager->list_onodes(
+      t, cid, pos, std::min(end, hash_end), wanted - objects.size());
+    for (const auto &o : listed) {
+      auto named = co_await _get_listed_name(t, cid, o);
+      objects.push_back(std::move(named));
+    }
+    pos = next.is_max() ? end : next;
+  }
+
+  auto next = end;
+  if (objects.size() > limit) {
+    next = objects[limit];
+    objects.resize(limit);
+  }
+  co_return OnodeManager::list_onodes_bare_ret{
+    std::move(objects), std::move(next)};
+}
+
 seastar::future<std::tuple<std::vector<ghobject_t>, ghobject_t>>
 SeaStore::Shard::list_objects(CollectionRef ch,
 			      const ghobject_t& start,
@@ -1491,8 +1631,12 @@ SeaStore::Shard::list_objects(CollectionRef ch,
     RetType(std::vector<ghobject_t>(), start),
     std::move(limit),
     [this, ch, start, end, op_flags](auto& ret, auto& limit) {
-    return repeat_eagain([this, ch, start, end, &limit, &ret, op_flags] {
+    return repeat_eagain([this, ch, start, end, max=limit, &limit, &ret,
+			  op_flags] {
       ++(shard_stats.repeat_read_num);
+      // drop what an attempt that hit a conflict has collected
+      ret = RetType(std::vector<ghobject_t>(), start);
+      limit = max;
 
       return transaction_manager->with_transaction_intr(
         Transaction::src_t::READ,
@@ -1532,9 +1676,12 @@ SeaStore::Shard::list_objects(CollectionRef ch,
 		auto pend = ite->second;
 		ranges.pop_front();
 		DEBUGT("pstart {}, pend {}, limit {} ...", t, pstart, pend, limit);
-		return onode_manager->list_onodes(
-		  t, ch->get_cid(), pstart, pend, limit
-		).si_then([&limit, &ret, pend, &t, last=ranges.empty(), end, FNAME]
+		auto listing = ch->get_cid().is_pg() ?
+		  _list_objects_by_name(
+		    t, ch->get_cid(), pstart, pend, limit) :
+		  onode_manager->list_onodes(
+		    t, ch->get_cid(), pstart, pend, limit);
+		return std::move(listing).si_then([&limit, &ret, pend, &t, last=ranges.empty(), end, FNAME]
 			  (auto &&_ret) mutable {
 		  auto &next_objects = std::get<0>(_ret);
 		  auto &ret_objects = std::get<0>(ret);
@@ -2060,10 +2207,14 @@ SeaStore::Shard::omap_iterate(
   assert(store_active);
   ++(shard_stats.read_num);
   ++(shard_stats.pending_read_num);
+  // A retry goes on after the last visited leaf, see start_from. If the caller
+  // drops what it has got on a conflict, it needs all entries again.
+  auto first = start_from;
   return seastar::do_with(
     std::move(start_from),
     uint32_t(0),
-    [this, ch, &oid, callback, op_flags, on_conflict] (
+    [this, ch, &oid, callback, op_flags, on_conflict,
+     first=std::move(first)] (
     auto &start_from, auto &conflict_counter)
   {
     return repeat_with_onode<ObjectStore::omap_iter_ret_t>(
@@ -2073,7 +2224,8 @@ SeaStore::Shard::omap_iterate(
       "omap_iterate",
       op_type_t::OMAP_ITERATE,
       op_flags,
-      [this, &start_from, callback, on_conflict, &conflict_counter](auto &t, auto &onode)
+      [this, &start_from, callback, on_conflict, first,
+       &conflict_counter](auto &t, auto &onode)
     {
       ceph_assert(conflict_counter < std::numeric_limits<uint32_t>::max());
       conflict_counter++;
@@ -2083,6 +2235,7 @@ SeaStore::Shard::omap_iterate(
 	if (ret == ObjectStore::omap_iter_ret_t::STOP) {
 	  return base_iertr::make_ready_future<ObjectStore::omap_iter_ret_t>(ret);
 	}
+	start_from = first;
       }
       auto root = select_log_omap_root(onode);
       return omaptree_iterate(
@@ -2594,6 +2747,7 @@ SeaStore::Shard::_do_transaction_step(
     }
     if (op->op == Transaction::OP_CLONE
 	|| op->op == Transaction::OP_COLL_MOVE_RENAME
+	|| op->op == Transaction::OP_TRY_RENAME
 	|| op->op == Transaction::OP_CLONERANGE2) {
       OnodeRef& d_onode = onodes.slot(op->cid, op->dest_oid);
       if (!d_onode) {
@@ -2859,9 +3013,14 @@ SeaStore::Shard::_do_transaction_step(
           dstoff);
       }
       case Transaction::OP_COLL_MOVE_RENAME:
+      case Transaction::OP_TRY_RENAME:
       {
-        DEBUGT("op COLL_MOVE_RENAME, oid={}, dest oid={} ...",
-               *ctx.transaction, oid, i.get_oid(op->dest_oid));
+        // without a source object, its get_onode() returns enoent, see below
+        DEBUGT("op {}, oid={}, dest oid={} ...",
+               *ctx.transaction,
+               op->op == Transaction::OP_TRY_RENAME ?
+                 "TRY_RENAME" : "COLL_MOVE_RENAME",
+               oid, i.get_oid(op->dest_oid));
 	ceph_assert(op->cid == op->dest_cid);
         auto &target_onode = onodes.slot(op->cid, op->dest_oid);
 	return _rename(
@@ -2881,7 +3040,7 @@ SeaStore::Shard::_do_transaction_step(
     }
   }).handle_error_interruptible(
     tm_iertr::pass_further{},
-    crimson::ct_error::enoent::handle([FNAME, op, &i] {
+    crimson::ct_error::enoent::handle([&ctx, FNAME, op, &i] {
       using ceph::os::Transaction;
       //OMAP_CLEAR, TRUNCATE, REMOVE etc ops will tolerate absent onode.
       if (op->op == Transaction::OP_CLONERANGE ||
@@ -2892,22 +3051,34 @@ SeaStore::Shard::_do_transaction_step(
           op->op == Transaction::OP_OMAP_RMKEYS ||
           op->op == Transaction::OP_OMAP_RMKEYRANGE ||
           op->op == Transaction::OP_OMAP_SETHEADER) {
+        ERRORT("op {} on missing object, cid={}, oid={}",
+               *ctx.transaction, (uint32_t)op->op,
+               i.get_cid(op->cid), i.get_oid(op->oid));
         ceph_abort_msg("unexpected enoent error");
       }
       // For SETATTR, SETATTRS, RMATTR operations, log error but don't abort
       // This can happen during snapshot trimming when objects are in corrupted state
       // We must decode and skip the operation parameters to keep the iterator in sync
+      if (op->op == Transaction::OP_SETATTR ||
+          op->op == Transaction::OP_SETATTRS ||
+          op->op == Transaction::OP_RMATTR) {
+        ERRORT("skipping op {} on missing object, cid={}, oid={} - "
+               "object may be in corrupted state",
+               *ctx.transaction, (uint32_t)op->op,
+               i.get_cid(op->cid), i.get_oid(op->oid));
+      } else {
+        DEBUGT("skipping op {} on missing object, cid={}, oid={}",
+               *ctx.transaction, (uint32_t)op->op,
+               i.get_cid(op->cid), i.get_oid(op->oid));
+      }
       if (op->op == Transaction::OP_SETATTR) {
-        ERROR("OP_SETATTR encountered ENOENT - object may be in corrupted state, skipping");
         std::string name = i.decode_string();
         ceph::bufferlist bl;
         i.decode_bl(bl);
       } else if (op->op == Transaction::OP_SETATTRS) {
-        ERROR("OP_SETATTRS encountered ENOENT - object may be in corrupted state, skipping");
         std::map<std::string, bufferlist> to_set;
         i.decode_attrset(to_set);
       } else if (op->op == Transaction::OP_RMATTR) {
-        ERROR("OP_RMATTR encountered ENOENT - object may be in corrupted state, skipping");
         std::string name = i.decode_string();
       }
       return seastar::now();
@@ -3197,25 +3368,35 @@ SeaStore::Shard::_clone_range(
   LOG_PREFIX(SeaStore::_clone_range);
   DEBUGT("src_onode={}, dst_onode={}, src {}~{}, dst {}",
     *ctx.transaction, *src_onode, *dst_onode, srcoff, length, dstoff);
+  if (length == 0) {
+    // nothing to clone, but the destination has to exist afterwards
+    co_await _touch(ctx, *dst_onode);
+    co_return;
+  }
+  const uint64_t src_object_size = src_onode->get_layout().size;
+  if (uint64_t(srcoff) + length > src_object_size) {
+    ERRORT("0x{:x}~0x{:x} is past the end of the source, size 0x{:x}, "
+           "src_onode={}, dst_onode={}",
+           *ctx.transaction, srcoff, length, src_object_size,
+           *src_onode, *dst_onode);
+  }
   const auto &d_object_size = dst_onode->get_layout().size;
   if (srcoff + length > d_object_size) {
     dst_onode->update_onode_size(
       *ctx.transaction,
       std::max<uint64_t>(srcoff + length, d_object_size));
   }
-  return seastar::do_with(
-    ObjectDataHandler(max_object_size),
-    [=, this, &ctx](auto &objHandler) {
-    return objHandler.clone_range(
-      ObjectDataHandler::context_t{
-	*transaction_manager,
-	*ctx.transaction,
-	*src_onode,
-	dst_onode.get()},
-      srcoff,
-      length,
-      dstoff);
-  });
+  ObjectDataHandler objHandler(max_object_size);
+  co_await _maybe_copy_on_write(ctx, *dst_onode, objHandler);
+  co_await objHandler.clone_range(
+    ObjectDataHandler::context_t{
+      *transaction_manager,
+      *ctx.transaction,
+      *src_onode,
+      dst_onode.get()},
+    srcoff,
+    length,
+    dstoff);
 }
 
 SeaStore::Shard::tm_ret
@@ -4189,10 +4370,13 @@ SeaStore::Shard::omaptree_clone(
   assert(store_active);
   LOG_PREFIX(SeaStoreS::omaptree_clone);
   DEBUGT("{} start, list ...", t, type);
-  return trans_intr::repeat([&t, &onode, &d_onode, this, type, FNAME] {
-    return seastar::do_with(
-      std::optional<std::string>(std::nullopt),
-      [&t, &onode, &d_onode, this, type, FNAME](auto &start)
+  // start outlives the loop: each limited listing goes on after its last key
+  return seastar::do_with(
+    std::optional<std::string>(std::nullopt),
+    [&t, &onode, &d_onode, this, type, FNAME](auto &start)
+  {
+    return trans_intr::repeat(
+      [&t, &onode, &d_onode, this, type, FNAME, &start]
     {
       auto config = OMapManager::omap_list_config_t()
         .with_inclusive(false, false);
@@ -4330,9 +4514,10 @@ SeaStore::Shard::omaptree_rm_keyrange(
   assert(store_active);
   LOG_PREFIX(SeaStoreS::omaptree_rm_keyrange);
   auto type = root.get_type();
-  if (first > last) {
-    ERRORT("{} {} > {}, range error", t, type, first, last);
-    ceph_abort();
+  if (last.empty() || first > last) {
+    // No key is in such a range. An empty last does not mean "no end".
+    DEBUGT("{} {} ~ {}, empty range", t, type, first, last);
+    return seastar::now();
   }
   if (root.is_null()) {
     DEBUGT("{} {} ~ {}, null root", t, type, first, last);

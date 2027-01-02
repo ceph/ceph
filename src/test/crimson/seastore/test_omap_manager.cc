@@ -8,7 +8,9 @@
 #include "crimson/os/seastore/cache.h"
 #include "crimson/os/seastore/transaction_manager.h"
 #include "crimson/os/seastore/segment_manager.h"
+#include "crimson/os/seastore/object_data_handler.h"
 #include "crimson/os/seastore/omap_manager.h"
+#include "crimson/os/seastore/omap_manager/btree/omap_btree_node_impl.h"
 #include "crimson/os/seastore/omap_manager/log/log_manager.h"
 
 #include "test/crimson/seastore/test_block.h"
@@ -243,6 +245,42 @@ struct omap_manager_test_t :
         });
     }).unsafe_get();
     return count;
+  }
+
+  template <typename T>
+  CachedExtentRef load_extent(Transaction &t, laddr_t laddr, extent_len_t len) {
+    return with_trans_intr(t, [&, this](auto &t) {
+      return tm->read_extent<T>(t, laddr, len);
+    }).unsafe_get().extent;
+  }
+
+  // All inner nodes of the omap trees, and some of the leaves. They must have
+  // been used before, a lookup sets their key range.
+  std::vector<CachedExtentRef> get_omap_nodes(
+    Transaction &t, unsigned max_leaves) {
+    std::vector<std::pair<laddr_t, extent_len_t>> inners, leaves;
+    with_trans_intr(t, [&, this](auto &t) {
+      return tm->get_lba_manager()->scan_mapped_space(
+        t,
+        [&](paddr_t, extent_len_t len, extent_types_t type, laddr_t laddr) {
+          if (type == extent_types_t::OMAP_INNER) {
+            inners.emplace_back(laddr, len);
+          } else if (type == extent_types_t::OMAP_LEAF &&
+                     leaves.size() < max_leaves) {
+            leaves.emplace_back(laddr, len);
+          }
+        });
+    }).unsafe_get();
+    std::vector<CachedExtentRef> nodes;
+    for (auto &i : inners) {
+      nodes.push_back(
+        load_extent<omap_manager::OMapInnerNode>(t, i.first, i.second));
+    }
+    for (auto &i : leaves) {
+      nodes.push_back(
+        load_extent<omap_manager::OMapLeafNode>(t, i.first, i.second));
+    }
+    return nodes;
   }
 
   // The root extent that the laddr index holds for omap_root, or null.
@@ -734,6 +772,82 @@ TEST_P(omap_manager_test_t, innernode_split_merge_balancing)
     clear(omap_root, *t_clear);
     submit_transaction(std::move(t_clear));
     EXPECT_EQ(count_live_omap_extents(), 0U);
+  });
+}
+
+// The trimmer rewrites nodes of the tree in a transaction that also splits a
+// data extent.
+TEST_P(omap_manager_test_t, rewrite_with_split_data_extent)
+{
+  run_async([this] {
+    constexpr extent_len_t DATA_SIZE = 64 << 10;
+    omap_root_t omap_root = initialize();
+    while (omap_root.get_depth() < 3) {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 64; i++) {
+        set_key(omap_root, *t, rand_name(STR_LEN),
+                rand_buffer(tree_growth_value_size));
+      }
+      submit_transaction(std::move(t));
+    }
+
+    laddr_t data_addr = L_ADDR_NULL;
+    {
+      auto t = create_mutate_transaction();
+      auto extents = with_trans_intr(*t, [this](auto &t) {
+        return tm->alloc_data_extents<ObjectDataBlock>(
+          t,
+          laddr_hint_t::create_fresh_object_data_hint(
+            0, 1, 0, laddr_t::UNIT_SIZE),
+          DATA_SIZE);
+      }).unsafe_get();
+      ASSERT_EQ(extents.size(), 1U);
+      data_addr = extents.front()->get_laddr();
+      submit_transaction(std::move(t));
+    }
+
+    std::vector<CachedExtentRef> to_rewrite;
+    {
+      auto t = create_read_transaction();
+      check_mappings(omap_root, *t);
+      to_rewrite = get_omap_nodes(*t, 8);
+      to_rewrite.push_back(
+        load_extent<ObjectDataBlock>(*t, data_addr, DATA_SIZE));
+    }
+    epm->set_max_extent_size(DATA_SIZE / 8);
+    {
+      auto t = tm->create_transaction(
+        Transaction::src_t::TRIM_DIRTY, "test_rewrite", CACHE_HINT_NOCACHE);
+      with_trans_intr(*t, [this, &to_rewrite](auto &t) {
+        return tm->rewrite_extents(
+          t,
+          to_rewrite,
+          MIN_REWRITE_GENERATION,
+          PLACEMENT_HINT_NULL,
+          seastar::lowres_system_clock::now()
+        ).si_then([this, &t] {
+          return tm->submit_transaction_direct(t);
+        });
+      }).unsafe_get();
+    }
+    epm->set_max_extent_size(0);
+    for (auto &extent : to_rewrite) {
+      EXPECT_FALSE(extent->is_valid());
+    }
+    to_rewrite.clear();
+    check_mappings(omap_root);
+
+    {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 64; i++) {
+        set_random_key(omap_root, *t);
+        rm_key(omap_root, *t, test_omap_mappings.begin()->first);
+      }
+      submit_transaction(std::move(t));
+    }
+    check_mappings(omap_root);
+    replay();
+    check_mappings(omap_root);
   });
 }
 
@@ -1650,7 +1764,7 @@ TEST_P(log_manager_fastinfo_test_t, fastinfo_after_multi_block_entry)
     {
       auto t = create_read_transaction();
       auto node = read_node(*t, root.addr);
-      ASSERT_TRUE(node->has_multi_block_kv());
+      ASSERT_TRUE(node->get_live_chunk().has_value());
       ASSERT_TRUE(node->can_ow());
     }
     std::map<std::string, bufferlist> kvs;
@@ -1688,7 +1802,7 @@ TEST_P(log_manager_fastinfo_test_t, rm_multi_block_entry_before_newer_entries)
     const auto newer = head;
     {
       auto t = create_read_transaction();
-      ASSERT_TRUE(read_node(*t, root.addr)->has_multi_block_kv());
+      ASSERT_TRUE(read_node(*t, root.addr)->get_live_chunk().has_value());
     }
     // with a key that does not exist, the set is not a range
     const std::set<std::string> keys = {log_key(large), log_key(large + 10)};
@@ -2199,6 +2313,903 @@ TEST_P(log_manager_pg_log_test_t, single_writes_long_trims)
   });
 }
 
+// Values that do not fit in one LogNode. Such a value has one chunk in each of
+// several new LogNodes, and the entries that follow go into the LogNode with
+// its last chunk.
+struct log_manager_large_value_test_t : log_manager_fastinfo_test_t {
+  using kvs_t = std::map<std::string, bufferlist>;
+
+  // what the omap must hold
+  kvs_t model;
+
+  // the longest value that fits in one LogNode
+  size_t max_val_length(omap_root_t &root, const std::string &key) {
+    auto t = create_read_transaction();
+    return read_node(*t, root.addr)->get_max_val_length(key.size());
+  }
+
+  void set(Transaction &t, omap_root_t &root, const kvs_t &kvs) {
+    with_trans_intr(t, [&](auto &t) {
+      return get_lm().omap_set_keys(root, t, kvs);
+    }).unsafe_get();
+    for (auto &[k, v] : kvs) {
+      model[k] = v;
+    }
+  }
+
+  void set(omap_root_t &root, const kvs_t &kvs) {
+    auto t = create_mutate_transaction();
+    set(*t, root, kvs);
+    submit_transaction(std::move(t));
+  }
+
+  // a new log entry and a new _fastinfo, as for most writes, and @others
+  kvs_t log_write(size_t log_len, const std::vector<std::string> &others = {}) {
+    kvs_t kvs;
+    kvs[log_key(++head)] = rand_buffer(log_len);
+    kvs[log_manager::get_ow_key()] = rand_buffer(FASTINFO_VAL);
+    for (auto &key : others) {
+      kvs[key] = rand_buffer(FASTINFO_VAL);
+    }
+    return kvs;
+  }
+
+  void rm_key(omap_root_t &root, const std::string &key) {
+    auto t = create_mutate_transaction();
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_rm_key(root, t, key);
+    }).unsafe_get();
+    submit_transaction(std::move(t));
+    model.erase(key);
+  }
+
+  void rm_keys(Transaction &t, omap_root_t &root,
+               const std::set<std::string> &keys) {
+    with_trans_intr(t, [&](auto &t) {
+      return get_lm().omap_rm_keys(root, t, keys);
+    }).unsafe_get();
+    for (auto &key : keys) {
+      model.erase(key);
+    }
+  }
+
+  void rm_keys(omap_root_t &root, const std::set<std::string> &keys) {
+    auto t = create_mutate_transaction();
+    rm_keys(*t, root, keys);
+    submit_transaction(std::move(t));
+  }
+
+  // LogManager removes @last, too
+  void rm_range(Transaction &t, omap_root_t &root, const std::string &first,
+                const std::string &last) {
+    with_trans_intr(t, [&](auto &t) {
+      return get_lm().omap_rm_key_range(root, t, first, last);
+    }).unsafe_get();
+    std::erase_if(model, [&](const auto &kv) {
+      return kv.first >= first && kv.first <= last;
+    });
+  }
+
+  void rm_range(omap_root_t &root, const std::string &first,
+                const std::string &last) {
+    auto t = create_mutate_transaction();
+    rm_range(*t, root, first, last);
+    submit_transaction(std::move(t));
+  }
+
+  void trim_log(omap_root_t &root, uint64_t first, uint64_t last) {
+    std::set<std::string> keys;
+    for (auto v = first; v <= last; ++v) {
+      keys.insert(log_key(v));
+    }
+    rm_keys(root, keys);
+  }
+
+  // Put a new LogNode on top of the log list, as LogManager does it.
+  log_manager::LogNodeRef push_node(Transaction &t, omap_root_t &root) {
+    auto dup_head = read_node(t, root.addr)->get_dup_head_addr();
+    log_manager::LogNodeRef node = with_trans_intr(t, [&](auto &t) {
+      return tm->alloc_non_data_extent<log_manager::LogNode>(
+        t, root.hint, log_manager::LOG_NODE_BLOCK_SIZE);
+    }).unsafe_get();
+    node->set_prev_addr(root.addr);
+    node->set_dup_head_addr(dup_head);
+    root.update(node->get_laddr(), root.depth, root.hint, root.type);
+    return node;
+  }
+
+  // The LogNodes that older versions left behind for a log entry of two
+  // chunks and @writes writes after it: the writes did not remove the old
+  // values of _fastinfo and can_rollback_to from the LogNode with the last
+  // chunk.
+  void old_large_entry(omap_root_t &root, unsigned writes) {
+    auto t = create_mutate_transaction();
+    const auto key = log_key(++head);
+    auto first = push_node(*t, root);
+    const size_t max = first->get_max_val_length(key.size());
+    const auto val = rand_buffer(max + 1);
+    bufferlist chunk1, chunk2;
+    chunk1.substr_of(val, 0, max);
+    chunk2.substr_of(val, max, 1);
+    first->append_multi_block_kv(*t, key, chunk1, 1);
+    auto last = push_node(*t, root);
+    last->append_multi_block_kv(*t, key, chunk2, 2);
+    model[key] = val;
+    for (unsigned i = 0; i < writes; ++i) {
+      for (const std::string k : {"_fastinfo", "can_rollback_to"}) {
+        const auto v = rand_buffer(FASTINFO_VAL);
+        last->append_kv(*t, k, v);
+        model[k] = v;
+      }
+    }
+    submit_transaction(std::move(t));
+  }
+
+  // A value of @chunks chunks for @key. If the key has a value already, both
+  // are live now.
+  void old_large_value(omap_root_t &root, const std::string &key,
+                       unsigned chunks) {
+    auto t = create_mutate_transaction();
+    bufferlist val;
+    for (unsigned idx = 1; idx <= chunks; ++idx) {
+      auto node = push_node(*t, root);
+      const auto chunk = rand_buffer(
+        idx < chunks ? node->get_max_val_length(key.size()) : 100);
+      node->append_multi_block_kv(*t, key, chunk, idx);
+      val.append(chunk);
+    }
+    submit_transaction(std::move(t));
+    model[key] = val;
+  }
+
+  // A LogNode without live entries that older versions did not free.
+  void old_dead_node(omap_root_t &root) {
+    auto t = create_mutate_transaction();
+    auto node = push_node(*t, root);
+    node->append_kv(*t, "_epoch", rand_buffer(4));
+    node->remove_entry("_epoch");
+    submit_transaction(std::move(t));
+  }
+
+  void expect_model(const auto &kvs, const char *what) {
+    EXPECT_EQ(kvs.size(), model.size()) << what;
+    for (auto &[k, v] : model) {
+      auto it = kvs.find(k);
+      if (it == kvs.end()) {
+        ADD_FAILURE() << what << ": " << k << " is missing";
+      } else {
+        EXPECT_TRUE(it->second == v) << what << ": wrong value of " << k;
+      }
+    }
+  }
+
+  // read everything in each way there is
+  void check_reads(omap_root_t &root) {
+    auto t = create_read_transaction();
+    auto config = OMapManager::omap_list_config_t()
+      .without_max()
+      .with_inclusive(true, true);
+    // omap_list() keeps references to the bounds across suspension points
+    const std::optional<std::string> first, last;
+    auto listed = with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_list(root, t, first, last, config);
+    }).unsafe_get();
+    expect_model(std::get<1>(listed), "omap_list");
+
+    kvs_t iterated;
+    ObjectStore::omap_iter_seek_t start;
+    OMapManager::omap_iterate_cb_t callback =
+      [&](std::string_view key, std::string_view val) {
+        iterated[std::string(key)].append(val.data(), val.size());
+        return ObjectStore::omap_iter_ret_t::NEXT;
+      };
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_iterate(root, t, start, callback);
+    }).unsafe_get();
+    expect_model(iterated, "omap_iterate");
+
+    kvs_t got;
+    for (auto &kv : model) {
+      auto val = with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_get_value(root, t, kv.first);
+      }).unsafe_get();
+      if (val) {
+        got[kv.first] = *val;
+      }
+    }
+    expect_model(got, "omap_get_value");
+  }
+
+  // the LogNodes that take space, in a list or not
+  unsigned count_log_nodes() {
+    auto t = create_read_transaction();
+    unsigned count = 0;
+    with_trans_intr(*t, [this, &count](auto &t) {
+      return tm->get_lba_manager()->scan_mapped_space(
+        t,
+        [&count](paddr_t paddr, extent_len_t len, extent_types_t type, laddr_t laddr) {
+          if (type == extent_types_t::LOG_NODE) {
+            count++;
+          }
+        });
+    }).unsafe_get();
+    return count;
+  }
+
+  // Every key has one live value, no LogNode but the two heads is without a
+  // live entry, and there is no LogNode outside the two lists.
+  void check_nodes(omap_root_t &root) {
+    auto t = create_read_transaction();
+    const laddr_t log_head = root.addr;
+    const laddr_t dup_head = read_node(*t, log_head)->get_dup_head_addr();
+    std::map<std::string, unsigned> values;
+    unsigned nodes = 0;
+    for (const laddr_t list_head : {log_head, dup_head}) {
+      for (laddr_t addr = list_head; addr != L_ADDR_NULL; ++nodes) {
+        auto node = read_node(*t, addr);
+        unsigned live = 0;
+        node->for_each_live_entry([&](const auto &ent, uint32_t) {
+          ++live;
+          // count a value of several chunks once
+          if (ent.get_chunk_idx() <= 1) {
+            ++values[ent.get_key()];
+          }
+          return false;
+        });
+        EXPECT_TRUE(live > 0 || addr == list_head)
+          << "LogNode " << addr << " has no live entry";
+        addr = node->get_prev_addr();
+      }
+    }
+    for (auto &[key, n] : values) {
+      EXPECT_EQ(n, 1u) << "live values of " << key;
+    }
+    EXPECT_EQ(values.size(), model.size());
+    EXPECT_EQ(count_log_nodes(), nodes) << "LogNodes on disk and in the lists";
+  }
+
+  void check(omap_root_t &root) {
+    check_reads(root);
+    check_nodes(root);
+  }
+
+  // remove all log entries but the newest one, with or without gaps between
+  // them
+  void trim_all_but_newest(omap_root_t &root, bool gaps) {
+    std::set<std::string> keys;
+    for (auto &[k, v] : model) {
+      if (log_manager::is_log_key(k) && k < log_key(head)) {
+        keys.insert(k);
+      }
+    }
+    ASSERT_FALSE(keys.empty());
+    ASSERT_EQ(log_manager::is_continuous_fixed_width(keys), !gaps);
+    rm_keys(root, keys);
+  }
+
+  void trim_old_nodes(bool gaps) {
+    auto root = init_root();
+    set(root, log_write(LOG_VAL, {"can_rollback_to", "_info"}));
+    for (int i = 0; i < 100; ++i) {
+      old_large_entry(root, 3);
+      if (i % 10 == 0) {
+        old_dead_node(root);
+      }
+      if (gaps && i == 50) {
+        ++head;
+      }
+    }
+    replay_log();
+    check_reads(root);
+
+    set(root, log_write(LOG_VAL, {"can_rollback_to"}));
+    trim_all_but_newest(root, gaps);
+    check_reads(root);
+    // there is more than one trim cleans
+    EXPECT_GT(count_log_nodes(), 10u);
+    for (int i = 0; i < 2; ++i) {
+      if (gaps) {
+        ++head;
+        set(root, log_write(LOG_VAL));
+      }
+      set(root, log_write(LOG_VAL));
+      trim_all_but_newest(root, gaps);
+      check_reads(root);
+    }
+    check(root);
+    // the oldest LogNode, with _info, the head and the dup head
+    EXPECT_LE(count_log_nodes(), 3u);
+    replay_log();
+    check(root);
+  }
+};
+
+// A list that an older version wrote has several live values of a non-log key.
+// The newest one counts.
+TEST_P(log_manager_large_value_test_t, read_newest_value)
+{
+  run_async([this] {
+    auto root = init_root();
+    set(root, log_write(LOG_VAL, {"can_rollback_to", "_info"}));
+    for (int i = 0; i < 3; ++i) {
+      old_large_entry(root, 3);
+      check_reads(root);
+    }
+    replay_log();
+    check_reads(root);
+  });
+}
+
+// The head keeps the bytes of its last value when it becomes empty. They must
+// not be taken for a value.
+TEST_P(log_manager_large_value_test_t, read_after_large_value_removed)
+{
+  run_async([this] {
+    auto root = init_root();
+    const std::string key = "_biginfo";
+    set(root, {{key, rand_buffer(max_val_length(root, key) + 1)}});
+    check_reads(root);
+    rm_key(root, key);
+    EXPECT_FALSE(has_key(root, key));
+    check_reads(root);
+    replay_log();
+    EXPECT_FALSE(has_key(root, key));
+    check_reads(root);
+  });
+}
+
+// The head stays when all its entries are removed. When a new LogNode becomes
+// the head, the old one must not stay in the list without a live entry.
+TEST_P(log_manager_large_value_test_t, empty_head_is_replaced)
+{
+  run_async([this] {
+    auto root = init_root();
+    // a value of several chunks never goes into the head
+    const size_t biginfo_len = max_val_length(root, "_biginfo") + 1;
+    for (int i = 0; i < 3; ++i) {
+      set(root, {{"_biginfo", rand_buffer(biginfo_len)}});
+      check(root);
+    }
+    rm_key(root, "_biginfo");
+    check(root);
+
+    // only a removed _fastinfo is left in the head when the log entry comes
+    const size_t max = max_val_length(root, log_key(0));
+    for (const size_t len : {max, max + 1}) {
+      set(root, log_write(LOG_VAL));
+      trim_log(root, head, head);
+      set(root, log_write(len));
+      check(root);
+      trim_log(root, head, head);
+      check(root);
+    }
+
+    // PGLog removes and writes the whole log after a merge, and more than
+    // BATCH_CREATE_SIZE keys always start a new dup LogNode
+    for (int i = 0; i < 3; ++i) {
+      kvs_t kvs;
+      std::set<std::string> keys;
+      for (uint64_t v = 1; v <= 60; ++v) {
+        for (const auto &key : {log_key(v), "dup_" + log_key(v)}) {
+          kvs[key] = rand_buffer(LOG_VAL);
+          keys.insert(key);
+        }
+      }
+      auto t = create_mutate_transaction();
+      rm_keys(*t, root, keys);
+      set(*t, root, kvs);
+      submit_transaction(std::move(t));
+      check(root);
+    }
+    replay_log();
+    check(root);
+  });
+}
+
+// The LogNodes of a large value replace an empty head. None of them may get its
+// address: the next key of the same write would go into the freed LogNode.
+TEST_P(log_manager_large_value_test_t, new_head_and_address_of_old_head)
+{
+  run_async([this] {
+    auto root = init_root();
+    auto new_head_node = [&] {
+      const auto addr = root.addr;
+      while (root.addr == addr) {
+        set(root, log_write(LOG_VAL));
+      }
+      return head;
+    };
+    // Free the LogNode in the middle. The newest one has only a _fastinfo
+    // then, which the write replaces.
+    const auto first = new_head_node();
+    new_head_node();
+    trim_log(root, first, head);
+    // Two chunks: one fits into the gap, the next free address is that of the
+    // old head. More keys than the log entry and _fastinfo, because a write of
+    // these two does not compare the addresses.
+    set(root, log_write(max_val_length(root, log_key(0)) + 1,
+                        {"can_rollback_to"}));
+    check(root);
+    replay_log();
+    check(root);
+  });
+}
+
+// Log entries of about one and two LogNodes, each followed by small writes. The
+// trim must bring the log back to the size of an empty one.
+TEST_P(log_manager_large_value_test_t, large_log_entries)
+{
+  run_async([this] {
+    auto root = init_root();
+    const auto empty_log = count_log_nodes();
+    const std::vector<std::string> others = {
+      "can_rollback_to", "rollback_info_trimmed_to"};
+    set(root, log_write(LOG_VAL, others));
+    const size_t max = max_val_length(root, log_key(0));
+    for (const size_t len : {max - 1, max, max + 1, 2 * max, 2 * max + 1}) {
+      SCOPED_TRACE("log entry of " + std::to_string(len) + " bytes");
+      set(root, log_write(len));
+      check(root);
+      for (int i = 0; i < 10; ++i) {
+        set(root, log_write(LOG_VAL, others));
+        set(root, log_write(LOG_VAL));
+      }
+      check(root);
+      replay_log();
+      check(root);
+    }
+    trim_log(root, 1, head - 1);
+    check(root);
+    // what is left is one log entry and the three other keys
+    EXPECT_LE(count_log_nodes(), empty_log + 1);
+    rm_keys(root, {log_key(head), log_manager::get_ow_key(),
+                   "can_rollback_to", "rollback_info_trimmed_to"});
+    EXPECT_TRUE(model.empty());
+    EXPECT_EQ(count_log_nodes(), empty_log);
+    replay_log();
+    check(root);
+  });
+}
+
+// _biginfo gets large when a PG has a long history of intervals or many
+// removed snapshots. _epoch and _info come after its last chunk.
+TEST_P(log_manager_large_value_test_t, rewrite_large_biginfo)
+{
+  run_async([this] {
+    auto root = init_root();
+    set(root, log_write(LOG_VAL));
+    const size_t max = max_val_length(root, "_biginfo");
+    for (const size_t len : {max + 1, 2 * max + 1, max + 1, size_t(100),
+                             max + 1, max, size_t(100)}) {
+      SCOPED_TRACE("_biginfo of " + std::to_string(len) + " bytes");
+      set(root, {{"_biginfo", rand_buffer(len)},
+                 {"_epoch", rand_buffer(4)},
+                 {"_info", rand_buffer(FASTINFO_VAL)}});
+      check(root);
+      replay_log();
+      check(root);
+    }
+    rm_key(root, "_biginfo");
+    EXPECT_FALSE(has_key(root, "_biginfo"));
+    check(root);
+  });
+}
+
+// When a key is removed, its older values must not take the place of the
+// removed one.
+TEST_P(log_manager_large_value_test_t, remove_key_with_old_values)
+{
+  run_async([this] {
+    auto root = init_root();
+    for (int i = 0; i < 3; ++i) {
+      old_large_entry(root, 2);
+    }
+    rm_key(root, "can_rollback_to");
+    EXPECT_FALSE(has_key(root, "can_rollback_to"));
+    check_reads(root);
+    rm_keys(root, {"_epoch", "_fastinfo"});
+    EXPECT_FALSE(has_key(root, "_fastinfo"));
+    check_reads(root);
+    replay_log();
+    check_reads(root);
+  });
+}
+
+// omap_clear() is what removes the log when a PG is removed
+TEST_P(log_manager_large_value_test_t, clear_frees_all_nodes)
+{
+  run_async([this] {
+    ASSERT_EQ(count_log_nodes(), 0u);
+    auto root = init_root();
+    for (int i = 0; i < 20; ++i) {
+      kvs_t kvs;
+      for (int j = 0; j < 100; ++j) {
+        const auto key = log_key(++head);
+        kvs[key] = rand_buffer(LOG_VAL);
+        kvs["dup_" + key] = rand_buffer(LOG_VAL);
+      }
+      set(root, kvs);
+    }
+    set(root, log_write(max_val_length(root, log_key(0)) + 1));
+    check_reads(root);
+    ASSERT_GT(count_log_nodes(), 20u);
+    replay_log();
+    auto t = create_mutate_transaction();
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_clear(root, t);
+    }).unsafe_get();
+    EXPECT_TRUE(root.is_null());
+    submit_transaction(std::move(t));
+    EXPECT_EQ(count_log_nodes(), 0u);
+    replay_log();
+    EXPECT_EQ(count_log_nodes(), 0u);
+  });
+}
+
+// More than BATCH_CREATE_SIZE keys in one call. The dup entry of several chunks
+// changes the log head, and the missing/ keys after it go into the log head.
+TEST_P(log_manager_large_value_test_t, large_dup_in_many_keys)
+{
+  run_async([this] {
+    auto root = init_root();
+    set(root, log_write(LOG_VAL));
+    replay_log();
+    kvs_t kvs;
+    const auto dup_key = "dup_" + log_key(head);
+    kvs[dup_key] = rand_buffer(max_val_length(root, dup_key) + 1);
+    for (int i = 0; i < 60; ++i) {
+      kvs[fmt::format("missing/{:02}", i)] = rand_buffer(100);
+    }
+    set(root, kvs);
+    check(root);
+    replay_log();
+    check(root);
+  });
+}
+
+// The next log entry goes over a _fastinfo at the end of the head, but not if
+// that is only the last chunk of it.
+TEST_P(log_manager_large_value_test_t, large_fastinfo)
+{
+  run_async([this] {
+    auto root = init_root();
+    set(root, log_write(LOG_VAL));
+    auto kvs = log_write(LOG_VAL);
+    const auto key = log_manager::get_ow_key();
+    kvs[key] = rand_buffer(max_val_length(root, key) + 1);
+    set(root, kvs);
+    check(root);
+    set(root, log_write(LOG_VAL));
+    check(root);
+    replay_log();
+    check(root);
+  });
+}
+
+// The trim cleans what older versions left behind, a part of it each time.
+TEST_P(log_manager_large_value_test_t, trim_cleans_old_nodes)
+{
+  run_async([this] {
+    trim_old_nodes(false);
+  });
+}
+
+// The same if the log has gaps, as on an EC shard that some writes did not
+// change: the trimmed keys are not a range then.
+TEST_P(log_manager_large_value_test_t, trim_with_gaps_cleans_old_nodes)
+{
+  run_async([this] {
+    trim_old_nodes(true);
+  });
+}
+
+// The limit on what one trim cleans can be reached at any chunk of an old
+// value. The value must not lose only some of its chunks.
+TEST_P(log_manager_large_value_test_t, trim_limit_in_old_large_value)
+{
+  run_async([this] {
+    const std::string key = "_biginfo";
+    // The next write goes into the newest empty LogNode, so one of them less
+    // comes before the old values: 0, 1 or 2.
+    for (const unsigned empty_nodes : {0u, 2u, 3u}) {
+      SCOPED_TRACE(std::to_string(empty_nodes) + " empty LogNodes");
+      model.clear();
+      auto root = init_root();
+      set(root, log_write(LOG_VAL));
+      for (int i = 0; i < 30; ++i) {
+        old_large_value(root, key, 3);
+      }
+      for (unsigned i = 0; i < empty_nodes; ++i) {
+        old_dead_node(root);
+      }
+      check_reads(root);
+      set(root, log_write(LOG_VAL, {key}));
+      trim_all_but_newest(root, false);
+      check_reads(root);
+
+      std::map<uint64_t, unsigned> chunks;
+      {
+        auto t = create_read_transaction();
+        for (auto addr = root.addr; addr != L_ADDR_NULL;) {
+          auto node = read_node(*t, addr);
+          node->for_each_live_entry([&](const auto &ent, uint32_t) {
+            if (ent.get_key_view() == key) {
+              ++chunks[ent.get_chunk_idx()];
+            }
+            return false;
+          });
+          addr = node->get_prev_addr();
+        }
+      }
+      EXPECT_EQ(chunks[0], 1u);
+      EXPECT_GT(chunks[3], 0u);
+      EXPECT_EQ(chunks[1], chunks[3]);
+      EXPECT_EQ(chunks[2], chunks[3]);
+
+      replay_log();
+      check_reads(root);
+      rm_key(root, key);
+      EXPECT_FALSE(has_key(root, key));
+      check(root);
+
+      auto t = create_mutate_transaction();
+      with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_clear(root, t);
+      }).unsafe_get();
+      submit_transaction(std::move(t));
+    }
+  });
+}
+
+// The numbers in the missing items of clones 4 and 5 of an object look like
+// the ends of a range of log keys. The one of clone 45 sorts between them.
+TEST_P(log_manager_large_value_test_t, remove_missing_items_of_clones)
+{
+  run_async([this] {
+    auto root = init_root();
+    const std::string prefix = "missing/0000000000000003.E915304E.";
+    const std::set<std::string> removed = {prefix + "4.obj", prefix + "5.obj"};
+    const std::string kept = prefix + "45.obj";
+    EXPECT_FALSE(log_manager::is_continuous_fixed_width(removed));
+    ASSERT_LT(*removed.begin(), kept);
+    ASSERT_LT(kept, *removed.rbegin());
+    kvs_t kvs = log_write(LOG_VAL);
+    for (auto &key : removed) {
+      kvs[key] = rand_buffer(100);
+    }
+    kvs[kept] = rand_buffer(100);
+    set(root, kvs);
+    rm_keys(root, removed);
+    EXPECT_TRUE(has_key(root, kept));
+    check(root);
+  });
+}
+
+// Both bounds are inclusive. A range that ends before it begins is empty, and
+// so is one with an empty string as its end.
+TEST_P(log_manager_large_value_test_t, remove_range_bounds)
+{
+  run_async([this] {
+    auto root = init_root();
+    for (int i = 0; i < 100; ++i) {
+      set(root, log_write(LOG_VAL, {"_info"}));
+    }
+    rm_range(root, log_key(1), "");
+    rm_range(root, "_info", "");
+    rm_range(root, log_key(20), log_key(10));
+    EXPECT_EQ(model.size(), 102u);
+    check(root);
+    rm_range(root, "", log_key(1));
+    rm_range(root, log_key(2), log_key(50));
+    rm_range(root, "_info", "_info");
+    EXPECT_EQ(model.size(), 51u);
+    check(root);
+    replay_log();
+    check(root);
+  });
+}
+
+// omap_list() on a log object keeps to the limit and the bounds it is given and
+// tells whether there is more
+TEST_P(log_manager_large_value_test_t, list_in_parts)
+{
+  run_async([this] {
+    auto root = init_root();
+    for (int i = 0; i < 100; ++i) {
+      set(root, log_write(LOG_VAL));
+    }
+    auto t = create_read_transaction();
+    auto list = [&](const std::optional<std::string> &first,
+                    const std::optional<std::string> &last,
+                    OMapManager::omap_list_config_t config) {
+      return with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_list(root, t, first, last, config);
+      }).unsafe_get();
+    };
+    const auto config = OMapManager::omap_list_config_t(
+      30, false, false);
+    kvs_t listed;
+    std::optional<std::string> start;
+    unsigned calls = 0;
+    for (bool done = false; !done; ++calls) {
+      ASSERT_LT(calls, 10u);
+      auto [complete, kvs] = list(start, std::nullopt, config);
+      ASSERT_FALSE(kvs.empty());
+      EXPECT_LE(kvs.size(), 30u);
+      start = kvs.rbegin()->first;
+      for (auto &[k, v] : kvs) {
+        EXPECT_TRUE(listed.emplace(k, v).second) << k << " twice";
+      }
+      done = complete;
+    }
+    // 100 log entries and _fastinfo
+    EXPECT_EQ(calls, 4u);
+    expect_model(listed, "omap_list in parts");
+
+    auto count = [&](bool first_inclusive, bool last_inclusive) {
+      auto [complete, kvs] = list(log_key(10), log_key(20),
+        OMapManager::omap_list_config_t(
+          128, first_inclusive, last_inclusive));
+      EXPECT_TRUE(complete);
+      return kvs.size();
+    };
+    EXPECT_EQ(count(true, true), 11u);
+    EXPECT_EQ(count(false, true), 10u);
+    EXPECT_EQ(count(true, false), 10u);
+    EXPECT_EQ(count(false, false), 9u);
+  });
+}
+
+// Random writes with values of all sizes: log writes with and without other
+// keys, some of them with a gap in the log, trims that turn log entries into
+// dups, rewrites of the whole log, missing items, and restarts. Keys are
+// removed one by one or as a range. After each transaction the omap must hold
+// what was written, in no more LogNodes than needed.
+TEST_P(log_manager_large_value_test_t, random_sizes)
+{
+  run_async([this] {
+    auto root = init_root();
+    const size_t max = max_val_length(root, log_key(0));
+    auto value = [&] {
+      switch (rand() % 12) {
+      case 0:
+        return rand_buffer(1 + rand() % (5 * max / 2));
+      case 1:
+        // around the limit, which depends on the length of the key
+        return rand_buffer(max - 40 + rand() % 80);
+      case 2:
+        return rand_buffer(1 + rand() % max);
+      default:
+        return rand_buffer(1 + rand() % 300);
+      }
+    };
+    const std::vector<std::string> infos = {
+      "_biginfo", "_epoch", "_info", "can_rollback_to",
+      "rollback_info_trimmed_to"};
+    // most dups and rewritten entries are small, to keep a transaction small
+    auto small_value = [&] {
+      return rand() % 4 ? rand_buffer(60) : value();
+    };
+    uint64_t tail = 0;      // the log is (tail, head]
+    uint64_t dup_tail = 0;  // the dups are (dup_tail, tail]
+    for (int i = 0; i < 250; ++i) {
+      auto t = create_mutate_transaction();
+      std::ostringstream trace;
+      trace << "transaction " << i << ":";
+      kvs_t kvs;
+      // SeaStore does not merge other writes with a removal in the log object
+      unsigned writes = 1;
+      switch (rand() % 8) {
+      case 0:
+        // trim
+        if (tail < head) {
+          const uint64_t to = tail + 1 + rand() % (head - tail);
+          std::set<std::string> keys;
+          for (; tail < to; ++tail) {
+            if (const auto key = log_key(tail + 1); model.contains(key)) {
+              keys.insert(key);
+              kvs["dup_" + key] = small_value();
+            }
+          }
+          for (; tail - dup_tail > 70; ++dup_tail) {
+            const auto key = "dup_" + log_key(dup_tail + 1);
+            kvs.erase(key);
+            if (model.contains(key)) {
+              keys.insert(key);
+            }
+          }
+          if (rand() % 4 == 0) {
+            keys.insert(fmt::format("missing/{:02}", rand() % 80));
+          }
+          trace << " trim to " << to;
+          rm_keys(*t, root, keys);
+        }
+        break;
+      case 1:
+        // rewrite the log
+        {
+          std::set<std::string> keys;
+          for (auto &[k, v] : model) {
+            if (log_manager::is_log_key(k)) {
+              keys.insert(k);
+              kvs[k] = small_value();
+            }
+          }
+          trace << " rewrite " << keys.size() << " entries";
+          if (rand() % 2) {
+            rm_keys(*t, root, keys);
+          } else {
+            // as PGLog::_write_log_and_missing() does it
+            trace << " (range)";
+            const auto first = log_key(0);
+            const auto last = log_key(std::numeric_limits<uint64_t>::max());
+            rm_range(*t, root, first, last);
+            rm_range(*t, root, "dup_" + first, "dup_" + last);
+          }
+        }
+        break;
+      case 2:
+        // recovered objects
+        {
+          std::set<std::string> keys;
+          for (int j = 0; j < 5; ++j) {
+            keys.insert(fmt::format("missing/{:02}", rand() % 80));
+          }
+          keys.insert(infos[rand() % infos.size()]);
+          trace << " remove missing items";
+          rm_keys(*t, root, keys);
+          if (rand() % 2) {
+            const auto first = rand() % 80;
+            trace << " (range from " << first << ")";
+            rm_range(*t, root, fmt::format("missing/{:02}", first),
+                     fmt::format("missing/{:02}", first + 10));
+          }
+        }
+        break;
+      case 3:
+        for (int j = rand() % 80; j > 0; --j) {
+          kvs[fmt::format("missing/{:02}", rand() % 80)] = rand_buffer(100);
+        }
+        trace << " add missing items";
+        break;
+      default:
+        writes = 1 + rand() % 4;
+      }
+      for (unsigned w = 0; w < writes; ++w) {
+        if (rand() % 8 == 0) {
+          // an EC shard does not get all log entries
+          ++head;
+        }
+        kvs[log_key(++head)] = value();
+        kvs[log_manager::get_ow_key()] = rand_buffer(FASTINFO_VAL);
+        if (rand() % 3 == 0) {
+          kvs[infos[rand() % infos.size()]] = value();
+        }
+        trace << " write";
+        for (auto &[k, v] : kvs) {
+          if (v.length() > 300) {
+            trace << " " << k << "=" << v.length();
+          }
+        }
+        set(*t, root, kvs);
+        kvs.clear();
+      }
+      submit_transaction(std::move(t));
+      if (i % 20 == 0) {
+        trace << " restart";
+        replay_log();
+      }
+      SCOPED_TRACE(trace.str());
+      check(root);
+      if (::testing::Test::HasFailure()) {
+        return;
+      }
+    }
+    replay_log();
+    check(root);
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   omap_manager_test,
   omap_manager_test_t,
@@ -2241,6 +3252,19 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
   log_manager_pg_log_test,
   log_manager_pg_log_test_t,
+  ::testing::Combine(
+    ::testing::Values (
+      "segmented",
+      "circularbounded"
+    ),
+    ::testing::Values(
+      integrity_check_t::FULL_CHECK)
+  )
+);
+
+INSTANTIATE_TEST_SUITE_P(
+  log_manager_large_value_test,
+  log_manager_large_value_test_t,
   ::testing::Combine(
     ::testing::Values (
       "segmented",

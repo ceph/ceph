@@ -144,6 +144,17 @@ target_link_libraries(
 add_ceph_unittest(unittest-crimson-send-in-order
   --memory 256M --smp 1)
 
+add_executable(unittest-crimson-cyan-store
+  test_cyan_store.cc)
+target_link_libraries(
+  unittest-crimson-cyan-store
+  crimson-cyanstore
+  crimson-os
+  crimson-common
+  crimson::gtest)
+add_ceph_unittest(unittest-crimson-cyan-store
+  --memory 256M --smp 1)
+
 add_executable(unittest-crimson-coroutine
   test_crimson_coroutine.cc)
 target_link_libraries(
@@ -241,3 +252,13 @@ add_executable(unittest-crimson-projected-log
   test_projected_log.cc)
 add_ceph_unittest(unittest-crimson-projected-log)
 target_link_libraries(unittest-crimson-projected-log crimson GTest::Main)
+
+if(WITH_EC_ISA_PLUGIN)
+  add_executable(unittest-crimson-isa-table-cache
+    test_isa_table_cache.cc)
+  target_link_libraries(unittest-crimson-isa-table-cache
+    ec_isa_crimson
+    crimson::gtest)
+  add_ceph_unittest(unittest-crimson-isa-table-cache
+    --memory 256M --smp 4)
+endif()

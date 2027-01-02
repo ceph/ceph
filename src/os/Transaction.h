@@ -496,6 +496,8 @@ public:
       ceph_assert(op->oid < om.size());
       ceph_assert(op->dest_oid < om.size());
       op->cid = cm[op->cid];
+      // always the same collection: see try_rename()
+      op->dest_cid = op->cid;
       op->oid = om[op->oid];
       op->dest_oid = om[op->dest_oid];
 	break;
@@ -1177,6 +1179,7 @@ public:
     Op* _op = _get_next_op();
     _op->op = OP_TRY_RENAME;
     _op->cid = _get_coll_id(cid);
+    _op->dest_cid = _op->cid;
     _op->oid = _get_object_id(oldoid);
     _op->dest_oid = _get_object_id(oid);
     data.ops = data.ops + 1;

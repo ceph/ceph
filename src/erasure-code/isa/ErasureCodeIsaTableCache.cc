@@ -140,11 +140,11 @@ ErasureCodeIsaTableCache::getDecodingTablesLru(int matrix_type)
 
 // -----------------------------------------------------------------------------
 
-unsigned char**
+unsigned char*
 ErasureCodeIsaTableCache::getEncodingTable(int matrix, int k, int m)
 {
   std::lock_guard lock{codec_tables_guard};
-  return getEncodingTableNoLock(matrix,k,m);
+  return *getEncodingTableNoLock(matrix,k,m);
 }
 
 // -----------------------------------------------------------------------------
@@ -162,11 +162,11 @@ ErasureCodeIsaTableCache::getEncodingTableNoLock(int matrix, int k, int m)
 
 // -----------------------------------------------------------------------------
 
-unsigned char**
+unsigned char*
 ErasureCodeIsaTableCache::getEncodingCoefficient(int matrix, int k, int m)
 {
   std::lock_guard lock{codec_tables_guard};
-  return getEncodingCoefficientNoLock(matrix,k,m);
+  return *getEncodingCoefficientNoLock(matrix,k,m);
 }
 
 // -----------------------------------------------------------------------------
@@ -222,7 +222,7 @@ ErasureCodeIsaTableCache::setEncodingCoefficient(int matrix, int k, int m, unsig
 
 // -----------------------------------------------------------------------------
 
-ceph::mutex*
+std::mutex*
 ErasureCodeIsaTableCache::getLock()
 {
   return &codec_tables_guard;
@@ -292,9 +292,11 @@ ErasureCodeIsaTableCache::putDecodingTableToCache(std::string &signature,
 
   // we store a new table to the cache
 
-  ceph::buffer::ptr cachetable;
-
   std::lock_guard lock{codec_tables_guard};
+
+  // Released before the lock is: without BlueStore, crimson does not count
+  // the references to a buffer atomically.
+  ceph::buffer::ptr cachetable;
 
   lru_map_t* decode_tbls_map =
     getDecodingTables(matrixtype);

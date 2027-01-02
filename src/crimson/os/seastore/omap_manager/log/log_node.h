@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 smarttab
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -430,16 +431,6 @@ public:
       return bl;
     }
 
-    ceph::bufferlist get_val_shallow() const {
-      auto node_key = get_node_key();
-      ceph::bufferlist bl;
-      ceph::bufferptr bptr(
-	get_node_val_ptr() + node_key.key_len,
-	node_key.val_len);
-      bl.append(bptr);
-      return bl;
-    }
-
     uint64_t get_chunk_idx() const {
       return get_node_key().chunk_idx;
     }
@@ -751,13 +742,6 @@ struct LogNode
 
   void set_init_vars();
 
-  enum class copy_t : uint8_t {
-    SHALLOW,
-    DEEP,
-  };
-  using get_value_ret = OMapManager::omap_get_value_ret;
-  get_value_ret get_value(const std::string &key, copy_t c = copy_t::DEEP);
-
   void set_dup_head_addr(laddr_t laddr);
 
   void append_remove(ceph::bufferlist bl);
@@ -770,15 +754,15 @@ struct LogNode
   void set_cur_bitmap(uint32_t begin, uint32_t end);
   void set_bitmap(d_bitmap_t map);
 
-  // start and end should exist in the node
-  std::optional<std::string> remove_entries(std::optional<std::string> start,
-    std::optional<std::string> end)
+  // Remove the entries with a key in [start, end]
+  std::optional<std::string> remove_entries(const std::string &start,
+    const std::string &end)
   {
-    std::string_view s(*start);
-    std::string_view e(*end);
+    std::string_view s(start);
+    std::string_view e(end);
     if (s == e) {
-      if (remove_entry(*start)) {
-	return *start;
+      if (remove_entry(start)) {
+	return start;
       }
       return std::nullopt;
     }
@@ -816,6 +800,7 @@ struct LogNode
     NO_BETWEEN,
   };
 
+  // Whether a live entry has a key in [start, end]
   range_t has_between(const std::optional<std::string>& start,
     const std::optional<std::string>& end);
 
@@ -841,9 +826,18 @@ struct LogNode
     }
   }
 
+  // Add the live entries with a key in [first, last] to kvs, unless kvs has the
+  // key: the newest entry counts. Leaves out the chunks of multi-block values.
   void list(const std::optional<std::string> &first,
     const std::optional<std::string> &last,
-    std::map<std::string, bufferlist> &kvs);
+    std::map<std::string, bufferlist> &kvs) const;
+
+  // The newest live entry of @key, a chunk of a multi-block value included.
+  // Valid as long as the node's buffer is alive.
+  std::optional<const_iterator> find_live_entry(std::string_view key) const;
+
+  // The live chunk of a multi-block value: always the first entry of a node
+  std::optional<const_iterator> get_live_chunk() const;
 
   std::ostream &print_detail_l(std::ostream &out) const final;
 
@@ -877,24 +871,6 @@ struct LogNode
 
   size_t get_max_val_length(size_t ksize) {
     return (capacity() - get_entry_size(ksize, 0));
-  }
-
-  bool is_first_multi_block(const std::string &key) const {
-    auto iter = iter_begin();
-    return (iter->get_chunk_idx() == 1 && iter->get_key_view() == key);
-  }
-
-  // True if the first entry is a live chunk. A node whose chunk was removed
-  // can stay for the plain entries after it.
-  bool has_multi_block_kv() const {
-    if (get_size() == 0 || get_d_bitmap().is_set(0)) {
-      return false;
-    }
-    return iter_begin()->get_chunk_idx() >= 1;
-  }
-
-  bool has_multi_block_kv(const std::string &key) const {
-    return has_multi_block_kv() && iter_begin()->get_key_view() == key;
   }
 
   void prepare_commit(Transaction &t) final {

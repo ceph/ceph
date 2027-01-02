@@ -80,11 +80,24 @@ struct OMapInnerNode
     }
   }
 
+  void on_copy_moved(LogicalCachedExtent &src) final {
+    this->parent_node_t::take_children_from_moved(
+      static_cast<OMapInnerNode&>(src));
+    this->sync_children_capacity();
+  }
+
+  void on_moved_in_place(Transaction &t) final {
+    this->parent_node_t::drop_copy_sources(t);
+  }
+
   void prepare_commit(Transaction &t) final {
     // a rewritten node replaces its prior in the cache, so it takes over
     // the prior's parent tracker (and children) as well
     if (unlikely(!is_seen_by_users())) {
-      ceph_assert(is_rewrite());
+      if (!is_rewrite()) {
+	// the copy of a moved node that was not used since then
+	return;
+      }
       auto &prior = *get_prior_instance()->template cast<OMapInnerNode>();
       if (!prior.is_seen_by_users()) {
 	return;
@@ -347,7 +360,10 @@ struct OMapLeafNode
     // a rewritten node replaces its prior in the cache, so it takes over
     // the prior's parent tracker (and children) as well
     if (unlikely(!is_seen_by_users())) {
-      ceph_assert(is_rewrite());
+      if (!is_rewrite()) {
+	// the copy of a moved node that was not used since then
+	return;
+      }
       auto &prior = *get_prior_instance()->template cast<OMapLeafNode>();
       if (!prior.is_seen_by_users()) {
 	return;

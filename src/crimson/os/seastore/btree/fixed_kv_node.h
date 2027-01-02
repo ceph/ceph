@@ -183,10 +183,9 @@ struct FixedKVInternalNode
 
   void prepare_commit(Transaction &t) final {
     // a rewritten node replaces its prior in the cache, so it takes over the
-    // prior's children and root link
-    if (!is_rewrite_transaction(t.get_src()) || this->is_rewrite()) {
-      parent_node_t::prepare_commit();
-    }
+    // prior's children and root link. A node from a split takes over the
+    // children too, also if a rewrite transaction has split it.
+    parent_node_t::prepare_commit();
     if (is_rewrite_transaction(t.get_src()) &&
         this->is_rewrite() && this->is_btree_root()) {
       this->root_node_t::set_root_parent_from_rewritten_prior();
@@ -672,9 +671,7 @@ struct FixedKVLeafNode
 
   virtual void do_prepare_commit() = 0;
   void prepare_commit(Transaction &t) final {
-    if (!is_rewrite_transaction(t.get_src()) || this->is_rewrite()) {
-      do_prepare_commit();
-    }
+    do_prepare_commit();
     if (is_rewrite_transaction(t.get_src()) &&
         this->is_rewrite() && this->is_btree_root()) {
       this->root_node_t::set_root_parent_from_rewritten_prior();

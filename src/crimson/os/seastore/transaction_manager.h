@@ -1013,7 +1013,8 @@ public:
    * Copy clone_len bytes of mapping, starting at clone_offset, into a new
    * direct mapping at dst_laddr. Used when clone_range cannot share the
    * source extent, because an indirect mapping can only name another
-   * snapshot of the same object. Returns the mapping after the copy.
+   * snapshot or generation of the same object. Returns the mapping after
+   * the copy.
    */
   clone_iertr::future<LBAMapping> copy_extent_range(
     Transaction &t,
@@ -1036,7 +1037,7 @@ public:
    * alloc_and_copy_non_data_extent
    *
    * Used by move_region() to relocate a single-extent metadata mapping
-   * (OMAP_LEAF/OMAP_INNER) by content rather than by paddr.
+   * (OMAP_LEAF/OMAP_INNER/LOG_NODE) by content rather than by paddr.
    */
   template <typename T>
   move_region_iertr::future<> alloc_and_copy_non_data_extent(
@@ -1049,8 +1050,8 @@ public:
     ).handle_error_interruptible(
       move_region_iertr::pass_further(),
       crimson::ct_error::assert_all("invalid error"));
-    extent->rewrite(t, src_extent, 0, true);
-    extent->set_laddr(dst_key);
+    assert(extent->get_laddr() == dst_key);
+    extent->copy_moved(src_extent);
   }
 
   /**

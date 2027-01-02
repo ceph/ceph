@@ -26,10 +26,10 @@
 #define CEPH_ERASURE_CODE_ISA_TABLE_CACHE_H
 
 // -----------------------------------------------------------------------------
-#include "common/ceph_mutex.h"
 #include "erasure-code/ErasureCodeInterface.h"
 // -----------------------------------------------------------------------------
 #include <list>
+#include <mutex>
 // -----------------------------------------------------------------------------
 
 class ErasureCodeIsaTableCache {
@@ -60,7 +60,9 @@ public:
   virtual ~ErasureCodeIsaTableCache();
 
   // mutex used to protect modifications in encoding/decoding table maps
-  ceph::mutex codec_tables_guard = ceph::make_mutex("isa-lru-cache");
+  // Not a ceph::mutex: that is a dummy in crimson, whose reactors share this
+  // cache. A reactor may wait: it is only held to look up or copy a table.
+  std::mutex codec_tables_guard;
 
   bool getDecodingTableFromCache(std::string &signature,
                                  unsigned char* &table,
@@ -74,8 +76,9 @@ public:
                                int k,
                                int m);
 
-  unsigned char** getEncodingTable(int matrix, int k, int m);
-  unsigned char** getEncodingCoefficient(int matrix, int k, int m);
+  // these return nullptr if there is no table yet
+  unsigned char* getEncodingTable(int matrix, int k, int m);
+  unsigned char* getEncodingCoefficient(int matrix, int k, int m);
 
   unsigned char** getEncodingTableNoLock(int matrix, int k, int m);
   unsigned char** getEncodingCoefficientNoLock(int matrix, int k, int m);
@@ -96,7 +99,7 @@ private:
 
   lru_list_t* getDecodingTablesLru(int matrix_type);
 
-  ceph::mutex* getLock();
+  std::mutex* getLock();
 
 };
 

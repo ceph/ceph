@@ -564,13 +564,15 @@ TransactionManager::relocate_logical_extent(
     if (extent->is_stable_clean()) {
       cache->retire_extent(t, extent);
     } else {
-      // A stable-dirty extent may hold un-flushed deltas -- callers must
-      // relocate it via move_region()'s alloc-and-copy path instead.
-      assert(!extent->is_stable_dirty());
-      //TODO: relocating logical extents doesn't support
-      //      mutation pending extents yet.
-      assert(extent->is_initial_pending() || extent->is_exist_clean());
+      // A stable-dirty or mutation-pending extent can have deltas for its old
+      // laddr: callers must take the alloc-and-copy path of move_region(). The
+      // others belong to this transaction alone, so changing the laddr will do.
+      assert(extent->is_initial_pending() ||
+             extent->is_exist_clean() ||
+             extent->is_exist_mutation_pending());
+      t.drop_omap_root(extent->get_laddr());
       extent->set_laddr(new_laddr);
+      extent->on_moved_in_place(t);
       if (mapping.has_shadow_val()) {
         assert(extent->get_shadow());
         extent->get_shadow()->set_laddr(new_laddr);
@@ -1078,7 +1080,8 @@ TransactionManager::rewrite_logical_extent(
       assert(nextent->get_write_policy() != write_policy_t::WRITE_THROUGH);
       bool first_extent = (off == 0);
       ceph_assert(left >= nextent->get_length());
-      nextent->rewrite(t, *extent, off, false);
+      // the pieces of an extent get their checksums in update_lba_mappings()
+      nextent->rewrite(t, *extent, off, extents.size() > 1);
       DEBUGT("rewriting data -- {} to {}", t, *extent, *nextent);
 
       /* This update_mapping is, strictly speaking, unnecessary for delayed_alloc
@@ -1253,7 +1256,6 @@ TransactionManager::move_region(
         src = co_await resolve_cursor_to_mapping(t, std::move(ret.src));
         dst = co_await resolve_cursor_to_mapping(t, std::move(ret.dest));
       } else {
-        using namespace crimson::os::seastore::omap_manager;
         auto this_dst_key = calc_dst_key();
         switch (src.get_extent_type()) {
         case extent_types_t::OBJECT_DATA_BLOCK:
@@ -1267,26 +1269,8 @@ TransactionManager::move_region(
             src = co_await src.refresh();
           }
           break;
-        case extent_types_t::OMAP_LEAF:
-          {
-            auto maybe_indirect_extent = co_await read_pin<OMapLeafNode>(
-              t, src);
-            co_await alloc_and_copy_non_data_extent<OMapLeafNode>(
-              t, this_dst_key, src.get_length(),
-              *maybe_indirect_extent.extent);
-          }
-          break;
-        case extent_types_t::OMAP_INNER:
-          {
-            auto maybe_indirect_extent = co_await read_pin<OMapInnerNode>(
-              t, src);
-            co_await alloc_and_copy_non_data_extent<OMapInnerNode>(
-              t, this_dst_key, src.get_length(),
-              *maybe_indirect_extent.extent);
-          }
-          break;
         default:
-          ceph_abort("unexpected extent type");
+          ceph_abort("only object data has indirect mappings");
           break;
         }
         auto cursor = co_await lba_manager->update_mapping_refcount(
@@ -1312,17 +1296,18 @@ TransactionManager::move_region(
         dst = co_await fresh_dst.next();
       }
     } else if (!src.is_zero_reserved()) {
-      // A loaded, stable-dirty extent may hold un-flushed deltas -- copy
-      // its current content into a fresh extent rather than relocate paddr.
+      // A stable-dirty or mutated extent can have un-flushed deltas: copy its
+      // content into a fresh extent rather than relocate the paddr.
       auto v = get_extent_if_linked(t, *(src.direct_cursor));
       LogicalChildNodeRef loaded_extent;
       if (v.has_child()) {
         loaded_extent = co_await v.get_child_fut_as<LogicalChildNode>();
       }
-      if (loaded_extent && loaded_extent->is_stable_dirty()) {
+      if (loaded_extent &&
+          (loaded_extent->is_stable_dirty() ||
+           loaded_extent->is_mutation_pending())) {
         using namespace crimson::os::seastore::omap_manager;
         using namespace crimson::os::seastore::log_manager;
-        ceph_assert(!src.has_shadow_val());
         auto this_dst_key = calc_dst_key();
         auto category = get_extent_category(src.get_extent_type());
         if (!loaded_extent->is_fully_loaded()) {
@@ -2067,6 +2052,9 @@ TransactionManagerRef make_transaction_manager(
       static_cast<random_block_device::RBMDevice*>(primary_device),
       "");
   }
+
+  cache->set_segment_providers(std::move(segment_providers_by_id));
+
   if (cache_backend_type != backend_type_t::NONE) {
     epm->init(std::move(journal_trimmer),
               std::move(cache_cleaner),
@@ -2186,11 +2174,9 @@ TransactionManager::clone_ret TransactionManager::clone_range(
     }
     // An indirect mapping records only a local_clone_id. Rebuilding its
     // source laddr (pladdr_t::build_laddr) keeps the destination's object
-    // id, so it can point at another snapshot of the same object and at
-    // nothing else. EC rollback clones a head ghobject onto a generation
-    // ghobject; those get different local_object_ids, and the rebuilt key
-    // falls outside the source extent (get_intermediate_offset asserts).
-    // Copy the bytes into a direct mapping instead of sharing.
+    // id, so it can only point at a snapshot or generation of the same object.
+    // Without a common object prefix the rebuilt key falls outside the source
+    // extent (get_intermediate_offset asserts): copy the bytes instead.
     if (mapping.get_key().get_object_prefix() !=
         dst_laddr.get_object_prefix()) {
       pos = co_await copy_extent_range(

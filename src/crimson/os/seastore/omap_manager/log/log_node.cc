@@ -108,59 +108,49 @@ void LogNode::set_bitmap(d_bitmap_t map) {
 
 void LogNode::list(const std::optional<std::string> &first,
   const std::optional<std::string> &last,
-  std::map<std::string, bufferlist> &kvs) {
-  std::string_view s = first ? std::string_view(*first) : std::string_view{""};
-  std::string_view e = last ? std::string_view(*last) : std::string_view{};
-  for_each_live_entry([&](const auto& ent, uint32_t index) -> bool {
-    const auto k = ent.get_key();
-    if (k >= s && (!last || k <= e)) {
-      if (ent.get_chunk_idx() == 0) {
-	// This is not multi block kv pair
-	kvs[k] = ent.get_val();
-      } else {
-	bufferlist head = ent.get_val();
-	auto it = kvs.find(k);
-	if (it != kvs.end()) {
-	  head.claim_append(kvs[k]);
-	}
-	kvs[k] = std::move(head);
-      }
+  std::map<std::string, bufferlist> &kvs) const
+{
+  std::vector<const_iterator> entries;
+  for_each_live_entry([&](const auto &ent, uint32_t index) -> bool {
+    const auto k = ent.get_key_view();
+    if (ent.get_chunk_idx() == 0 &&
+	(!first || k >= *first) && (!last || k <= *last)) {
+      entries.push_back(ent);
     }
     return false;
   });
+  // from the newest entry to the oldest one, as the caller visits the nodes
+  for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+    auto [kv, inserted] = kvs.try_emplace(it->get_key());
+    if (inserted) {
+      kv->second = it->get_val();
+    }
+  }
 }
 
-LogNode::get_value_ret LogNode::get_value(const std::string &key, copy_t c)
+std::optional<LogNode::const_iterator>
+LogNode::find_live_entry(std::string_view key) const
 {
-  bufferlist bl;
-  bool found = false;
-  for_each_live_entry([&](const auto& ent, uint32_t index) -> bool {
-    const auto k = ent.get_key_view();
-    if (k == key) {
-      if (c == copy_t::SHALLOW) {
-	bl = ent.get_val_shallow();
-      } else {
-	bl = ent.get_val();
-      }
-      found = true;
-      /* If key is time-series log,
-       * duplicate does not exist. In this case, return latest one */
-      if (is_log_key(k)) {
-	found = true;
-	return true;
-      }
+  std::optional<const_iterator> found;
+  for_each_live_entry([&](const auto &ent, uint32_t index) -> bool {
+    if (ent.get_key_view() == key) {
+      found = ent;
     }
     return false;
   });
-  if (bl.length() > 0 || found) {
-    return get_value_ret(
-      interruptible::ready_future_marker{},
-      std::move(bl));
-  }
+  return found;
+}
 
-  return get_value_ret(
-    interruptible::ready_future_marker{},
-    std::nullopt);
+std::optional<LogNode::const_iterator> LogNode::get_live_chunk() const
+{
+  if (get_size() == 0 || get_d_bitmap().is_set(0)) {
+    return std::nullopt;
+  }
+  const_iterator iter = iter_begin();
+  if (iter.get_chunk_idx() == 0) {
+    return std::nullopt;
+  }
+  return iter;
 }
 
 bool LogNode::remove_entry(std::string_view key)
@@ -228,9 +218,11 @@ bool LogNode::log_has_larger_than(std::string_view str) const
 bool LogNode::can_ow()
 {
   // The newest entry must be a live _fastinfo: overwriting a removed one
-  // would leave the new entry removed.
+  // would leave the new entry removed. It must be the whole value, too:
+  // nobody would remove the other chunks of a multi-block value.
   const uint32_t size = get_size();
-  if (size == 0 || get_d_bitmap().is_set(size - 1)) {
+  if (size == 0 || get_d_bitmap().is_set(size - 1) ||
+      iter_rbegin()->get_chunk_idx() > 0) {
     return false;
   }
   return is_ow_key(get_last_key());
@@ -285,15 +277,15 @@ LogNode::range_t LogNode::has_between(const std::optional<std::string>& start,
   // The newest entry is the one the loop below reaches last, so test it up
   // front: trimming the most recent keys is the common case and this answers
   // it without a scan.
-  if (in_range(get_last_key())) {
+  if (!get_d_bitmap().is_set(get_size() - 1) && in_range(get_last_key())) {
     return range_t::HAS_BETWEEN;
   }
-  for (auto iter = iter_begin(); iter != iter_end(); ++iter) {
-    if (in_range(iter->get_key())) {
-      return range_t::HAS_BETWEEN;
-    }
-  }
-  return range_t::NO_BETWEEN;
+  bool found = false;
+  for_each_live_entry([&](const auto &ent, uint32_t index) -> bool {
+    found = in_range(ent.get_key_view());
+    return found;
+  });
+  return found ? range_t::HAS_BETWEEN : range_t::NO_BETWEEN;
 }
 
 }

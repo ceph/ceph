@@ -273,6 +273,12 @@ public:
 
     cache_stats_t get_cache_stats(bool report_detail, double seconds) const;
 
+#ifdef UNIT_TESTS_BUILT
+    TransactionManager &get_transaction_manager() {
+      return *transaction_manager;
+    }
+#endif
+
     unsigned int get_store_index() const {
       return store_index;
     }
@@ -390,6 +396,21 @@ public:
     base_iertr::future<attrs_t> _get_attrs(
       Transaction& t,
       Onode& onode);
+
+    /// the name of a listed object, with its locator key if it has one
+    base_iertr::future<ghobject_t> _get_listed_name(
+      Transaction& t,
+      const coll_t cid,
+      ghobject_t listed) const;
+
+    /// As OnodeManager::list_onodes(), but in the order of the names: the onode
+    /// tree does not have the locator keys.
+    OnodeManager::list_onodes_ret _list_objects_by_name(
+      Transaction& t,
+      const coll_t cid,
+      const ghobject_t start,
+      const ghobject_t end,
+      const uint64_t limit) const;
 
     seastar::future<struct stat> _stat(
       Transaction& t,
