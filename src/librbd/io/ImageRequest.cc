@@ -685,11 +685,18 @@ void ImageFlushRequest<I>::send_request() {
       object_dispatch_spec->send();
     });
 
-  // ensure all in-flight IOs are settled if non-user flush request
+  // Full flushes wait for all earlier image IO. Cache writeback must not
+  // wait for image IO that may itself be waiting for writeback.
   if (m_flush_source == FLUSH_SOURCE_WRITEBACK) {
     ctx->complete(0);
   } else {
-    aio_comp->async_op.flush(ctx);
+    // We can skip reads and list-snaps, but must wait for older flushes.
+    // Otherwise an internal flush could overtake a user flush waiting on
+    // a read and consume the writearound cache's deferred write error.
+    using FlushMode = AsyncOperation::FlushMode;
+    auto mode = (m_flush_source == FLUSH_SOURCE_INTERNAL_SKIP_READS)
+                  ? FlushMode::SKIP_READS : FlushMode::FULL;
+    aio_comp->async_op.flush(ctx, mode);
   }
 
   // might be flushing during image shutdown
