@@ -19,6 +19,7 @@
 #include <seastar/core/shared_mutex.hh>
 #include <seastar/core/sleep.hh>
 
+#include "common/hobject_fmt.h"
 #include "common/JSONFormatter.h"
 #include "common/safe_io.h"
 #include "include/stringify.h"
