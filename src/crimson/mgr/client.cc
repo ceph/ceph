@@ -56,6 +56,14 @@ seastar::future<> Client::stop()
   co_await gates.close_all();
 }
 
+seastar::future<> Client::stop_stats()
+{
+  LOG_PREFIX(Client::stop_stats);
+  DEBUGDPP("", *this);
+  report_timer.cancel();
+  co_await stats_gate.close();
+}
+
 seastar::future<> Client::send(MessageURef msg)
 {
   LOG_PREFIX(Client::send);
@@ -223,6 +231,10 @@ void Client::report()
 {
   LOG_PREFIX(Client::report);
   DEBUGDPP("", *this);
+  if (stats_gate.is_closed()) {
+    DEBUGDPP("stats stopped", *this);
+    return;
+  }
   _send_report();
   if (stats_in_flight) {
     ++stats_skip_count;
@@ -244,8 +256,9 @@ void Client::report()
   stats_skip_count = 0;
   gates.dispatch_in_background(__func__, *this, [this, FNAME] {
     DEBUGDPP("dispatching in background", *this);
-    return with_stats.get_stats(
-    ).then([this](auto &&pg_stats) {
+    return seastar::with_gate(stats_gate, [this] {
+      return with_stats.get_stats();
+    }).then([this](auto &&pg_stats) {
       return send(std::move(pg_stats));
     }).finally([this] {
       stats_in_flight = false;

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <seastar/core/gate.hh>
 #include <seastar/core/timer.hh>
 #include <seastar/core/shared_mutex.hh>
 
@@ -44,6 +45,8 @@ public:
 	 stats_warning_cb_t stats_warning_cb);
   seastar::future<> start();
   seastar::future<> stop();
+  // stop new stats reports and wait for in-flight get_stats() reads
+  seastar::future<> stop_stats();
   seastar::future<> send(MessageURef msg);
   void report();
   void update_daemon_health(std::vector<DaemonHealthMetric>&& metrics);
@@ -69,6 +72,7 @@ private:
   crimson::net::ConnectionRef conn;
   seastar::shared_mutex conn_lock;
   seastar::timer<seastar::lowres_clock> report_timer;
+  seastar::gate stats_gate;
   crimson::common::gate_per_shard gates;
   uint64_t last_config_bl_version = 0;
   std::string service_name, daemon_name;
