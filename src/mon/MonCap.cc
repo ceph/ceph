@@ -435,9 +435,11 @@ mon_rwxa_t MonCapGrant::get_allowed(CephContext *cct,
 	  return 0;
         break;
       case StringConstraint::MATCH_TYPE_REGEX:
+	if (q->second.size() > StringConstraint::MAX_REGEX_ARG_LENGTH)
+	  return 0;
         try {
 	  std::regex pattern(
-            p->second.value, std::regex::extended);
+            p->second.value, StringConstraint::REGEX_FLAGS);
           if (!std::regex_match(q->second, pattern))
 	    return 0;
         } catch(const std::regex_error&) {

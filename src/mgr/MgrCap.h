@@ -4,8 +4,10 @@
 #ifndef CEPH_MGRCAP_H
 #define CEPH_MGRCAP_H
 
+#include <cstddef>
 #include <iosfwd>
 #include <map>
+#include <regex>
 #include <string>
 
 #include "include/common_fwd.h"
@@ -42,6 +44,21 @@ struct MgrCapGrantConstraint {
     MATCH_TYPE_PREFIX,
     MATCH_TYPE_REGEX
   };
+
+  // A regex constraint is matched with libstdc++'s breadth-first executor
+  // where that library is used, as MonCap's StringConstraint does: the
+  // default executor backtracks, recursing on the calling thread's stack
+  // for each character a repetition consumes and, in POSIX mode, trying
+  // every way an ambiguous pattern can split an argument that does not
+  // match. A longer argument does not meet the constraint and is not
+  // matched at all, which bounds the time of one check.
+  static constexpr std::size_t MAX_REGEX_ARG_LENGTH = 65536;
+  static constexpr std::regex::flag_type REGEX_FLAGS =
+#ifdef __GLIBCXX__
+    std::regex::extended | std::regex_constants::__polynomial;
+#else
+    std::regex::extended;
+#endif
 
   MatchType match_type = MATCH_TYPE_NONE;
   std::string value;
