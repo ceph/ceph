@@ -4840,6 +4840,8 @@ string OSDMap::get_flag_string(unsigned f)
     s += ",stretch_zones";
   if (f & CEPH_OSDMAP_REQUIRE_POOL_MIGRATION)
     s += ",require_pool_migration";
+  if (f & CEPH_OSDMAP_SIMPLEAUTOSCALE)
+    s += ",simpleautoscale";
   if (s.length())
     s.erase(0, 1);
   return s;
