@@ -565,7 +565,9 @@ as follows:
   List log objects.
 
 :command:`log show`
-  Dump a log from specific object or (bucket + date + bucket-id).
+  Dump a log from ``--object``, or from ``--date`` with optional ``--bucket``
+  and ``--bucket-id`` (for example, ops on :command:`ListBuckets` use empty
+  bucket fields and match the default ``rgw_log_object_name`` suffix ``--``).
   (NOTE: required to specify formatting of the date as "YYYY-MM-DD-hh")
 
 :command:`log rm`
