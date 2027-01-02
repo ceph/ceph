@@ -705,6 +705,28 @@ options:
   - mds_log_events_per_segment
   flags:
   - runtime
+- name: mds_log_flush_merge_max_events
+  type: uint
+  level: advanced
+  desc: Maximum number of journal events a queued journal flush may be delayed
+    by to merge it into a later queued flush
+  long_desc: Journal flushes are queued behind the events that the journal
+    submit thread has not written yet.  When the thread reaches a flush and
+    another one is already queued behind it, it skips the first, because the
+    later flush writes everything the first would have written, in one
+    journal write.  The skipped flush is late by the events queued between
+    the two.  The thread does not skip a flush if that delayed it, or one
+    skipped before it, by more than this number of events, or by the start of
+    a new journal segment, and it skips at most this number of flushes in a
+    row, so that no stream of flushes can postpone the journal write forever.
+    0 turns merging off.
+  default: 8
+  services:
+  - mds
+  flags:
+  - runtime
+  see_also:
+  - mds_early_reply
 # segment size for mds log, default to default file_layout_t
 - name: mds_log_segment_size
   type: size

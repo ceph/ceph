@@ -64,6 +64,7 @@ MDLog::MDLog(MDSRank* m)
   safe_batch = g_conf().get_val<bool>("mds_log_safe_batch");
   safe_batch_max = g_conf().get_val<uint64_t>("mds_log_safe_batch_max");
   safe_batch_max_us = g_conf().get_val<uint64_t>("mds_log_safe_batch_max_us");
+  flush_merge_max_events = g_conf().get_val<uint64_t>("mds_log_flush_merge_max_events");
   upkeep_thread = std::thread(&MDLog::log_trim_upkeep, this);
 }
 
@@ -103,6 +104,8 @@ void MDLog::create_logger()
   plb.add_u64_counter(l_mdl_segadd, "segadd", "Segments added");
   plb.add_u64_counter(l_mdl_segex, "segex", "Total expired segments");
   plb.add_u64_counter(l_mdl_segtrm, "segtrm", "Trimmed segments");
+  plb.add_u64_counter(l_mdl_flush_merged, "flush_merged",
+                      "Journal flush requests merged into a later queued one");
 
   plb.set_prio_default(PerfCountersBuilder::PRIO_DEBUGONLY);
   plb.add_u64(l_mdl_expos, "expos", "Journaler xpire position");
@@ -432,6 +435,7 @@ LogSegment::seq_t MDLog::_submit_entry(LogEvent *le, MDSLogContextBase* c)
 
   mdsmap_up_features = mds->mdsmap->get_up_features();
   pending_events[ls->seq].push_back(PendingEvent(le, c));
+  submitted_entries++;
   num_events++;
 
   if (logger) {
@@ -596,8 +600,22 @@ void MDLog::_submit_thread()
 
   std::unique_lock locker{submit_mutex};
 
+  // flushes merged into a later one since this thread last flushed the
+  // journaler, and the entries appended since the first of them
+  uint64_t merges = 0;
+  uint64_t delay = 0;
+
   while (!mds->is_daemon_stopping()) {
     if (pause) {
+      if (merges > 0) {
+	// do not leave the merged flushes waiting for a later one that
+	// this thread gets to only once it is resumed
+	merges = delay = 0;
+	locker.unlock();
+	journaler->flush();
+	locker.lock();
+	continue;
+      }
       submit_cond.wait(locker);
       continue;
     }
@@ -616,6 +634,35 @@ void MDLog::_submit_thread()
     int64_t features = mdsmap_up_features;
     PendingEvent data = it->second.front();
     it->second.pop_front();
+
+    /*
+     * Merge this flush into the next one if that is already queued: the
+     * next one writes everything this one would, in one journal write
+     * instead of two.  That delays this flush by the time it takes to
+     * append the entries between the two.  Merge only as long as no flush
+     * is delayed by more than mds_log_flush_merge_max_events entries, nor
+     * by the start of a new segment, whose first entry may be a large
+     * ESubtreeMap.  The number of flushes merged in a row has the same
+     * limit, so that a stream of flushes with no entries in between
+     * cannot postpone the journal write forever.
+     */
+    bool merged = false;
+    if (data.le) {
+      taken_entries++;
+    } else if (data.flush) {
+      ceph_assert(!pending_flushes.empty());
+      const auto seq = pending_flushes.front().first;
+      pending_flushes.pop_front();
+      const uint64_t max_events = flush_merge_max_events.load();
+      if (!pending_flushes.empty() && merges < max_events) {
+	const auto& [next_seq, next_entries] = pending_flushes.front();
+	if (next_seq == seq &&
+	    delay + (next_entries - taken_entries) <= max_events) {
+	  merged = true;
+	  merges++;
+	}
+      }
+    }
 
     locker.unlock();
 
@@ -655,6 +702,8 @@ void MDLog::_submit_thread()
       }
 
       _wait_for_flush(fin);
+      if (merges > 0)
+	delay++;
 
       if (data.flush)
 	journaler->flush();
@@ -671,15 +720,23 @@ void MDLog::_submit_thread()
 	fin2->set_write_pos(journaler->get_write_pos());
 	_wait_for_flush(fin2);
       }
-      if (data.flush)
+      if (merged) {
+	if (logger)
+	  logger->inc(l_mdl_flush_merged);
+      } else if (data.flush) {
 	journaler->flush();
+	merges = delay = 0;
+      }
     }
 
     locker.lock();
-    if (data.flush)
-      unflushed = 0;
-    else if (data.le)
+    if (data.flush) {
+      // a merged flush wrote nothing: the later one clears unflushed
+      if (!merged)
+        unflushed = 0;
+    } else if (data.le) {
       unflushed++;
+    }
   }
 }
 
@@ -708,6 +765,7 @@ void MDLog::flush()
   unflushed = 0;
   if (!pending_events.empty()) {
     pending_events.rbegin()->second.push_back(PendingEvent(NULL, NULL, true));
+    pending_flushes.emplace_back(pending_events.rbegin()->first, submitted_entries);
     do_flush = false;
     submit_cond.notify_all();
   }
@@ -1783,6 +1841,9 @@ void MDLog::handle_conf_change(const std::set<std::string>& changed, const MDSMa
   }
   if (changed.count("mds_log_safe_batch_max_us")) {
     safe_batch_max_us = g_conf().get_val<uint64_t>("mds_log_safe_batch_max_us");
+  }
+  if (changed.count("mds_log_flush_merge_max_events")) {
+    flush_merge_max_events = g_conf().get_val<uint64_t>("mds_log_flush_merge_max_events");
   }
   if (changed.count("mds_log_max_events")) {
     max_events = g_conf().get_val<int64_t>("mds_log_max_events");

@@ -39,6 +39,7 @@ enum {
   l_mdl_rdpos,
   l_mdl_jlat,
   l_mdl_replayed,
+  l_mdl_flush_merged,
   l_mdl_last,
 };
 
@@ -303,6 +304,15 @@ protected:
   std::map<uint64_t,std::list<PendingEvent> > pending_events; // log segment -> event list
   ceph::fair_mutex submit_mutex{"MDLog::submit_mutex"};
   std::condition_variable_any submit_cond;
+
+  // Entries ever queued in pending_events, and taken off it by the submit
+  // thread; and for each flush queued there, the segment it is queued in
+  // and the value of submitted_entries at that time.  submit_mutex.
+  uint64_t submitted_entries = 0;
+  uint64_t taken_entries = 0;
+  std::deque<std::pair<LogSegment::seq_t, uint64_t>> pending_flushes;
+  // mds_log_flush_merge_max_events, read by the submit thread
+  std::atomic_uint64_t flush_merge_max_events;
 
   // Completions of submitted events, in journal order, waiting for the
   // journal to make them safe.  The submit thread appends; the finisher
