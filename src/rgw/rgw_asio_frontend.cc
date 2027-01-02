@@ -35,7 +35,11 @@
 #include "rgw_asio_thread.h"
 
 #ifdef WITH_RADOSGW_BEAST_OPENSSL
+#include <boost/asio/post.hpp>
 #include <boost/asio/ssl.hpp>
+#include "common/TlsOpenSSL.h"
+#include "common/TlsPolicy.h"
+#include "common/config_obs.h"
 #endif
 
 #include "common/split.h"
@@ -414,7 +418,11 @@ using rgw::asio::Connection;
 using rgw::asio::ConnectionList;
 
 namespace dmc = rgw::dmclock;
-class AsioFrontend {
+class AsioFrontend
+#ifdef WITH_RADOSGW_BEAST_OPENSSL
+  : public md_config_obs_t
+#endif
+{
   RGWProcessEnv& env;
   boost::intrusive_ptr<CephContext> cct{env.driver->ctx()};
   RGWFrontendConfig* conf;
@@ -437,6 +445,12 @@ class AsioFrontend {
   int ssl_init();
   int ssl_reload();
   int ssl_reload_timer_start();
+  bool observing_tls_policy = false;
+  std::vector<std::string> get_tracked_keys() const noexcept override {
+    return ceph::tls::tracked_config_keys();
+  }
+  void handle_conf_change(const ConfigProxy& conf,
+                          const std::set<std::string>& changed) override;
 #endif
   SharedMutex pause_mutex;
   std::unique_ptr<rgw::dmclock::Scheduler> scheduler;
@@ -494,6 +508,19 @@ class AsioFrontend {
       scheduler.reset(new dmc::SimpleThrottler(ctx()));
 
     }
+  }
+
+  ~AsioFrontend()
+#ifdef WITH_RADOSGW_BEAST_OPENSSL
+  override
+#endif
+  {
+#ifdef WITH_RADOSGW_BEAST_OPENSSL
+    if (observing_tls_policy) {
+      ctx()->_conf.remove_observer(this);
+      observing_tls_policy = false;
+    }
+#endif
   }
 
   int init();
@@ -672,6 +699,14 @@ int AsioFrontend::init()
     r = ssl_reload_timer_start();
     if (r < 0) {
       return r;
+    }
+    if (!conf->get_val("ssl_ciphers") ||
+        !conf->get_val("ssl_ciphersuites") ||
+        !conf->get_val("tls_groups") ||
+        !conf->get_val("tls_sigalgs") ||
+        !conf->get_val("tls_min_version")) {
+      ctx()->_conf.add_observer(this);
+      observing_tls_policy = true;
     }
   }
 #endif
@@ -1042,6 +1077,13 @@ int AsioFrontend::ssl_reload() {
     }
   }
 
+  const auto global_tls = cert ? ceph::tls::resolve_policy(ctx()->_conf, ctx())
+                               : ceph::tls::Policy{};
+  if (cert && !global_tls.valid) {
+    lderr(ctx()) << "invalid security_profile: " << global_tls.profile << dendl;
+    return -EINVAL;
+  }
+
   std::optional<string> ciphers = conf->get_val("ssl_ciphers");
   if (ciphers) {
     if (!cert) {
@@ -1049,10 +1091,18 @@ int AsioFrontend::ssl_reload() {
       return -EINVAL;
     }
 
-    int r = SSL_CTX_set_cipher_list(ssl_ctx->native_handle(), ciphers->c_str());
+    if (*ciphers != "DEFAULT") {
+      int r = SSL_CTX_set_cipher_list(ssl_ctx->native_handle(), ciphers->c_str());
+      if (r == 0) {
+        lderr(ctx()) << "no cipher could be selected from ssl_ciphers: "
+                     << *ciphers << dendl;
+        return -EINVAL;
+      }
+    }
+  } else if (cert && !global_tls.ciphers.empty() && global_tls.ciphers != "DEFAULT") {
+    int r = SSL_CTX_set_cipher_list(ssl_ctx->native_handle(), global_tls.ciphers.c_str());
     if (r == 0) {
-      lderr(ctx()) << "no cipher could be selected from ssl_ciphers: "
-                   << *ciphers << dendl;
+      lderr(ctx()) << "openssl rejected tls_ciphers: " << global_tls.ciphers << dendl;
       return -EINVAL;
     }
   }
@@ -1064,10 +1114,18 @@ int AsioFrontend::ssl_reload() {
       return -EINVAL;
     }
 
-    int r = SSL_CTX_set_ciphersuites(ssl_ctx->native_handle(), ciphersuites->c_str());
+    if (*ciphersuites != "DEFAULT") {
+      int r = SSL_CTX_set_ciphersuites(ssl_ctx->native_handle(), ciphersuites->c_str());
+      if (r == 0) {
+        lderr(ctx()) << "no cipher could be selected from ssl_ciphersuites: "
+                     << *ciphersuites << dendl;
+        return -EINVAL;
+      }
+    }
+  } else if (cert && !global_tls.ciphersuites.empty() && global_tls.ciphersuites != "DEFAULT") {
+    int r = SSL_CTX_set_ciphersuites(ssl_ctx->native_handle(), global_tls.ciphersuites.c_str());
     if (r == 0) {
-      lderr(ctx()) << "no cipher could be selected from ssl_ciphersuites: "
-                   << *ciphersuites << dendl;
+      lderr(ctx()) << "openssl rejected tls_ciphersuites: " << global_tls.ciphersuites << dendl;
       return -EINVAL;
     }
   }
@@ -1082,6 +1140,64 @@ int AsioFrontend::ssl_reload() {
     int r = SSL_CTX_set1_groups_list(ssl_ctx->native_handle(), groups->c_str());
     if (r == 0) {
       lderr(ctx()) << "openssl rejected tls_groups: " << *groups << dendl;
+      return -EINVAL;
+    }
+  } else if (cert && !global_tls.groups.empty()) {
+    int r = SSL_CTX_set1_groups_list(ssl_ctx->native_handle(), global_tls.groups.c_str());
+    if (r == 0) {
+      lderr(ctx()) << "openssl rejected tls_groups: " << global_tls.groups << dendl;
+      return -EINVAL;
+    }
+  }
+
+  std::optional<std::string> sigalgs = conf->get_val("tls_sigalgs");
+  if (sigalgs) {
+    if (!cert) {
+      lderr(ctx()) << "no ssl_certificate configured for tls_sigalgs" << dendl;
+      return -EINVAL;
+    }
+
+    if (*sigalgs != "DEFAULT") {
+      int r = SSL_CTX_set1_sigalgs_list(ssl_ctx->native_handle(), sigalgs->c_str());
+      if (r == 0) {
+        lderr(ctx()) << "openssl rejected tls_sigalgs: " << *sigalgs << dendl;
+        return -EINVAL;
+      }
+    }
+  } else if (cert && !global_tls.sigalgs.empty() && global_tls.sigalgs != "DEFAULT") {
+    int r = SSL_CTX_set1_sigalgs_list(ssl_ctx->native_handle(), global_tls.sigalgs.c_str());
+    if (r == 0) {
+      lderr(ctx()) << "openssl rejected tls_sigalgs: " << global_tls.sigalgs << dendl;
+      return -EINVAL;
+    }
+  }
+
+  std::optional<std::string> min_version = conf->get_val("tls_min_version");
+  if (min_version) {
+    if (!cert) {
+      lderr(ctx()) << "no ssl_certificate configured for tls_min_version" << dendl;
+      return -EINVAL;
+    }
+
+    int proto = 0;
+    if (!ceph::tls::parse_min_version(*min_version, proto)) {
+      lderr(ctx()) << "invalid tls_min_version: " << *min_version << dendl;
+      return -EINVAL;
+    }
+    if (proto != 0 &&
+        SSL_CTX_set_min_proto_version(ssl_ctx->native_handle(), proto) != 1) {
+      lderr(ctx()) << "openssl rejected tls_min_version: " << *min_version << dendl;
+      return -EINVAL;
+    }
+  } else if (cert && !global_tls.min_version.empty()) {
+    int proto = 0;
+    if (!ceph::tls::parse_min_version(global_tls.min_version, proto)) {
+      lderr(ctx()) << "invalid tls_min_version: " << global_tls.min_version << dendl;
+      return -EINVAL;
+    }
+    if (proto != 0 &&
+        SSL_CTX_set_min_proto_version(ssl_ctx->native_handle(), proto) != 1) {
+      lderr(ctx()) << "openssl rejected tls_min_version: " << global_tls.min_version << dendl;
       return -EINVAL;
     }
   }
@@ -1161,6 +1277,25 @@ int AsioFrontend::ssl_reload_timer_start() {
   });
 
   return 0;
+}
+
+void AsioFrontend::handle_conf_change(const ConfigProxy&,
+                                      const std::set<std::string>& changed) {
+  if (going_down || !ceph::tls::is_tracked_config_change(changed)) {
+    return;
+  }
+  boost::asio::post(context, [this] {
+    if (going_down) {
+      return;
+    }
+    ldout(ctx(), 4) << "TLS policy changed, triggering ssl reload" << dendl;
+    if (ssl_reload() < 0) {
+      lderr(ctx()) << "ssl reload failed, continuing with existing context"
+                   << dendl;
+    } else {
+      ldout(ctx(), 4) << "ssl reload successful" << dendl;
+    }
+  });
 }
 #endif // WITH_RADOSGW_BEAST_OPENSSL
 
@@ -1264,6 +1399,12 @@ void AsioFrontend::stop()
   ldout(ctx(), 4) << "frontend initiating shutdown..." << dendl;
 
   going_down = true;
+#ifdef WITH_RADOSGW_BEAST_OPENSSL
+  if (observing_tls_policy) {
+    ctx()->_conf.remove_observer(this);
+    observing_tls_policy = false;
+  }
+#endif
 
   boost::system::error_code ec;
   // close all listeners

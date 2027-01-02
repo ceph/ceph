@@ -123,6 +123,70 @@ TEST_F(TestAMQP, SSLConnectionOK)
   amqp_mock::set_valid_port(5672);
 }
 
+TEST_F(TestAMQP, SSLConnectionTLSFipsProfileValid)
+{
+  callback_invoked = false;
+  const int port = 5671;
+  amqp_mock::set_valid_port(port);
+  cct->_conf.set_val("security_profile", "fips-140-3");
+  cct->_conf.apply_changes(nullptr);
+  auto rc = amqp::connect(conn_id, "amqps://localhost", "ex1", false, false, boost::none);
+  EXPECT_TRUE(rc);
+  rc = publish_with_confirm(conn_id, "topic", "message", my_callback_expect_ack);
+  EXPECT_EQ(rc, 0);
+  wait_until_drained();
+  EXPECT_TRUE(callback_invoked);
+  cct->_conf.set_val("security_profile", "default");
+  cct->_conf.apply_changes(nullptr);
+  amqp_mock::set_valid_port(5672);
+}
+
+TEST_F(TestAMQP, SSLConnectionTLSCustomPolicyValid)
+{
+  callback_invoked = false;
+  const int port = 5671;
+  amqp_mock::set_valid_port(port);
+  cct->_conf.set_val("security_profile", "custom");
+  cct->_conf.set_val("tls_groups", "secp384r1");
+  cct->_conf.set_val("tls_ciphersuites", "TLS_AES_256_GCM_SHA384");
+  cct->_conf.set_val("tls_sigalgs", "ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384");
+  cct->_conf.set_val("tls_min_version", "TLSv1.3");
+  cct->_conf.apply_changes(nullptr);
+  auto rc = amqp::connect(conn_id, "amqps://localhost", "ex1", false, false, boost::none);
+  EXPECT_TRUE(rc);
+  rc = publish_with_confirm(conn_id, "topic", "message", my_callback_expect_ack);
+  EXPECT_EQ(rc, 0);
+  wait_until_drained();
+  EXPECT_TRUE(callback_invoked);
+  cct->_conf.set_val("security_profile", "default");
+  cct->_conf.set_val("tls_groups", "");
+  cct->_conf.set_val("tls_ciphersuites", "");
+  cct->_conf.set_val("tls_sigalgs", "");
+  cct->_conf.set_val("tls_min_version", "");
+  cct->_conf.apply_changes(nullptr);
+  amqp_mock::set_valid_port(5672);
+}
+
+TEST_F(TestAMQP, SSLConnectionTLSCustomInvalid)
+{
+  callback_invoked = false;
+  const int port = 5671;
+  amqp_mock::set_valid_port(port);
+  cct->_conf.set_val("security_profile", "custom");
+  cct->_conf.set_val("tls_groups", "not_a_valid_tls_group");
+  cct->_conf.apply_changes(nullptr);
+  auto rc = amqp::connect(conn_id, "amqps://localhost", "ex1", false, false, boost::none);
+  EXPECT_TRUE(rc);
+  rc = publish_with_confirm(conn_id, "topic", "message", my_callback_expect_nack);
+  EXPECT_EQ(rc, 0);
+  wait_until_drained();
+  EXPECT_TRUE(callback_invoked);
+  cct->_conf.set_val("security_profile", "default");
+  cct->_conf.set_val("tls_groups", "");
+  cct->_conf.apply_changes(nullptr);
+  amqp_mock::set_valid_port(5672);
+}
+
 TEST_F(TestAMQP, PlainAndSSLConnectionsOK)
 {
   const int port = 5671;
