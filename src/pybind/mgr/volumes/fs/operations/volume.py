@@ -98,10 +98,14 @@ def create_fs_pools(mgr, volname, data_pool, metadata_pool):
 
     return [True, data_pool, metadata_pool]
 
-def create_volume(mgr, volname, placement, data_pool, metadata_pool):
+def create_volume(mgr, volname, placement, data_pool, metadata_pool,
+                  yes_i_really_really_mean_it=False):
     """
     Create volume, create pools if pool names are not passed and create MDS
     based on placement passed.
+
+    yes_i_really_really_mean_it is passed to "fs new" to confirm using
+    erasure-coded metadata or data pools (tech preview).
     """
     # although writing this case is technically redundant (because pool names
     # are passed by user they must exist already), leave it here so that some
@@ -128,7 +132,8 @@ def create_volume(mgr, volname, placement, data_pool, metadata_pool):
             return retval
 
     # create filesystem
-    r, outb, outs = create_filesystem(mgr, volname, metadata_pool, data_pool)
+    r, outb, outs = create_filesystem(mgr, volname, metadata_pool, data_pool,
+                                      yes_i_really_really_mean_it)
     if r != 0:
         log.error("Filesystem creation error: {0} {1} {2}".format(r, outb, outs))
         #cleanup

@@ -86,19 +86,32 @@ placement.
 
 .. prompt:: bash #
 
-   ceph fs volume create <vol_name> [placement] [--data-pool <data-pool-name>] [--meta-pool <metadata-pool-name>]
+   ceph fs volume create <vol_name> [placement] [--data-pool <data-pool-name>] [--meta-pool <metadata-pool-name>] [--yes-i-really-really-mean-it]
 
-With either command form, the metadata pool must currently be replicated,
-and we recommend placing it, via an appropriate CRUSH rule, on SSD OSDs.
-The metadata pool may easily share SSD OSDs with other pools, as it
-stores relatively little data. That said, for this purpose, more but smaller
-OSDs are better than fewer but larger. Say you have four 7.6 TiB NVMe SSDs total: you
-will gain performance by splitting each into 3 or 4 OSDs.
+When ``ceph fs volume create`` creates the pools, they are replicated. To use
+an existing erasure-coded first data pool (with either a replicated or
+erasure-coded metadata pool), pass ``--data-pool`` and ``--meta-pool`` together
+with ``--yes-i-really-really-mean-it``. This flag confirms the erasure-coded
+pools without turning off any other checks.
 
-The first data pool may be erasure-coded, but we also recommend that it be
-replicated and placed on SSDs, which will often be the same OSDs as above. Then
-one or more additional data pools may be attached and client data directed
-to them via :doc:`/cephfs/file-layouts`.  The advantage of this strategy is
+An erasure-coded metadata pool can only be used with an erasure-coded first
+data pool. If the metadata pool is erasure-coded and the first data pool is
+not, the command fails and changes nothing, whatever flags are passed.
+
+Using an erasure-coded pool as the metadata pool or the first data pool is a
+tech preview feature; see :ref:`cephfs-ec-metadata-pools` for the
+requirements.
+
+We recommend that the metadata pool be replicated, and that it be placed, via an
+appropriate CRUSH rule, on SSD OSDs. The metadata pool may easily share SSD OSDs
+with other pools, as it stores relatively little data. That said, for this purpose,
+more but smaller OSDs are better than fewer but larger. Say you have four 7.6 TiB
+NVMe SSDs total: you will gain performance by splitting each into 3 or 4 OSDs.
+
+We also recommend that the first data pool be replicated and placed on SSDs, 
+which will often be the same OSDs as above. Then one or more additional data
+pools may be attached and client data directed to them via
+:doc:`/cephfs/file-layouts`.  The advantage of this strategy is
 that backtrace information is always stored in the first data pool, and
 provisioning that on faster media will greatly speed repair and other operations.
 As with the metadata pool, this will not consume much capacity and does not
