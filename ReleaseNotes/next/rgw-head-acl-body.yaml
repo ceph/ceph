@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          S3 `HEAD` requests with `?acl` on a bucket or object no longer return the
+          ACL document as a response body. A client that reused the connection could
+          read that body as the start of the next response. `Content-Length` now
+          matches that of `GET` with `?acl`. See
+          [issue 82404](https://tracker.ceph.com/issues/82404).
