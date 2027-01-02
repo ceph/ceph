@@ -108,6 +108,7 @@ enum {
   l_c_wr_sz_avg,
   l_c_wr_sz_sqsum,
   l_c_aio_ops,
+  l_c_copy_from_bytes,
   l_c_aio_completions,
   l_c_aio_in_flight,
   l_c_aio_in_flight_peak,
@@ -466,6 +467,14 @@ public:
   int is_encrypted(int fd, UserPerm& perms, char* enctag);
 #endif
   int fcopyfile(const char *sname, const char *dname, UserPerm& perms, mode_t mode);
+
+  int copy_file_range(int src_fd, int64_t src_off,
+                      int dst_fd, int64_t dst_off,
+                      size_t len, unsigned int flags);
+
+  int ll_copy_file_range(Fh *src_fh, int64_t src_off,
+                         Fh *dst_fh, int64_t dst_off,
+                         size_t len, unsigned int flags);
 
   int mds_command(
     const std::string &mds_spec,
@@ -984,7 +993,7 @@ public:
    * @returns true if the data was already flushed, false otherwise.
    */
   bool _flush(Inode *in, Context *c);
-  void _flush_range(Inode *in, int64_t off, uint64_t size);
+  int _flush_range(Inode *in, int64_t off, uint64_t size);
   void _flushed(Inode *in);
   void flush_set_callback(ObjectCacher::ObjectSet *oset);
 
@@ -2300,6 +2309,13 @@ private:
   int _sync_fs();
   int clear_suid_sgid(Inode *in, const UserPerm& perms, bool defer=false);
   int _fallocate(Fh *fh, int mode, int64_t offset, int64_t length);
+  int _copy_file_range(Fh *src_fh, int64_t src_off,
+                       Fh *dst_fh, int64_t dst_off,
+                       size_t len, unsigned int flags);
+  bool _can_copy_objects(Inode *src_in, Inode *dst_in);
+  int _get_copy_caps(Fh *src_fh, Fh *dst_fh, int64_t dst_end);
+  int64_t _copy_objects(Fh *src_fh, int64_t src_off,
+                        Fh *dst_fh, int64_t dst_off, uint64_t num);
   int _getlk(Fh *fh, struct flock *fl, uint64_t owner);
   int _setlk(Fh *fh, struct flock *fl, uint64_t owner, int sleep);
   int _flock(Fh *fh, int cmd, uint64_t owner);
@@ -2469,6 +2485,7 @@ private:
 
   bool   mount_aborted = false;
   bool   blocklisted = false;
+  bool   have_copy_from2 = true;
 
   std::unordered_map<vinodeno_t, Inode*> inode_map;
   std::unordered_map<ino_t, vinodeno_t> faked_ino_map;

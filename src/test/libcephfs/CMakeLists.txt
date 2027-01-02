@@ -196,4 +196,24 @@ if(WITH_LIBCEPHFS)
   install(TARGETS ceph_test_libcephfs_fscrypt
     DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+  # uses alarm() and sync(), not available on Windows
+  if(NOT WIN32)
+    add_executable(ceph_test_libcephfs_copyfilerange
+      copyfilerange.cc
+    )
+    target_link_libraries(ceph_test_libcephfs_copyfilerange
+      ceph-common
+      cephfs
+      librados
+      ${UNITTEST_LIBS}
+      ${EXTRALIBS}
+      ${CMAKE_DL_LIBS}
+    )
+    if(HAVE_LINK_COPY_DT_NEEDED_ENTRIES)
+      target_link_options(ceph_test_libcephfs_copyfilerange PRIVATE -Wl,--copy-dt-needed-entries)
+    endif()
+    install(TARGETS ceph_test_libcephfs_copyfilerange
+      DESTINATION ${CMAKE_INSTALL_BINDIR})
+  endif(NOT WIN32)
+
 endif(WITH_LIBCEPHFS)

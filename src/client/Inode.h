@@ -260,6 +260,9 @@ struct Inode : RefCountedObject {
   //int open_by_mode[CEPH_FILE_MODE_NUM];
   std::map<int,int> open_by_mode;
   std::map<int,int> cap_refs;
+  // copies by the OSDs in flight that read, and that write, our objects
+  int copies_from = 0;
+  int copies_to = 0;
 
   ObjectCacher::ObjectSet oset; // ORDER DEPENDENCY: ino
 
