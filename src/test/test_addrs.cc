@@ -107,6 +107,38 @@ const char *addr_checks2[][3] = {
   { NULL, NULL, NULL },
 };
 
+TEST(Msgr, IPv6LinuxWireFamily)
+{
+  entity_addr_t addr;
+  ASSERT_TRUE(addr.parse("v1:[2001:db8::1]:6789/42"));
+
+  bufferlist legacy;
+  addr.encode(legacy, 0);
+  // Legacy sockaddr follows the marker and nonce, in network byte order.
+  ASSERT_EQ(legacy.to_str().substr(8, 2), std::string("\x00\x0a", 2));
+
+  bufferlist modern;
+  addr.encode(modern, CEPH_FEATURE_MSG_ADDR2);
+  // MSG_ADDR2 uses little endian after marker, header, type, nonce and length.
+  ASSERT_EQ(modern.to_str().substr(1 + 6 + 4 + 4 + 4, 2),
+            std::string("\x0a\x00", 2));
+
+  for (const auto* encoded : {&legacy, &modern}) {
+    auto p = encoded->cbegin();
+    entity_addr_t decoded;
+    decoded.decode(p);
+    EXPECT_EQ(decoded, addr);
+    EXPECT_TRUE(p.end());
+
+    auto q = encoded->cbegin();
+    entity_addrvec_t addresses;
+    addresses.decode(q);
+    ASSERT_EQ(addresses.size(), 1u);
+    EXPECT_EQ(addresses.v.front(), addr);
+    EXPECT_TRUE(q.end());
+  }
+}
+
 TEST(Msgr, TestAddrEncodeAddrvecDecode)
 {
   for (unsigned i = 0; addr_checks2[i][0]; ++i) {
