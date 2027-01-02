@@ -3742,16 +3742,26 @@ Then run the following:
             self.log.error(f'cmd: config get failed with: {err_get}, (errno:{rc_get})')
             return False
 
+        out_get = (out_get or '').strip()
+        if not out_get:
+            return False
+
         rc_show, out_show, err_show = self.mon_command({
             'prefix': 'config show',
             'who': f'mon.{daemon_spec.daemon_id}',
             'key': 'public_network'
         })
 
+        # A failed show does not prove the runtime value is empty. Restart
+        # instead of redeploying the mon.
         if rc_show:
             self.log.error(f'cmd: config show failed with: {err_show}, (errno:{rc_show})')
             return False
 
+        # A successful show with an empty runtime value (common on the
+        # bootstrap/leader mon) does not match config get, so the caller
+        # redeploys to refresh the local conf.
+        out_show = (out_show or '').strip()
         if out_get == out_show:
             return False
 
