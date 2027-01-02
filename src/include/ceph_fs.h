@@ -376,6 +376,7 @@ enum {
 
 // flags for state reclaim
 #define CEPH_RECLAIM_RESET	1
+#define CEPH_RECLAIM_LOCKS	2
 
 extern const char *ceph_session_op_name(int op);
 

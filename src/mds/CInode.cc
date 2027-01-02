@@ -152,6 +152,7 @@ std::string_view CInode::pin_name(int p) const
     case PIN_DIRTYRSTAT: return "dirtyrstat";
     case PIN_DIRTYPARENT: return "dirtyparent";
     case PIN_DIRWAITER: return "dirwaiter";
+    case PIN_RECLAIMLOCKS: return "reclaimlocks";
     default: return generic_pin_name(p);
   }
 }
@@ -3677,6 +3678,9 @@ void CInode::remove_client_cap(client_t client)
   auto it = client_caps.find(client);
   ceph_assert(it != client_caps.end());
   Capability *cap = &it->second;
+  // locks that a session with the same uuid may yet reclaim
+  bool keep_locks = cap->get_session() &&
+		    cap->get_session()->reclaim_locks_held;
   
   cap->item_session_caps.remove_myself();
   cap->item_revoking_caps.remove_myself();
@@ -3700,6 +3704,25 @@ void CInode::remove_client_cap(client_t client)
       parent->dir->adjust_num_inodes_with_caps(-1);
   }
 
+  if (keep_locks) {
+    if (fcntl_locks)
+      fcntl_locks->remove_waiting_from(client);
+    if (flock_locks)
+      flock_locks->remove_waiting_from(client);
+    return;
+  }
+
+  remove_file_locks_of(client);
+}
+
+bool CInode::has_file_locks_of(client_t client) const
+{
+  return (fcntl_locks && fcntl_locks->client_held_lock_counts.count(client)) ||
+	 (flock_locks && flock_locks->client_held_lock_counts.count(client));
+}
+
+void CInode::remove_file_locks_of(client_t client)
+{
   //clean up advisory locks
   bool fcntl_removed = fcntl_locks ? fcntl_locks->remove_all_from(client) : false;
   bool flock_removed = flock_locks ? flock_locks->remove_all_from(client) : false; 
