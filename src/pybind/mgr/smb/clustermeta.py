@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 
 ClusterNodeEntry = TypedDict(
     'ClusterNodeEntry',
-    {'pnn': int, 'identity': str, 'node': str, 'state': str},
+    {'pnn': int, 'identity': str, 'node': str, 'state': str, 'rank': int},
 )
 
 CephDaemonInfo = TypedDict(
@@ -76,52 +76,58 @@ class ClusterMeta:
         if not (rank_map and daemon_map):
             return
         missing = set()
-        rank_max = -1
         for rank, rankval in rank_map.items():
-            rank_max = max(rank_max, rank)
-            curr_entry = self._get_pnn(rank)
+            curr_entry = self._get_rank(rank)
             if not curr_entry:
                 missing.add(rank)
                 continue
             # "reconcile" existing rank-pnn values
             try:
                 ceph_entry = self._to_entry(
-                    rank, _current_generation(rankval).name, daemon_map
+                    rank,
+                    _current_generation(rankval).name,
+                    daemon_map,
+                    curr_entry['pnn'],
                 )
             except KeyError as err:
                 log.warning(
                     'daemon not available: %s not in %r', err, daemon_map
                 )
                 continue
-            if ceph_entry != curr_entry:
-                # TODO do proper state value transitions
-                log.debug("updating entry %r", ceph_entry)
-                self._replace_entry(ceph_entry)
+            if (ceph_entry['identity'], ceph_entry['node']) != (
+                curr_entry['identity'],
+                curr_entry['node'],
+            ):
+                # ctdb does not allow the address of an existing pnn to
+                # change. mark the old pnn deleted and add the rank's new
+                # daemon as a new pnn.
+                log.debug("replacing entry %r", curr_entry)
+                curr_entry['state'] = 'gone'
+                self._replace_entry(curr_entry)
+                missing.add(rank)
         if missing:
             log.debug('adding new entries')
-            entries = []
-            for rank in missing:
+            for rank in sorted(missing):
                 try:
-                    entries.append(
-                        self._to_entry(
-                            rank,
-                            _current_generation(rank_map[rank]).name,
-                            daemon_map,
-                        )
+                    entry = self._to_entry(
+                        rank,
+                        _current_generation(rank_map[rank]).name,
+                        daemon_map,
+                        self._pnn_max() + 1,
                     )
                 except KeyError as err:
                     log.warning(
                         'daemon not available: %s not in %r', err, daemon_map
                     )
                     continue
-            self._append_entries(entries)
-        pnn_max = self._pnn_max()
-        if pnn_max > rank_max:
-            log.debug('removing extra entries')
-            # need to "prune" entries
-            for pnn in range(rank_max + 1, pnn_max + 1):
-                entry = self._get_pnn(pnn)
-                assert entry
+                self._append_entries([entry])
+        for entry in self._nodes():
+            if (
+                entry['state'] != 'gone'
+                and _entry_rank(entry) not in rank_map
+            ):
+                log.debug('removing extra entry %r', entry)
+                # need to "prune" entries
                 entry['state'] = 'gone'
                 self._replace_entry(entry)
         log.debug('synced data: %r; modified=%s', self._data, self.modified())
@@ -130,13 +136,13 @@ class ClusterMeta:
         return [node for node in self._data['nodes']]
 
     def _pnn_max(self) -> int:
-        return max((n['pnn'] for n in self._nodes()), default=0)
+        return max((n['pnn'] for n in self._nodes()), default=-1)
 
-    def _get_pnn(self, pnn: int) -> Optional[ClusterNodeEntry]:
+    def _get_rank(self, rank: int) -> Optional[ClusterNodeEntry]:
         nodes = self._nodes()
         for value in nodes:
             assert isinstance(value, dict)
-            if value['pnn'] == pnn:
+            if value['state'] != 'gone' and _entry_rank(value) == rank:
                 return value
         return None
 
@@ -159,17 +165,27 @@ class ClusterMeta:
         log.debug('_append_entries updated data=%r', self._data)
 
     def _to_entry(
-        self, rank: int, name: Optional[str], daemon_map: DaemonMap
+        self,
+        rank: int,
+        name: Optional[str],
+        daemon_map: DaemonMap,
+        pnn: int,
     ) -> ClusterNodeEntry:
         assert name
         name = f'smb.{name}'
         di = daemon_map[name]
         return {
-            'pnn': rank,
+            'pnn': pnn,
             'identity': name,
             'node': di['host_ip'],
             'state': 'ready',
+            'rank': rank,
         }
+
+
+def _entry_rank(entry: ClusterNodeEntry) -> int:
+    # entries written by older versions have no rank, but had pnn == rank
+    return entry.get('rank', entry['pnn'])
 
 
 _LOCK_NAME = "cluster_meta"
