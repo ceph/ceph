@@ -426,6 +426,7 @@ void usage()
   cout << "   --shard-id=<shard-id>             optional for:\n";
   cout << "                                       mdlog list\n";
   cout << "                                       data sync status\n";
+  cout << "                                       sync error list\n";
   cout << "                                       sync error trim\n";
   cout << "                                       gc list\n";
   cout << "                                       gc process\n";
@@ -3190,14 +3191,74 @@ static int scan_totp(CephContext *cct, ceph::real_time& now, rados::cls::otp::ot
   return -ENOENT;
 }
 
-static int trim_sync_error_log(int shard_id, const string& marker, int delay_ms)
+static int parse_sync_error_log_date(const std::string& date,
+                                     ceph::real_time *out_time)
+{
+  uint64_t epoch = 0;
+  uint64_t nsec = 0;
+  int ret = utime_t::parse_date(date, &epoch, &nsec);
+  if (ret < 0) {
+    return ret;
+  }
+  *out_time = utime_t(epoch, nsec).to_real_time();
+  return 0;
+}
+
+// Inclusive yyyy-mm-dd range in UTC for cls log time indexing. end_date includes
+// all entries on that calendar day. Open-ended ranges use zero time on the
+// unbounded side (cls log treats a zero bound as unbounded).
+static int resolve_sync_error_log_date_range(
+  const std::string& start_date,
+  const std::string& end_date,
+  ceph::real_time *start_time,
+  ceph::real_time *end_time)
+{
+  using ceph::real_clock;
+  *start_time = real_clock::zero();
+  *end_time = real_clock::zero();
+
+  if (!start_date.empty()) {
+    int ret = parse_sync_error_log_date(start_date, start_time);
+    if (ret < 0) {
+      return ret;
+    }
+  }
+  if (!end_date.empty()) {
+    uint64_t epoch = 0;
+    uint64_t nsec = 0;
+    int ret = utime_t::parse_date(end_date, &epoch, &nsec);
+    if (ret < 0) {
+      return ret;
+    }
+    utime_t end_ut(epoch, nsec);
+    end_ut += utime_t(86400, 0);
+    *end_time = end_ut.to_real_time();
+  }
+
+  if (!start_date.empty() && !end_date.empty() && *end_time <= *start_time) {
+    return -EINVAL;
+  }
+  if (start_date.empty() && !end_date.empty()) {
+    // cls log list needs a non-zero lower bound when filtering on end time.
+    *start_time = real_clock::zero() + std::chrono::nanoseconds(1);
+  }
+  return 0;
+}
+
+static int trim_sync_error_log(int shard_id,
+                               const ceph::real_time& start_time,
+                               const ceph::real_time& end_time,
+                               const string& from_marker,
+                               const string& to_marker,
+                               int delay_ms)
 {
   auto oid = RGWSyncErrorLogger::get_shard_oid(RGW_SYNC_ERROR_LOG_SHARD_PREFIX,
                                                shard_id);
   // call cls_log_trim() until it returns -ENODATA
   for (;;) {
-    int ret = static_cast<rgw::sal::RadosStore*>(driver)->svc()->cls->timelog.trim(dpp(), oid, {}, {}, {}, marker, nullptr,
-					      null_yield);
+    int ret = static_cast<rgw::sal::RadosStore*>(driver)->svc()->cls->timelog.trim(
+        dpp(), oid, start_time, end_time, from_marker, to_marker, nullptr,
+        null_yield);
     if (ret == -ENODATA) {
       return 0;
     }
@@ -10923,14 +10984,6 @@ next:
     if (max_entries < 0) {
       max_entries = 1000;
     }
-    if (!start_date.empty()) {
-      std::cerr << "start-date not allowed." << std::endl;
-      return EINVAL;
-    }
-    if (!end_date.empty()) {
-      std::cerr << "end-date not allowed." << std::endl;
-      return EINVAL;
-    }
     if (!end_marker.empty()) {
       std::cerr << "end-marker not allowed." << std::endl;
       return EINVAL;
@@ -10941,6 +10994,26 @@ next:
       } else {
 	std::cerr << "start-marker and marker not both allowed." << std::endl;
 	return EINVAL;
+      }
+    }
+    if ((!start_date.empty() || !end_date.empty()) && !marker.empty()) {
+      std::cerr << "ERROR: --start-date/--end-date cannot be used with --marker"
+		<< std::endl;
+      return EINVAL;
+    }
+
+    ceph::real_time list_start_time;
+    ceph::real_time list_end_time;
+    if (!start_date.empty() || !end_date.empty()) {
+      int date_ret = resolve_sync_error_log_date_range(
+          start_date, end_date, &list_start_time, &list_end_time);
+      if (date_ret < 0) {
+        if (date_ret == -EINVAL) {
+          cerr << "ERROR: invalid sync error log date range" << std::endl;
+        } else {
+          cerr << "ERROR: failed to parse sync error log date" << std::endl;
+        }
+        return EINVAL;
       }
     }
 
@@ -10962,8 +11035,9 @@ next:
 
       do {
         vector<cls::log::entry> entries;
-        ret = static_cast<rgw::sal::RadosStore*>(driver)->svc()->cls->timelog.list(dpp(), oid, {}, {}, max_entries - count, entries, marker, &marker, &truncated,
-					      null_yield);
+        ret = static_cast<rgw::sal::RadosStore*>(driver)->svc()->cls->timelog.list(
+            dpp(), oid, list_start_time, list_end_time, max_entries - count,
+            entries, marker, &marker, &truncated, null_yield);
 	if (ret == -ENOENT) {
 	  break;
         }
@@ -11008,24 +11082,41 @@ next:
   }
 
   if (opt_cmd == OPT::SYNC_ERROR_TRIM) {
-    if (!start_date.empty()) {
-      std::cerr << "start-date not allowed." << std::endl;
-      return EINVAL;
-    }
-    if (!end_date.empty()) {
-      std::cerr << "end-date not allowed." << std::endl;
-      return EINVAL;
-    }
     if (!start_marker.empty()) {
       std::cerr << "start-marker not allowed." << std::endl;
       return EINVAL;
     }
     if (!end_marker.empty()) {
-      std::cerr << "end_marker not allowed." << std::endl;
+      std::cerr << "end-marker not allowed." << std::endl;
       return EINVAL;
     }
-    if (marker.empty()) {
-      marker = "9"; // trims everything
+
+    ceph::real_time trim_start_time;
+    ceph::real_time trim_end_time;
+    string trim_to_marker;
+    const bool use_dates = !start_date.empty() || !end_date.empty();
+
+    if (use_dates) {
+      if (!marker.empty()) {
+        cerr << "ERROR: --marker cannot be used with --start-date/--end-date"
+	     << std::endl;
+        return EINVAL;
+      }
+      int date_ret = resolve_sync_error_log_date_range(
+          start_date, end_date, &trim_start_time, &trim_end_time);
+      if (date_ret < 0) {
+        if (date_ret == -EINVAL) {
+          cerr << "ERROR: invalid sync error log date range" << std::endl;
+        } else {
+          cerr << "ERROR: failed to parse sync error log date" << std::endl;
+        }
+        return EINVAL;
+      }
+    } else {
+      if (marker.empty()) {
+        marker = "9"; // trims everything
+      }
+      trim_to_marker = marker;
     }
 
     if (shard_id < 0) {
@@ -11033,7 +11124,8 @@ next:
     }
 
     for (; shard_id < ERROR_LOGGER_SHARDS; ++shard_id) {
-      ret = trim_sync_error_log(shard_id, marker, trim_delay_ms);
+      ret = trim_sync_error_log(shard_id, trim_start_time, trim_end_time,
+                                {}, trim_to_marker, trim_delay_ms);
       if (ret < 0) {
         cerr << "ERROR: sync error trim: " << cpp_strerror(-ret) << std::endl;
         return -ret;
