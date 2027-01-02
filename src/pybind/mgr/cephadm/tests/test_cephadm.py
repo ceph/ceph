@@ -3729,6 +3729,20 @@ Traceback (most recent call last):
             assert 'OSDs may still be present' in out
             assert 'ceph orch host drain test' in out
 
+    @pytest.mark.parametrize('flags', [
+        {},
+        {'force': True},
+        {'offline': True},
+        {'offline': True, 'force': True},
+        {'force': True, 'rm_crush_entry': True},
+    ])
+    def test_remove_unknown_host(self, cephadm_module: CephadmOrchestrator, flags):
+        with mock.patch.object(cephadm_module, 'check_mon_command') as check_mon_command:
+            with pytest.raises(OrchestratorError, match='host unknown does not exist'):
+                wait(cephadm_module, cephadm_module.remove_host('unknown', **flags))
+        # the CRUSH map must not be touched for a host cephadm does not manage
+        check_mon_command.assert_not_called()
+
     @pytest.mark.parametrize("facts, settings, expected_value",
                              [
                                  # All options are available on all hosts
@@ -3841,10 +3855,9 @@ Traceback (most recent call last):
                 spec = mock.Mock()
                 spec.settings = {'a': 'b'}
                 spec.placement = PlacementSpec(hosts=['host1', 'host2'])
-                cephadm_module.inventory = mock.Mock()
-                cephadm_module.inventory.all_specs = mock.Mock(
-                    return_value=[mock.Mock().hostname, mock.Mock().hostname])
-                cephadm_module._validate_tuned_profile_spec(spec)
+                with mock.patch.object(cephadm_module.inventory, 'all_specs',
+                                       return_value=[mock.Mock().hostname, mock.Mock().hostname]):
+                    cephadm_module._validate_tuned_profile_spec(spec)
 
     def test_set_unmanaged(self, cephadm_module):
         cephadm_module.spec_store._specs['crash'] = ServiceSpec('crash', unmanaged=False)
