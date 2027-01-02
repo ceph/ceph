@@ -5,14 +5,6 @@ describe('Logs page', () => {
   const logs = new LogsPageHelper();
   const pools = new PoolPageHelper();
 
-  const poolname = 'e2e_logs_test_pool';
-  const today = new Date();
-  let hour = today.getHours();
-  if (hour > 12) {
-    hour = hour - 12;
-  }
-  const minute = today.getMinutes();
-
   beforeEach(() => {
     cy.login();
   });
@@ -44,17 +36,46 @@ describe('Logs page', () => {
   });
 
   describe('audit logs respond to pool creation and deletion test', () => {
-    it('should create pool and check audit logs reacted', () => {
+    let poolToCleanUp: string;
+
+    function createPool() {
+      // Cypress retries a single test, even if the previous attempt already deleted its pool.
+      const now = new Date();
+      const poolname = `e2e_logs_test_pool_${now.getTime()}_${Cypress._.random(0, 1e6)}`;
+      poolToCleanUp = poolname;
+
       pools.navigateTo('create');
       pools.create(poolname, 8, ['rbd']);
       pools.navigateTo();
       pools.existTableCell(poolname, true);
+      return { poolname, hour: now.getHours() % 12 || 12, minute: now.getMinutes() };
+    }
+
+    afterEach(() => {
+      if (!poolToCleanUp) {
+        return;
+      }
+      cy.request({
+        method: 'DELETE',
+        url: `api/pool/${poolToCleanUp}`,
+        headers: { Accept: 'application/vnd.ceph.api.v1.0+json' },
+        failOnStatusCode: false
+      }).then(({ status }) => {
+        expect(status).to.be.oneOf([200, 202, 204, 404]);
+      });
+    });
+
+    it('should create pool and check audit logs reacted', () => {
+      const { poolname, hour, minute } = createPool();
       logs.checkAuditForPoolFunction(poolname, 'create', hour, minute);
     });
 
     it('should delete pool and check audit logs reacted', () => {
-      pools.navigateTo();
+      const { poolname, hour, minute } = createPool();
       pools.delete(poolname, null, null, true, false, false, true);
+      cy.then(() => {
+        poolToCleanUp = '';
+      });
       logs.checkAuditForPoolFunction(poolname, 'delete', hour, minute);
     });
   });
