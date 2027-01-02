@@ -2293,6 +2293,7 @@ int RGWFormPost::get_params(optional_yield y)
     if (std::end(part.fields) != field_iter &&
         std::end(field_iter->second.params) != field_iter->second.params.find("filename")) {
       /* First data part ahead. */
+      in_pre_data = false;
       current_data_part = std::move(part);
 
       /* Stop the iteration. We can assume that all control parts have been

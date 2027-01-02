@@ -248,6 +248,12 @@ protected:
   std::string err_msg;
   ceph::bufferlist in_data;
 
+  /* The body before the first file part is read before the request is
+   * authenticated; pre_data_left is how much more of it
+   * rgw_max_post_pre_data_length allows. */
+  bool in_pre_data = true;
+  uint64_t pre_data_left = 0;
+
   int read_with_boundary(ceph::bufferlist& bl,
                          uint64_t max,
                          bool check_eol,
