@@ -1367,6 +1367,8 @@ class ServiceSpec(object):
                 raise SpecValidationError(
                     f'Cannot parse network {network}: {e}'
                 )
+        for host, ip in (self.ip_addrs or {}).items():
+            validate_ip(ip, f'ip_addrs[{host}]')
 
     def __repr__(self) -> str:
         y = yaml.dump(cast(dict, self), default_flow_style=False)
@@ -1615,6 +1617,9 @@ class NFSServiceSpec(ServiceSpec):
         if self.virtual_ip and (self.ip_addrs or self.networks):
             raise SpecValidationError("Invalid NFS spec: Cannot set virtual_ip and "
                                       f"{'ip_addrs' if self.ip_addrs else 'networks'} fields")
+        validate_ip(self.virtual_ip)
+        for host, ip in (self.monitoring_ip_addrs or {}).items():
+            validate_ip(ip, f'monitoring_ip_addrs[{host}]')
         kmip_field_names = [
             'kmip_cert',
             'kmip_key',
