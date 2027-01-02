@@ -5,6 +5,7 @@
 #include "include/stringify.h"
 #include "common/debug.h"
 #include "common/errno.h"
+#include "common/JSONFormatter.h"
 #include "cls/rbd/cls_rbd_client.h"
 #include "librbd/internal.h"
 #include "librbd/api/Mirror.h"
@@ -197,15 +198,18 @@ int ClusterWatcher::resolve_peer_site_config_keys(int64_t pool_id,
            << "pool_name=" << pool_name << ", "
            << "peer_uuid=" << peer->uuid << dendl;
 
-  std::string cmd =
-    "{"
-      "\"prefix\": \"config-key get\", "
-      "\"key\": \"" RBD_MIRROR_PEER_CONFIG_KEY_PREFIX + stringify(pool_id) +
-        "/" + peer->uuid + "\""
-    "}";
+  JSONFormatter f;
+  f.open_object_section("");
+  f.dump_string("prefix", "config-key get");
+  f.dump_string("key", RBD_MIRROR_PEER_CONFIG_KEY_PREFIX + stringify(pool_id) +
+                         "/" + peer->uuid);
+  f.close_section();
+
+  std::ostringstream cmd;
+  f.flush(cmd);
 
   bufferlist out_bl;
-  int r = m_cluster->mon_command(std::move(cmd), {}, &out_bl, nullptr);
+  int r = m_cluster->mon_command(cmd.str(), {}, &out_bl, nullptr);
   if (r == -ENOENT || out_bl.length() == 0) {
     return 0;
   } else if (r < 0) {

@@ -62,6 +62,8 @@ def connect_to_cluster(client_name, cluster_name, conf_dct, desc=''):
         else:
             r_rados = rados.Rados(rados_id=client_name, clustername=cluster_name)
             r_rados.conf_read_file()
+        # the peer is administered separately: take no options from its monitors
+        r_rados.conf_set('apply_mon_config', 'false')
         r_rados.connect()
         log.debug(f'connected to {desc} cluster')
         return r_rados

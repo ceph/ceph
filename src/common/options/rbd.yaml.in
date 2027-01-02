@@ -409,6 +409,23 @@ options:
   default: true
   services:
   - rbd
+- name: rbd_migration_allow_any_config_key
+  type: bool
+  level: advanced
+  desc: allow a migration source spec to refer to any config-key
+  long_desc: >-
+    A config:// reference in a migration source spec is read with the
+    credentials of the client that opens the image. By default it must name a
+    key rbd/migration/<pool-id>/default/<name> or
+    rbd/migration/<pool-id>/namespace/<namespace>/<name> of the image's own
+    pool and namespace. When true, a source spec may name any config-key,
+    including keys that whoever wrote the spec may not read: the client that
+    opens the image reads it and, for an S3 source, sends the access key to the
+    spec's URL. Set it in the configuration of the clients that open images; it
+    cannot be set for a pool or an image.
+  default: false
+  services:
+  - rbd
 - name: rbd_invalidate_object_map_on_timeout
   type: bool
   level: dev

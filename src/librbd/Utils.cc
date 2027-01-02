@@ -12,11 +12,14 @@
 #include "include/rbd/features.h"
 #include "common/dout.h"
 #include "common/errno.h"
+#include "common/JSONFormatter.h"
 #include "librbd/ImageCtx.h"
 #include "librbd/Features.h"
 
 #include <boost/algorithm/string/predicate.hpp>
+#include <algorithm>
 #include <bitset>
+#include <sstream>
 #include <random>
 
 #define dout_subsys ceph_subsys_rbd
@@ -236,11 +239,16 @@ int get_config_key(librados::Rados& rados, const std::string& uri,
   }
 
   std::string key = uri.substr(CONFIG_KEY_URI_PREFIX.size());
-  std::string cmd =
-    "{"
-      "\"prefix\": \"config-key get\", "
-      "\"key\": \"" + key + "\""
-    "}";
+  // JSONFormatter escapes quotes, backslashes and control characters and
+  // passes other bytes through, so the monitor reads back the same name
+  ceph::JSONFormatter f;
+  f.open_object_section("command");
+  f.dump_string("prefix", "config-key get");
+  f.dump_string("key", key);
+  f.close_section();
+  std::ostringstream oss;
+  f.flush(oss);
+  std::string cmd = oss.str();
 
   bufferlist in_bl;
   bufferlist out_bl;
@@ -253,6 +261,59 @@ int get_config_key(librados::Rados& rados, const std::string& uri,
 
   *value = std::string(out_bl.c_str(), out_bl.length());
   return 0;
+}
+
+namespace {
+
+bool has_control_character(const std::string& s) {
+  return std::any_of(s.begin(), s.end(), [](unsigned char c) {
+      return c < 0x20 || c == 0x7f;
+    });
+}
+
+} // anonymous namespace
+
+std::string get_config_key_prefix(int64_t pool_id,
+                                  const std::string& pool_namespace) {
+  std::string prefix = "rbd/migration/" + stringify(pool_id) + "/";
+  if (pool_namespace.empty()) {
+    return prefix + "default/";
+  }
+  if (pool_namespace.find('/') != std::string::npos ||
+      pool_namespace == "." || pool_namespace == ".." ||
+      has_control_character(pool_namespace)) {
+    return "";
+  }
+  return prefix + "namespace/" + pool_namespace + "/";
+}
+
+int get_config_key(librados::IoCtx& io_ctx, const std::string& uri,
+                   std::string* value) {
+  auto cct = reinterpret_cast<CephContext*>(io_ctx.cct());
+
+  if (!is_config_key_uri(uri)) {
+    return -EINVAL;
+  }
+
+  if (!cct->_conf.get_val<bool>("rbd_migration_allow_any_config_key")) {
+    std::string key = uri.substr(CONFIG_KEY_URI_PREFIX.size());
+    std::string prefix = get_config_key_prefix(io_ctx.get_id(),
+                                               io_ctx.get_namespace());
+    std::string name;
+    if (!prefix.empty() && boost::starts_with(key, prefix)) {
+      name = key.substr(prefix.size());
+    }
+    if (name.empty() || name == "." || name == ".." ||
+        name.find('/') != std::string::npos || has_control_character(name)) {
+      lderr(cct) << "config-key name is not of the form " << prefix
+                 << "<name>: set rbd_migration_allow_any_config_key to allow "
+                 << "it" << dendl;
+      return -EPERM;
+    }
+  }
+
+  librados::Rados rados(io_ctx);
+  return get_config_key(rados, uri, value);
 }
 
 } // namespace util

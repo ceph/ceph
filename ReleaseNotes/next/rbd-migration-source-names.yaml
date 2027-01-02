@@ -1,0 +1,35 @@
+release-notes:
+  section:
+    rbd:
+      notes:
+        - |
+          A `config://` reference in a live-migration `source-spec` is now
+          resolved only when it names a key of the target image's own pool and
+          namespace. For a target image in the pool's default namespace, the
+          name must be `rbd/migration/<pool-id>/default/<name>`. For one in a
+          namespace, it must be
+          `rbd/migration/<pool-id>/namespace/<namespace>/<name>`. Other names
+          fail with `EPERM`. New specs must use the new names. The name is now
+          always looked up as one config-key name, whatever characters it
+          contains.
+
+          An import-only migration in progress whose `source-spec` uses another
+          name fails to open after the upgrade. To finish it, set the new client
+          option `rbd_migration_allow_any_config_key` (default `false`) to
+          `true` on the clients that open the image. Keep its key under the old
+          name until the migration is committed. Or abort the migration, which
+          does not read the key, and prepare it again with a key under a new
+          name. The abort deletes the target image with every write made to it
+          since it was prepared.
+        - |
+          An http or S3 live-migration source whose URL contains a control
+          character is now refused. So is an S3 source whose access key contains
+          one.
+        - |
+          A live migration from a native image in another cluster no longer
+          applies option values from that cluster's Monitor configuration
+          database to its connection to that cluster. This is a source that the
+          `source-spec` names by `mon_host` and `key` or by `cluster_name`. The
+          connection sets `apply_mon_config` to `false`. Options for it can be
+          set in the local `<cluster-name>.conf` file when `cluster_name` is
+          used.

@@ -35,6 +35,7 @@ static std::set<std::string_view> EXCLUDE_OPTIONS {
     "rbd_tracing",
     "rbd_validate_names",
     "rbd_validate_pool",
+    "rbd_migration_allow_any_config_key",
     "rbd_mirror_pool_replayers_refresh_interval",
     "rbd_config_pool_override_update_timestamp"
   };

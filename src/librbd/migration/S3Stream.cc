@@ -20,6 +20,7 @@
 #include <fmt/chrono.h>
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <time.h>
 
 namespace librbd {
@@ -88,11 +89,11 @@ void S3Stream<I>::open(Context* on_finish) {
 
   m_url = url_value.get_str();
 
-  librados::Rados rados(m_image_ctx->md_ctx);
   int r = 0;
   m_access_key = access_key.get_str();
   if (util::is_config_key_uri(m_access_key)) {
-    r = util::get_config_key(rados, m_access_key, &m_access_key);
+    r = util::get_config_key(m_image_ctx->md_ctx, m_access_key,
+                             &m_access_key);
     if (r < 0) {
       lderr(m_cct) << "failed to retrieve access key from config: "
                    << cpp_strerror(r) << dendl;
@@ -103,13 +104,22 @@ void S3Stream<I>::open(Context* on_finish) {
 
   m_secret_key = secret_key.get_str();
   if (util::is_config_key_uri(m_secret_key)) {
-    r = util::get_config_key(rados, m_secret_key, &m_secret_key);
+    r = util::get_config_key(m_image_ctx->md_ctx, m_secret_key,
+                             &m_secret_key);
     if (r < 0) {
       lderr(m_cct) << "failed to retrieve secret key from config: "
                    << cpp_strerror(r) << dendl;
       on_finish->complete(r);
       return;
     }
+  }
+
+  // the access key is sent as it is in the Authorization header
+  if (std::any_of(m_access_key.begin(), m_access_key.end(),
+                  [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
+    lderr(m_cct) << "access key holds a control character" << dendl;
+    on_finish->complete(-EINVAL);
+    return;
   }
 
   ldout(m_cct, 10) << "url=" << m_url << ", "

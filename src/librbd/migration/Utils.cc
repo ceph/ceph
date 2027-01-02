@@ -5,6 +5,7 @@
 #include "common/dout.h"
 #include "common/errno.h"
 #include <boost/lexical_cast.hpp>
+#include <algorithm>
 #include <regex>
 
 namespace librbd {
@@ -18,6 +19,13 @@ namespace util {
 int parse_url(CephContext* cct, const std::string& url, UrlSpec* url_spec) {
   ldout(cct, 10) << "url=" << url << dendl;
   *url_spec = UrlSpec{};
+
+  // the host and the path are written into the request as they are
+  if (std::any_of(url.begin(), url.end(),
+                  [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
+    lderr(cct) << "url holds a control character" << dendl;
+    return -EINVAL;
+  }
 
   // parse the provided URL (scheme, user, password, host, port, path,
   // parameters, query, and fragment)

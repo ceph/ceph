@@ -520,6 +520,11 @@ int PoolReplayer<I>::init_rados(const std::string &cluster_name,
     }
   }
 
+  if (strip_cluster_overrides) {
+    // the peer is administered separately: take no options from its monitors
+    cct->_conf.set_val_or_die("apply_mon_config", "false");
+  }
+
   if (!g_ceph_context->_conf->admin_socket.empty()) {
     cct->_conf.set_val_or_die("admin_socket",
                                "$run_dir/$name.$pid.$cluster.$cctid.asok");
