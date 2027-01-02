@@ -486,11 +486,35 @@ class Orchestrator(object):
         """
         raise NotImplementedError()
 
+    def enter_hosts_maintenance(self, hostnames: List[str], force: bool = False,
+                                yes_i_really_mean_it: bool = False) -> OrchResult[str]:
+        """
+        Place multiple hosts in maintenance after checking the combined daemon set
+        is ok-to-stop. Default implementation enters hosts one at a time.
+        """
+        outs: List[str] = []
+        for hostname in hostnames:
+            completion = self.enter_host_maintenance(
+                hostname, force=force, yes_i_really_mean_it=yes_i_really_mean_it)
+            outs.append(raise_if_exception(completion))
+        return OrchResult('\n'.join(outs))
+
     def exit_host_maintenance(self, hostname: str, force: bool = False, offline: bool = False) -> OrchResult[str]:
         """
         Return a host from maintenance, restarting the clusters systemd target
         """
         raise NotImplementedError()
+
+    def exit_hosts_maintenance(self, hostnames: List[str], force: bool = False,
+                               offline: bool = False) -> OrchResult[str]:
+        """
+        Return multiple hosts from maintenance. Default implementation exits one at a time.
+        """
+        outs: List[str] = []
+        for hostname in hostnames:
+            completion = self.exit_host_maintenance(hostname, force=force, offline=offline)
+            outs.append(raise_if_exception(completion))
+        return OrchResult('\n'.join(outs))
 
     def rescan_host(self, hostname: str) -> OrchResult:
         """Use cephadm to issue a disk rescan on each HBA
