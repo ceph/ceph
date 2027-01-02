@@ -457,6 +457,26 @@ rgw_raw_obj rgw_obj_select::get_raw_obj(const RGWZoneGroup& zonegroup, const RGW
   return raw_obj;
 }
 
+int rgw_decode_head_manifest(const rgw_obj_key& key, const bufferlist* bl,
+                             std::optional<RGWObjManifest>& manifest)
+{
+  manifest.reset();
+  if (bl) {
+    try {
+      auto p = bl->cbegin();
+      decode(manifest.emplace(), p);
+    } catch (const buffer::error&) {
+      manifest.reset();
+      return key.is_other_head(nullptr) ? -ENOENT : -EIO;
+    }
+  }
+  if (key.is_other_head(manifest ? &manifest->get_obj().key : nullptr)) {
+    manifest.reset();
+    return -ENOENT;
+  }
+  return 0;
+}
+
 #ifdef WITH_RADOSGW_RADOS 
 // returns true on success, false on failure
 bool RGWRados::get_obj_data_pool(const rgw_placement_rule& placement_rule, const rgw_obj& obj, rgw_pool *pool)

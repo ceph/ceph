@@ -1,0 +1,15 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Where a version ID or a key contains `_`, two object versions can have
+          the same head object, for example version `a_b` of key `c` and version
+          `a` of key `b_c`. A request that names a version whose head was written
+          for the other one now finds no such version. A version ID that contains
+          `_`, which RGW never generates, is found only if its head records the
+          requested key. A version stored under such an ID by
+          `CompleteMultipartUpload` is still found under the other name until it
+          is written again, for example by `radosgw-admin object rewrite`. A write
+          by a system user that would replace the head of the other version is
+          refused with `400 InvalidArgument`.

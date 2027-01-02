@@ -253,6 +253,43 @@ struct rgw_obj_key {
     return oid;
   }
 
+  // get_oid() joins the instance and the name with '_', so when either one
+  // contains '_', another name and instance can have the same head object
+  // (instance "a_b" of "c" and instance "a" of "b_c"). A name that starts
+  // with '_' has a locator of its own (get_loc()) and shares with no other.
+  bool may_share_head() const {
+    return ns.empty() && need_to_encode_instance() &&
+           !name.empty() && name[0] != '_' &&
+           (instance.find('_') != std::string::npos ||
+            name.find('_') != std::string::npos);
+  }
+
+  static bool same_head(const rgw_obj_key& a, const rgw_obj_key& b) {
+    return a.get_oid() == b.get_oid() && a.get_loc() == b.get_loc();
+  }
+
+  // Whether the head object read for this key was written for another key,
+  // given the key its manifest records (null when the head has no manifest,
+  // or one that does not decode).
+  //
+  // Every writer records its own name, and all but CompleteMultipartUpload,
+  // which records its first UploadPart's instance, their own instance too.
+  // The name and the head object together fix the instance, so a head that
+  // records this key's name is this key's. Only a client chooses an instance
+  // that contains '_', and the head must prove it is this key's; for any
+  // other instance, the head is another key's only when it records another
+  // key with the same head object.
+  bool is_other_head(const rgw_obj_key* recorded) const {
+    if (!ns.empty() || !need_to_encode_instance()) {
+      return false;
+    }
+    if (instance.find('_') != std::string::npos) {
+      return !recorded || recorded->name != name;
+    }
+    return recorded && may_share_head() && !recorded->name.empty() &&
+           !(*recorded == *this) && same_head(*recorded, *this);
+  }
+
   bool operator==(const rgw_obj_key& k) const {
     return (name.compare(k.name) == 0) &&
            (instance.compare(k.instance) == 0);

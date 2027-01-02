@@ -43,6 +43,9 @@ struct RGWObjState {
   uint64_t pg_ver{false};
   uint32_t zone_short_id{0};
   bool compressed{false};
+  // a head object exists under this object's name, but it was written for
+  // another object (see rgw_obj_key::is_other_head())
+  bool other_head{false};
 
   /* important! don't forget to update copy constructor */
 
@@ -77,6 +80,7 @@ struct RGWObjState {
     objv_tracker = rhs.objv_tracker;
     pg_ver = rhs.pg_ver;
     compressed = rhs.compressed;
+    other_head = rhs.other_head;
   }
 
   ~RGWObjState() {};
