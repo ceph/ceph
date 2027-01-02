@@ -23,6 +23,7 @@
 #include "rocksdb/db.h"
 #include "rocksdb/utilities/backup_engine.h"
 #include "kv/rocksdb_cache/BinnedLRUCache.h"
+#include "kv/rocksdb_cache/Binned2QCache.h"
 #include <errno.h>
 #include "common/errno.h"
 #include "common/dout.h"
