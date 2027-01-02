@@ -3658,8 +3658,18 @@ void Client::handle_mds_map(const MConstRef<MMDSMap>& m)
       // in its dcache/icache. Hopefully, the kernel will release some unused
       // inodes before the new MDS enters reconnect state.
       trim_cache_for_reconnect(session.get());
-    } else if (oldstate == newstate)
-      continue;  // no change
+    } else if (oldstate == newstate) {
+      /* export_targets changes without an MDS state change. Open sessions
+       * to the new targets so cap import has somewhere to land. Otherwise
+       * a long-lived client (ceph-fuse, NFS) keeps talking only to the
+       * shrinking rank and stalls or gets blocklisted once subtrees move. */
+      if (newstate >= MDSMap::STATE_ACTIVE && _mdsmap->is_up(mds) &&
+	  _mdsmap->get_mds_info(mds).export_targets !=
+	  mdsmap->get_mds_info(mds).export_targets) {
+	connect_mds_targets(mds);
+      }
+      continue;
+    }
 
     session->mds_state = newstate;
     if (newstate == MDSMap::STATE_RECONNECT) {

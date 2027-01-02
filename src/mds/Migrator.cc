@@ -1182,9 +1182,23 @@ void Migrator::dispatch_export_dir(const MDRequestRef& mdr, int count)
   }
 
   mds_rank_t dest = it->second.peer;
+  if (!mds->mdsmap->is_active(dest)) {
+    dout(7) << "dest mds." << dest << " is not active, canceling export" << dendl;
+    export_try_cancel(dir);
+    return;
+  }
   if (!mds->is_export_target(dest)) {
     dout(7) << "dest is not yet an export target" << dendl;
-    if (count > 3) {
+    /* Refresh the decay counter so a later update_targets() does not drop
+     * dest, and publish it if the map does not have it yet. */
+    mds->hit_export_target(dest, -1);
+
+    /* While stopping, auth subtrees must drain. Other ranks keep advancing
+     * the MDSMap (beacons, their own export targets) and those epochs are
+     * not evidence the monitor rejected this dest. Cancelling here just
+     * restarts the same export on the next tick, so a shrink under load
+     * never observes its own export_targets update and stays up:stopping. */
+    if (!mds->is_stopping() && count > 3) {
       dout(7) << "dest has not been added as export target after three MDSMap epochs, canceling export" << dendl;
       export_try_cancel(dir);
       return;
@@ -1193,7 +1207,9 @@ void Migrator::dispatch_export_dir(const MDRequestRef& mdr, int count)
     mds->locker->drop_locks(mdr.get());
     mdr->drop_local_auth_pins();
 
-    mds->wait_for_mdsmap(mds->mdsmap->get_epoch(), new C_M_ExportDirWait(this, mdr, count+1));
+    int next = mds->is_stopping() ? 0 : count + 1;
+    mds->wait_for_mdsmap(mds->mdsmap->get_epoch() + 1,
+			 new C_M_ExportDirWait(this, mdr, next));
     return;
   }
 
