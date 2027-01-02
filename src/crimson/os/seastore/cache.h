@@ -120,6 +120,21 @@ public:
       bool is_weak) {
     LOG_PREFIX(Cache::create_transaction);
 
+    if (src == Transaction::src_t::READ) {
+      ++active_read_transactions;
+      if (is_weak) {
+        ++active_weak_read_transactions;
+        if (!borrowed_mutating_extents.empty()) {
+          materialize_all_borrowed_extents();
+        }
+      }
+    } else {
+      if (!borrowed_mutating_extents.empty()) {
+        materialize_all_borrowed_extents();
+      }
+      ++active_write_transactions;
+    }
+
     ++(get_by_src(stats.trans_created_by_src, src));
 
     auto ret = boost::intrusive_ptr(new Transaction(
@@ -143,6 +158,10 @@ public:
   void retire_extent(Transaction &t, CachedExtentRef ref) {
     LOG_PREFIX(Cache::retire_extent);
     SUBDEBUGT(seastore_cache, "retire extent -- {}", t, *ref);
+    if (ref->is_borrowed_buffer()) {
+      undo_and_release_borrowed_extent(*ref);
+    }
+    assert(!ref->is_buffer_borrowed());
     t.add_present_to_retired_set(ref);
   }
 
@@ -183,6 +202,13 @@ public:
    *
    * returns t.root and assume it is already present/read in t
    */
+  const CachedExtent::borrowed_metrics_t &get_zero_cow_stats() const {
+    return zero_cow_ctx.metrics;
+  }
+  size_t get_undo_arena_used_bytes() const {
+    return undo_arena.used_bytes();
+  }
+
   RootBlockRef get_root_fast(Transaction &t) {
     LOG_PREFIX(Cache::get_root_fast);
     SUBTRACET(seastore_cache, "root already on t -- {}", t, *t.root);
@@ -593,6 +619,9 @@ public:
       } else {
         // stable from trans-view
         assert(!p_extent->is_pending_in_trans(t.get_trans_id()));
+        if (t.get_src() == Transaction::src_t::READ) {
+          t.reader_track(p_extent);
+        }
       }
     } else {
       assert(!extent->is_pending_io() || extent->is_exist_clean());
@@ -1947,6 +1976,29 @@ private:
   // When true, compute and verify full-block prev_crc/final_crc on every
   // metadata journal delta commit.
   const bool delta_crc_check;
+  size_t active_read_transactions = 0;
+  size_t active_weak_read_transactions = 0;
+  size_t active_write_transactions = 0;
+  using borrowed_extent_list_t = boost::intrusive::list<
+    CachedExtent,
+    boost::intrusive::member_hook<
+      CachedExtent,
+      CachedExtent::borrowed_hook_t,
+      &CachedExtent::borrowed_hook>,
+    boost::intrusive::constant_time_size<false>>;
+  borrowed_extent_list_t borrowed_mutating_extents;
+  crimson::common::UndoArena undo_arena;
+  CachedExtent::borrowed_context_t zero_cow_ctx;
+
+  static void on_borrowed_extent_detached(void *ctx) {
+    auto *self = static_cast<Cache*>(ctx);
+    if (self->borrowed_mutating_extents.empty()) {
+      self->undo_arena.reset();
+    }
+  }
+
+  void materialize_all_borrowed_extents();
+  void undo_and_release_borrowed_extent(CachedExtent &ext);
   RootBlockRef root;               ///< ref to current root
   ExtentIndex extents_index;             ///< set of live extents
 

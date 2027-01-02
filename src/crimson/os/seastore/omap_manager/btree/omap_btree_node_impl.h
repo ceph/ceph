@@ -405,6 +405,10 @@ struct OMapLeafNode
     : OMapNode(rhs) {
     this->set_layout_buf(this->get_bptr().c_str(), this->get_bptr().length());
   }
+  OMapLeafNode(const OMapLeafNode &rhs, CachedExtent::share_buffer_t s)
+    : OMapNode(rhs, s) {
+    this->set_layout_buf(this->get_bptr().c_str(), this->get_bptr().length());
+  }
 
   omap_node_meta_t get_node_meta() const final { return get_meta(); }
   bool extent_will_overflow(
@@ -421,9 +425,42 @@ struct OMapLeafNode
     this->set_layout_buf(this->get_bptr().c_str(), this->get_bptr().length());
   }
 
+  void on_set_bptr() final {
+    this->reset_layout_buf(this->get_bptr().c_str(), this->get_bptr().length());
+  }
+
+  undo_leaf_buffer_t undo_buffer;
+  undo_leaf_buffer_t *maybe_get_undo_buffer() {
+    return is_borrowed_buffer() ? &undo_buffer : nullptr;
+  }
+
   CachedExtentRef duplicate_for_write(Transaction&) final {
     assert(delta_buffer.empty());
     return CachedExtentRef(new OMapLeafNode(*this));
+  }
+
+  CachedExtentRef duplicate_for_write_borrowed(
+    Transaction&, crimson::common::UndoArena &arena) final {
+    assert(delta_buffer.empty());
+    auto ret = new OMapLeafNode(*this, CachedExtent::share_buffer_t{});
+    ret->undo_buffer.set_arena(
+      &arena,
+      get_length() / 2,
+      &CachedExtent::detach_borrowed_undo_cap_cb,
+      static_cast<CachedExtent*>(ret));
+    return CachedExtentRef(ret);
+  }
+
+  void undo_borrowed_mutations(char *buf) final {
+    if (!undo_buffer.empty()) {
+      StringKVLeafNodeLayout layout;
+      layout.set_layout_buf(buf, get_length());
+      undo_buffer.replay_reverse(layout);
+    }
+  }
+
+  void clear_borrowed_undo() final {
+    undo_buffer.clear();
   }
 
   delta_leaf_buffer_t delta_buffer;

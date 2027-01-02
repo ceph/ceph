@@ -23,9 +23,9 @@ void node_header_t::bootstrap_extent(
 void node_header_t::update_is_level_tail(
     NodeExtentMutable& mut, const node_header_t& header, bool value)
 {
-  auto& _header = const_cast<node_header_t&>(header);
-  _header.set_is_level_tail(value);
-  mut.validate_inplace_update(_header);
+  node_header_t updated = header;
+  updated.set_is_level_tail(value);
+  mut.copy_in_absolute(const_cast<node_header_t*>(&header), updated);
 }
 
 #define F013_T _node_fields_013_t<SlotType>

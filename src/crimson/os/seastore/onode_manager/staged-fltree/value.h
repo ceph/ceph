@@ -234,7 +234,7 @@ class Value {
     assert(sizeof(PayloadT) <= get_payload_size());
 
     auto value_mutable = do_prepare_mutate_payload(t);
-    assert(value_mutable.first.get_write() ==
+    assert(value_mutable.first.get_read() ==
            const_cast<const Value*>(this)->template read_payload<char>());
     assert(value_mutable.first.get_length() == get_payload_size());
     return {value_mutable.first,

@@ -750,11 +750,11 @@ OMapLeafNode::insert(
     auto replace_pt = find_string_key(key);
     if (replace_pt != iter_end()) {
       ++(oc.t.get_omap_tree_stats().num_updates);
-      journal_leaf_update(replace_pt, key, value, maybe_get_delta_buffer());
+      journal_leaf_update(replace_pt, key, value, maybe_get_delta_buffer(), maybe_get_undo_buffer());
     } else {
       ++(oc.t.get_omap_tree_stats().num_inserts);
       auto insert_pt = string_lower_bound(key);
-      journal_leaf_insert(insert_pt, key, value, maybe_get_delta_buffer());
+      journal_leaf_insert(insert_pt, key, value, maybe_get_delta_buffer(), maybe_get_undo_buffer());
 
       DEBUGT("inserted {}, this: {}", oc.t, insert_pt.get_key(), *this);
     }
@@ -804,7 +804,7 @@ OMapLeafNode::rm_key(omap_context_t oc, std::string key)
 
   if (rm_pt != iter_end()) {
     ++(oc.t.get_omap_tree_stats().num_erases);
-    journal_leaf_remove(rm_pt, maybe_get_delta_buffer());
+    journal_leaf_remove(rm_pt, maybe_get_delta_buffer(), maybe_get_undo_buffer());
     if (extent_is_below_min()) {
       co_return mutation_result_t(mutation_status_t::NEED_MERGE, std::nullopt,
                                   this->cast<OMapNode>());
@@ -860,7 +860,7 @@ OMapLeafNode::rm_key_range(omap_context_t oc,
 
   auto dist = liter - fiter;
   (oc.t.get_omap_tree_stats().num_erases) += dist;
-  journal_leaf_remove_range(fiter, liter, maybe_get_delta_buffer());
+  journal_leaf_remove_range(fiter, liter, maybe_get_delta_buffer(), maybe_get_undo_buffer());
 
   if (extent_is_below_min()) {
     return rm_key_range_ret(

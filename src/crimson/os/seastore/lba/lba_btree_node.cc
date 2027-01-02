@@ -63,7 +63,8 @@ void LBALeafNode::update(
   return this->journal_update(
     iter,
     val,
-    this->maybe_get_delta_buffer());
+    this->maybe_get_delta_buffer(),
+    this->maybe_get_undo_buffer());
 }
 
 LBALeafNode::internal_const_iterator_t LBALeafNode::insert(
@@ -81,11 +82,13 @@ LBALeafNode::internal_const_iterator_t LBALeafNode::insert(
   if (val.pladdr.is_paddr()) {
     val.pladdr = maybe_generate_relative(val.pladdr.get_paddr());
   }
+  this->detach_borrowed_buffer();
   this->journal_insert(
     iter,
     addr,
     val,
-    this->maybe_get_delta_buffer());
+    this->maybe_get_delta_buffer(),
+    this->maybe_get_undo_buffer());
   return iter;
 }
 

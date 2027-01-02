@@ -68,6 +68,8 @@ class SeastoreNodeExtent final: public NodeExtent {
     : NodeExtent(length) {}
   SeastoreNodeExtent(const SeastoreNodeExtent& other)
     : NodeExtent(other) {}
+  SeastoreNodeExtent(const SeastoreNodeExtent& other, CachedExtent::share_buffer_t s)
+    : NodeExtent(other, s) {}
   ~SeastoreNodeExtent() override = default;
 
   constexpr static extent_types_t TYPE = extent_types_t::ONODE_BLOCK_STAGED;
@@ -82,8 +84,31 @@ class SeastoreNodeExtent final: public NodeExtent {
     return recorder.get();
   }
 
+  NodeExtentMutable do_get_mutable() override {
+    return NodeExtentMutable(
+      get_bptr().c_str(),
+      get_length(),
+      is_borrowed_buffer() ? &undo_log : nullptr);
+  }
+
   CachedExtentRef duplicate_for_write(Transaction&) override {
     return CachedExtentRef(new SeastoreNodeExtent(*this));
+  }
+  CachedExtentRef duplicate_for_write_borrowed(
+    Transaction&, crimson::common::UndoArena &arena) override {
+    auto ret = new SeastoreNodeExtent(*this, CachedExtent::share_buffer_t{});
+    ret->undo_log.init(
+      &arena,
+      get_length() / 2,
+      &CachedExtent::detach_borrowed_undo_cap_cb,
+      static_cast<CachedExtent*>(ret));
+    return CachedExtentRef(ret);
+  }
+  void undo_borrowed_mutations(char *buf) final {
+    undo_log.replay_reverse(buf);
+  }
+  void clear_borrowed_undo() final {
+    undo_log.clear();
   }
   ceph::bufferlist get_delta() override {
     assert(recorder);
@@ -93,6 +118,7 @@ class SeastoreNodeExtent final: public NodeExtent {
 
  private:
   DeltaRecorderURef recorder;
+  extent_undo_log_t undo_log;
 };
 
 }

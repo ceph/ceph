@@ -47,7 +47,7 @@ class NodeExtent : public LogicalChildNode {
   template <typename... T>
   NodeExtent(T&&... t) : LogicalChildNode(std::forward<T>(t)...) {}
 
-  NodeExtentMutable do_get_mutable() {
+  virtual NodeExtentMutable do_get_mutable() {
     return NodeExtentMutable(get_bptr().c_str(), get_length());
   }
 
