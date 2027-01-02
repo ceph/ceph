@@ -46,6 +46,10 @@ class SubvolumeLoader(object):
         except KeyError:
             raise VolumeException(-errno.EINVAL, "subvolume class v{0} does not exist".format(version))
 
+    def get_subvolume_class(self, version):
+        """Return the subvolume class for ``version`` without opening it."""
+        return self._get_subvolume_version(version)
+
     def get_subvolume_object_max(self, mgr, fs, vol_spec, group, subvolname):
         return self._get_subvolume_version(self.max_version)(mgr, fs, vol_spec, group, subvolname)
 
