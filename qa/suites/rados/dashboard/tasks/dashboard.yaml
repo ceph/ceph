@@ -51,6 +51,7 @@ tasks:
         - tasks.mgr.dashboard.test_cluster_configuration
         - tasks.mgr.dashboard.test_crush_rule
         - tasks.mgr.dashboard.test_erasure_code_profile
+        - tasks.mgr.dashboard.test_feedback
         - tasks.mgr.dashboard.test_health
         - tasks.mgr.dashboard.test_host
         - tasks.mgr.dashboard.test_logs
