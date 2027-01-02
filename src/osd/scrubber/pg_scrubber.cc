@@ -1889,16 +1889,14 @@ bool PgScrubber::is_queued_or_active() const
 
 void PgScrubber::set_scrub_blocked(utime_t since)
 {
+  // the PG is already locked, as for all FSM events (for timer events - see
+  // schedule_callback_after())
+  ceph_assert(m_pg->is_locked());
   ceph_assert(!m_scrub_job->blocked);
-  // we are called from a time-triggered lambda,
-  // thus - not under PG-lock
-  PGRef pg = m_osds->osd->lookup_lock_pg(m_pg_id);
-  ceph_assert(pg); // 'this' here should not exist if the PG was removed
   m_osds->get_scrub_services().mark_pg_scrub_blocked(m_pg_id);
   m_scrub_job->blocked_since = since;
   m_scrub_job->blocked = true;
   m_pg->publish_stats_to_osd();
-  pg->unlock();
 }
 
 void PgScrubber::clear_scrub_blocked()
@@ -1906,7 +1904,11 @@ void PgScrubber::clear_scrub_blocked()
   ceph_assert(m_scrub_job->blocked);
   m_osds->get_scrub_services().clear_pg_scrub_blocked(m_pg_id);
   m_scrub_job->blocked = false;
-  m_pg->publish_stats_to_osd();
+  // if aborted by an interval change: PeeringState is in the middle of
+  // resetting the PG state. The stats will be published after peering.
+  if (check_interval(m_epoch_start)) {
+    m_pg->publish_stats_to_osd();
+  }
 }
 
 void PgScrubber::flag_reservations_failure()

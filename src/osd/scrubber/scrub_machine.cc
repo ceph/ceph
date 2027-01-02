@@ -395,6 +395,16 @@ RangeBlocked::RangeBlocked(my_context ctx)
   }
 }
 
+RangeBlocked::~RangeBlocked()
+{
+  DECLARE_LOCALS;  // 'scrbr' & 'pg_id' aliases
+  if (m_reported_blocked) {
+    // either no longer blocked, or the scrub is being aborted
+    dout(10) << fmt::format("{}: no longer blocked", __func__) << dendl;
+    scrbr->clear_scrub_blocked();
+  }
+}
+
 sc::result RangeBlocked::react(const RangeBlockedAlarm&)
 {
   DECLARE_LOCALS;
@@ -411,6 +421,7 @@ sc::result RangeBlocked::react(const RangeBlockedAlarm&)
     << ")";
 
   scrbr->set_scrub_blocked(utime_t{now_c, 0});
+  m_reported_blocked = true;
   context<Session>().m_perf_set->inc(scrbcnt_blocked);
   return discard_event();
 }
