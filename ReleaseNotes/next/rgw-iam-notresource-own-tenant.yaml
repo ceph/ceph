@@ -1,0 +1,16 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          In an identity or session policy of a user or role that does not
+          belong to an account, an `Allow` statement with `NotResource` now
+          applies only to resources of that user's or role's tenant, as an
+          `Allow` with `Resource` already did. It used to apply to the resources
+          of every other tenant too.
+
+          A role session whose session policy is such an `Allow` therefore no
+          longer uses another tenant's bucket policy that grants the role. Such
+          an `Allow` in the policy of a user of a named tenant no longer permits
+          `ListRoles`, which an `Allow` with `Resource` did not permit either.
+          `Deny` statements with `NotResource` are unchanged.
