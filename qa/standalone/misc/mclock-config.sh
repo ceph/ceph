@@ -305,6 +305,66 @@ function TEST_backfill_limit_adjustment_mclock() {
     teardown $dir || return 1
 }
 
+# Wait until osd_max_backfills and the limits used by the local and remote
+# reservers are all equal to the expected value.
+function wait_for_max_backfills() {
+    local asok=$1
+    local expected=$2
+    local conf local_max remote_max
+
+    for i in $(seq 20); do
+        conf=$(CEPH_ARGS='' ceph --format=json daemon $asok \
+            config get osd_max_backfills | jq -r .osd_max_backfills)
+        local_max=$(CEPH_ARGS='' ceph --format=json daemon $asok \
+            dump_recovery_reservations | jq .local_reservations.max_allowed)
+        remote_max=$(CEPH_ARGS='' ceph --format=json daemon $asok \
+            dump_recovery_reservations | jq .remote_reservations.max_allowed)
+        if test "$conf" = "$expected" && \
+           test "$local_max" = "$expected" && \
+           test "$remote_max" = "$expected"; then
+            return 0
+        fi
+        sleep 1
+    done
+    echo "expected $expected, got osd_max_backfills: $conf" \
+        "local: $local_max remote: $remote_max"
+    return 1
+}
+
+function TEST_backfill_limit_reset_mclock() {
+    local dir=$1
+
+    setup $dir || return 1
+    run_mon $dir a || return 1
+    run_mgr $dir x || return 1
+
+    run_osd $dir 0 --osd_op_queue=mclock_scheduler || return 1
+    local osd0=$(get_asok_path osd.0)
+    local backfills=$(CEPH_ARGS='' ceph --format=json daemon $osd0 \
+        config get osd_max_backfills | jq -r .osd_max_backfills)
+    wait_for_max_backfills $osd0 $backfills || return 1
+
+    # Change the backfill limit, disable the override and only then remove the
+    # limit. Verify that the reservers go back to the default too.
+    ceph config set osd.0 osd_mclock_override_recovery_settings true || return 1
+    ceph config set osd.0 osd_max_backfills 20 || return 1
+    wait_for_max_backfills $osd0 20 || return 1
+    ceph config set osd.0 osd_mclock_override_recovery_settings false || return 1
+    ceph config rm osd.0 osd_max_backfills || return 1
+    wait_for_max_backfills $osd0 $backfills || return 1
+
+    # Same, but change the limit again instead of removing it. The change is
+    # rejected, which resets the limit to its default.
+    ceph config set osd.0 osd_mclock_override_recovery_settings true || return 1
+    ceph config set osd.0 osd_max_backfills 20 || return 1
+    wait_for_max_backfills $osd0 20 || return 1
+    ceph config set osd.0 osd_mclock_override_recovery_settings false || return 1
+    ceph config set osd.0 osd_max_backfills 30 || return 1
+    wait_for_max_backfills $osd0 $backfills || return 1
+
+    teardown $dir || return 1
+}
+
 main mclock-config "$@"
 
 # Local Variables:

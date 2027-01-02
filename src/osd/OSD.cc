@@ -10656,14 +10656,19 @@ bool OSD::maybe_override_options_for_qos(const std::set<std::string> *changed)
 
     // Check if we were called because of a configuration change
     if (changed != nullptr) {
-      if (cct->_conf.get_val<bool>("osd_mclock_override_recovery_settings")) {
-        if (changed->count("osd_max_backfills")) {
-          dout(1) << __func__ << " Set local and remote max backfills to "
-                   << cct->_conf->osd_max_backfills << dendl;
-          service.local_reserver.set_max(cct->_conf->osd_max_backfills);
-          service.remote_reserver.set_max(cct->_conf->osd_max_backfills);
-        }
-      } else {
+      const bool override_enabled =
+        cct->_conf.get_val<bool>("osd_mclock_override_recovery_settings");
+      // The default is always applied: the reservers may still use a value
+      // that was set while the override was enabled.
+      if (changed->count("osd_max_backfills") &&
+          (override_enabled || cct->_conf->osd_max_backfills ==
+             recovery_qos_defaults.at("osd_max_backfills"))) {
+        dout(1) << __func__ << " Set local and remote max backfills to "
+                << cct->_conf->osd_max_backfills << dendl;
+        service.local_reserver.set_max(cct->_conf->osd_max_backfills);
+        service.remote_reserver.set_max(cct->_conf->osd_max_backfills);
+      }
+      if (!override_enabled) {
         // Recovery options change was attempted without setting
         // the 'osd_mclock_override_recovery_settings' option.
         // Find the key to remove from the configuration db.
