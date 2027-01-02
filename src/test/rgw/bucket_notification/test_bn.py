@@ -4624,9 +4624,20 @@ def test_list_topics_migration():
     tenant_topic_arn2 = tenant_topic_conf.set_config()
     tenant_topic_conf = PSTopicS3(conn2, topic_versions['tenant_topic3_v1'], zonegroup, endpoint_args=endpoint_args)
     tenant_topic_arn3 = tenant_topic_conf.set_config()
+    # v1 topics used only for polling on the end of the migration
+    # they are removed by the polling, and are not part of the listing
+    polling_topic_name = f"{bucket_name}{TOPIC_SUFFIX}_polling"
+    PSTopicS3(conn1, polling_topic_name, zonegroup, endpoint_args=endpoint_args).set_config()
+    tenant_polling_topic_name = f"{tenant}_{polling_topic_name}"
+    PSTopicS3(conn2, tenant_polling_topic_name, zonegroup, endpoint_args=endpoint_args).set_config()
     
     # Start v2 notification
     zonegroup_modify_feature(enable=True, feature_name=zonegroup_feature_notification_v2) 
+
+    # wait for the migration of both tenants to end
+    # creating v2 topics while migration is in process fails with 503
+    poll_on_topic(polling_topic_name)
+    poll_on_topic(tenant_polling_topic_name, tenant)
     
     # Create - v2 topics
     topic_conf = PSTopicS3(conn1, topic_versions['topic1_v2'], zonegroup, endpoint_args=endpoint_args)
