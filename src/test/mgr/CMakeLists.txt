@@ -63,6 +63,19 @@ target_link_libraries(unittest_mgr_pyutil
   Python3::Python
 )
 
+# unittest_mgr_threadmonitor
+add_executable(unittest_mgr_threadmonitor
+  test_threadmonitor.cc
+  ${CMAKE_SOURCE_DIR}/src/mgr/ThreadMonitor.cc
+  $<TARGET_OBJECTS:unit-main>
+)
+add_ceph_unittest(unittest_mgr_threadmonitor)
+target_link_libraries(unittest_mgr_threadmonitor
+  ceph-common
+  global
+  Python3::Python
+)
+
 # unittest_mgr_servicemap
 add_executable(unittest_mgr_servicemap
   test_servicemap.cc
