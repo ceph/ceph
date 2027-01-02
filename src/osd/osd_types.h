@@ -2072,6 +2072,9 @@ struct object_stat_sum_t {
   /**************************************************************************
    * WARNING: be sure to update operator==, floor, and split when
    * adding/removing fields!
+   * A member that a scrub recomputes also belongs to
+   * pg_stat_t::adopt_scrub_checked_stats(), a member that only the primary
+   * maintains to pg_stat_t::copy_primary_maintained_stats().
    **************************************************************************/
   int64_t num_bytes{0};    // in bytes
   int64_t num_objects{0};
@@ -2542,6 +2545,27 @@ struct pg_stat_t {
     }
     add_sub_invalid_flags(o);
   }
+
+  /**
+   * Copy into our stats only the members of object_stat_sum_t that a scrub
+   * recomputes (the ones ScrubBackend adds to the scrubbed stats) and mark
+   * them as valid again. All other members are left as they are.
+   *
+   * Keep in sync with crimson::osd::scrub::foreach_scrub_checked_stat().
+   */
+  void adopt_scrub_checked_stats(const object_stat_sum_t& scrubbed);
+
+  /**
+   * Copy from 'o' the members that only the primary maintains and that
+   * neither a scrub nor peering recalculates: the cumulative I/O and
+   * recovery counters, the scrub error and omap members, and the results
+   * of the last scrub and snap trim.
+   *
+   * The members a scrub recomputes (see adopt_scrub_checked_stats()) and
+   * the ones that peering recalculates (missing, degraded, misplaced, ...)
+   * are left as they are.
+   */
+  void copy_primary_maintained_stats(const pg_stat_t& o);
 
   bool is_acting_osd(int32_t osd, bool primary) const;
   void dump(ceph::Formatter *f) const;
