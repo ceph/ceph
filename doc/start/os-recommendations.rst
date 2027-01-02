@@ -179,6 +179,6 @@ Additional Resources
 .. _Rocky: https://github.com/rocky-linux/wiki.rockylinux.org/blob/main/docs/rocky/version.md
 .. _Ubuntu: https://ubuntu.com/about/release-cycle
 
-.. Needs to be an external link because doc/releases/general.rst is not in
-   stable branches and we want to always use the main branch version
-.. _Ceph Releases (general): https://docs.ceph.com/en/latest/releases/general/
+.. Needs to be an external link so this page always uses the main branch
+   releases page.
+.. _Ceph Releases (general): https://docs.ceph.com/en/latest/releases/
