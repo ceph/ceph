@@ -1342,8 +1342,14 @@ void ECBackendL::handle_sub_read_reply(
         dout(20) << __func__ << " have shard=" << j->first.shard << dendl;
       }
       map<int, vector<pair<int, int>>> dummy_minimum;
-      int err;
-      if ((err = ec_impl->minimum_to_decode(rop.want_to_read[iter->first], have, &dummy_minimum)) < 0) {
+      int err = -EIO; // the attrs were wanted but not read
+      const auto &attrs = iter->second.attrs;
+      if (!rop.to_read.at(iter->first).want_attrs ||
+          (attrs && !attrs->empty())) {
+        err = ec_impl->minimum_to_decode(rop.want_to_read[iter->first], have,
+                                         &dummy_minimum);
+      }
+      if (err < 0) {
 	dout(20) << __func__ << " minimum_to_decode failed" << dendl;
         if (rop.in_progress.empty()) {
 	  // If we don't have enough copies, try other pg_shard_ts if available.
