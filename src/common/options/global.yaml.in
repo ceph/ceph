@@ -592,7 +592,7 @@ options:
   level: advanced
   desc: String to prefix log messages with when sent to stderr
   long_desc: This is useful in container environments when combined with mon_cluster_log_to_stderr.  The
-    mon log prefixes each line with the channel name (e.g., 'default', 'audit'), while
+    Monitor log prefixes each line with the channel name (e.g., 'default', 'audit'), while
     log_stderr_prefix can be set to 'debug '.
   see_also:
   - mon_cluster_log_to_stderr
@@ -1012,7 +1012,7 @@ options:
 - name: ms_mon_cluster_mode
   type: str
   level: basic
-  desc: Connection modes (crc, secure) for intra-mon connections in order of preference
+  desc: Connection modes (crc, secure) for intra-Monitor connections in order of preference
   fmt_desc: the connection mode (or permitted modes) to use between Monitors.
   default: secure crc
   see_also:
@@ -1026,7 +1026,7 @@ options:
 - name: ms_mon_service_mode
   type: str
   level: basic
-  desc: Allowed connection modes (crc, secure) for connections to mons
+  desc: Allowed connection modes (crc, secure) for connections to Monitors
   fmt_desc: A list of permitted modes for clients or
     other Ceph daemons to use when connecting to Monitors.
   default: secure crc
@@ -1341,7 +1341,7 @@ options:
   long_desc: A TCP connection can stop delivering data while both ends still
     consider it open. Each end checks its own messages against its own setting,
     so either end can reset the connection. After a reset, a client or a peer
-    daemon (OSD to OSD, MDS to MDS, mon to mon) reconnects and resends the
+    daemon (OSD to OSD, MDS to MDS, Monitor to Monitor) reconnects and resends the
     unacknowledged messages, while a server end, such as an MDS's connection to
     a client, closes it and waits for the peer to reconnect. Only msgr2
     connections are checked.
@@ -1861,7 +1861,7 @@ options:
 - name: mon_osd_report_timeout
   type: int
   level: advanced
-  desc: Time before OSDs who do not report to the mons are marked down (seconds)
+  desc: Time before OSDs who do not report to the Monitors are marked down (seconds)
   fmt_desc: The grace period in seconds before declaring
               unresponsive Ceph OSD Daemons ``down``.
   default: 15_min
@@ -1988,7 +1988,7 @@ options:
 - name: mon_probe_timeout
   type: float
   level: advanced
-  desc: Timeout for querying other mons during bootstrap pre-election phase (seconds)
+  desc: Timeout for querying other Monitors during bootstrap pre-election phase (seconds)
   fmt_desc: Number of seconds the Monitor will wait to find peers before bootstrapping.
   default: 2
   services:
@@ -1997,7 +1997,7 @@ options:
 - name: mon_client_bytes
   type: size
   level: advanced
-  desc: Max bytes of outstanding client messages mon will read off the network
+  desc: Max bytes of outstanding client messages the Monitor will read off the network
   fmt_desc: The amount of client message data allowed in memory (in bytes).
   default: 100_M
   services:
@@ -2035,7 +2035,7 @@ options:
 - name: mon_scrub_timeout
   type: int
   level: advanced
-  desc: Timeout to restart scrub of mon quorum participant does not respond for the
+  desc: Timeout to restart scrub of Monitor quorum participant does not respond for the
     latest chunk
   default: 5_min
   services:
@@ -2054,7 +2054,7 @@ options:
 - name: mon_scrub_inject_crc_mismatch
   type: float
   level: dev
-  desc: Probability for injecting crc mismatches into mon scrub
+  desc: Probability for injecting crc mismatches into Monitor scrub
   default: 0
   services:
   - mon
@@ -2063,7 +2063,7 @@ options:
 - name: mon_scrub_inject_missing_keys
   type: float
   level: dev
-  desc: Probability for injecting missing keys into mon scrub
+  desc: Probability for injecting missing keys into Monitor scrub
   default: 0
   services:
   - mon
@@ -2080,7 +2080,7 @@ options:
 - name: mon_sync_timeout
   type: float
   level: advanced
-  desc: Timeout before canceling sync if syncing mon does not respond
+  desc: Timeout before canceling sync if syncing Monitor does not respond
   fmt_desc: Number of seconds the Monitor will wait for the next update
     message from its sync provider before it gives up and bootstrap
     again.
@@ -2091,7 +2091,7 @@ options:
 - name: mon_sync_max_payload_size
   type: size
   level: advanced
-  desc: Target max message payload for mon sync
+  desc: Target max message payload for Monitor sync
   fmt_desc: The maximum size for a sync payload (in bytes).
   default: 1_M
   services:
@@ -2108,7 +2108,7 @@ options:
 - name: mon_sync_debug
   type: bool
   level: dev
-  desc: Enable extra debugging during mon sync
+  desc: Enable extra debugging during Monitor sync
   default: false
   services:
   - mon
@@ -2188,7 +2188,7 @@ options:
 - name: mon_debug_deprecated_as_obsolete
   type: bool
   level: dev
-  desc: Treat deprecated mon commands as obsolete
+  desc: Treat deprecated Monitor commands as obsolete
   default: false
   services:
   - mon
@@ -2287,7 +2287,7 @@ options:
 - name: mon_sync_provider_kill_at
   type: int
   level: dev
-  desc: Kill mon sync provider at specific point
+  desc: Kill Monitor sync provider at specific point
   default: 0
   services:
   - mon
@@ -2296,7 +2296,7 @@ options:
 - name: mon_sync_requester_kill_at
   type: int
   level: dev
-  desc: Kill mon sync requestor at specific point
+  desc: Kill Monitor sync requestor at specific point
   default: 0
   services:
   - mon
@@ -3372,7 +3372,7 @@ options:
 - name: osd_mon_report_interval
   type: int
   level: advanced
-  desc: Frequency of OSD reports to mon for peer failures, fullness status changes
+  desc: Frequency of OSD reports to the Monitor for peer failures, fullness status changes
   fmt_desc: The number of seconds a Ceph OSD may wait
     from startup or another reportable event before reporting
     to a Ceph Monitor.
