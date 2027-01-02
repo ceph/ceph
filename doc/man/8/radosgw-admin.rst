@@ -417,6 +417,11 @@ as follows:
 :command:`zonegroup default`
   Set the default zone group.
 
+:command:`zonegroup default rm`
+  Clear the default zonegroup for the realm selected by ``--rgw-realm`` or
+  ``--realm-id``. If neither is specified, use the default realm. The zonegroup
+  itself is preserved.
+
 :command:`zonegroup delete`
   Remove a zone group info.
 
@@ -476,6 +481,11 @@ as follows:
 
 :command:`zone default`
   Set the zone as default.
+
+:command:`zone default rm`
+  Clear the default zone for the realm selected by ``--rgw-realm`` or
+  ``--realm-id``. If neither is specified, use the default realm. The zone
+  itself is preserved.
 
 :command:`metadata sync status`
   Get metadata sync status.

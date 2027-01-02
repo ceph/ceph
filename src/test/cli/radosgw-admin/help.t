@@ -108,6 +108,7 @@
     zonegroup add                    add a zone to a zonegroup
     zonegroup create                 create a new zone group info
     zonegroup default                set default zone group
+    zonegroup default rm             clear the realm's default zonegroup
     zonegroup delete                 delete a zone group info
     zonegroup get                    show zone group info
     zonegroup modify                 modify an existing zonegroup
@@ -122,6 +123,8 @@
     zonegroup placement rm           remove a placement target from a zonegroup
     zonegroup placement default      set a zonegroup's default placement target
     zone create                      create a new zone
+    zone default                     set default zone
+    zone default rm                  clear the realm's default zone
     zone delete                      remove a zone
     zone get                         show zone cluster params
     zone modify                      modify an existing zone
