@@ -3,6 +3,16 @@ set(MAX_LINK_MEM 4500 CACHE INTERNAL "maximum memory used by each linking job (i
 
 cmake_host_system_information(RESULT _num_cores QUERY NUMBER_OF_LOGICAL_CORES)
 cmake_host_system_information(RESULT _total_mem QUERY TOTAL_PHYSICAL_MEMORY)
+# A container can have less memory than the host.
+if(EXISTS /sys/fs/cgroup/memory.max)
+  file(STRINGS /sys/fs/cgroup/memory.max _cgroup_mem LIMIT_COUNT 1)
+  if(_cgroup_mem MATCHES "^[0-9]+$")
+    math(EXPR _cgroup_mem "${_cgroup_mem} / 1048576")
+    if(_cgroup_mem LESS _total_mem)
+      set(_total_mem ${_cgroup_mem})
+    endif()
+  endif()
+endif()
 
 function(setup_ninja_job_pools kind memory_per_job)
   string(TOUPPER "${kind}" upper_kind)
