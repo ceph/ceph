@@ -95,8 +95,13 @@ EXTRA_OPTS=""
 #
 
 
-# Global associative array to store crimson OSD arguments
-declare -A CRIMSON_OSD_ARGS
+# What is known about each OSD, by OSD id. Recorded when the OSD is
+# created (run_osd, run_crimson_osd, run_osd_filestore), and used when it
+# is restarted (activate_osd):
+# - the flavor of the OSD: "classic" or "crimson";
+# - the extra arguments the OSD was created with.
+declare -A OSD_FLAVOR
+declare -A OSD_EXTRA_ARGS
 
 function get_asok_dir() {
     if [ -n "$CEPH_ASOK_DIR" ]; then
@@ -124,6 +129,9 @@ function get_asok_path() {
 function setup() {
     local dir=$1
     teardown $dir || return 1
+    # the tests of a script share the shell, and reuse the OSD ids
+    OSD_FLAVOR=()
+    OSD_EXTRA_ARGS=()
     mkdir -p $dir
     mkdir -p $(get_asok_dir)
     if [ $(ulimit -n) -le 1024 ]; then
@@ -718,6 +726,102 @@ function run_mds() {
 #######################################################################
 
 ##
+# The flavor of osd.**id**: "classic" or "crimson".
+#
+# The flavor is the one recorded when the OSD was created. For an OSD
+# that was not created by run_osd or run_crimson_osd in this shell, the
+# object store type is used as a hint: a SeaStore OSD is a Crimson one.
+#
+# @param dir path name of the environment
+# @param id osd identifier
+# @param STDOUT the flavor
+#
+function _osd_flavor() {
+    local dir=$1
+    local id=$2
+    local osd_data=$dir/$id
+
+    if [ -n "${OSD_FLAVOR[$id]}" ]; then
+        echo "${OSD_FLAVOR[$id]}"
+    elif [ -f "$osd_data/type" ] && [ "$(cat $osd_data/type)" = "seastore" ]; then
+        echo "crimson"
+    else
+        echo "classic"
+    fi
+}
+
+##
+# The binary to run for an OSD of the given flavor.
+#
+# @param flavor "classic" or "crimson"
+# @param STDOUT the binary
+# @return 0 on success, 1 if no Crimson OSD binary is found
+#
+function _osd_binary() {
+    local flavor=$1
+
+    if [ "$flavor" != "crimson" ]; then
+        echo "ceph-osd"
+    elif [ -f "./bin/crimson-osd" ]; then
+        echo "./bin/crimson-osd"
+    elif [ -f "$CEPH_ROOT/build/bin/crimson-osd" ]; then
+        echo "$CEPH_ROOT/build/bin/crimson-osd"
+    elif command -v ceph-osd-crimson &>/dev/null; then
+        echo "ceph-osd-crimson"
+    else
+        echo "ERROR: ceph-osd-crimson binary not found" >&2
+        return 1
+    fi
+}
+
+##
+# The arguments every OSD of the given flavor is started with, whether
+# it is created (run_osd, run_crimson_osd) or restarted (activate_osd).
+# The arguments of a specific OSD are not included.
+#
+# @param dir path name of the environment
+# @param id osd identifier
+# @param flavor "classic" or "crimson"
+# @param STDOUT the arguments
+#
+function _osd_base_args() {
+    local dir=$1
+    local id=$2
+    local flavor=$3
+    local osd_data=$dir/$id
+
+    local ceph_args="$CEPH_ARGS"
+    ceph_args+=" --osd-failsafe-full-ratio=.99"
+    ceph_args+=" --osd-journal-size=100"
+    ceph_args+=" --osd-scrub-load-threshold=2000"
+    ceph_args+=" --osd-data=$osd_data"
+    ceph_args+=" --osd-journal=${osd_data}/journal"
+    ceph_args+=" --chdir="
+    ceph_args+=$EXTRA_OPTS
+    if [ "$flavor" = "crimson" ]; then
+        ceph_args+=${CRIMSON_EXTRA_OPTS:+" $CRIMSON_EXTRA_OPTS"}
+    fi
+    ceph_args+=" --run-dir=$dir"
+    ceph_args+=" --admin-socket=$(get_asok_path)"
+    ceph_args+=" --log-file=$dir/\$name.log"
+    ceph_args+=" --pid-file=$dir/\$name.pid"
+    ceph_args+=" --osd-max-object-name-len=460"
+    ceph_args+=" --osd-max-object-namespace-len=64"
+    if [ "$flavor" = "crimson" ]; then
+        # Crimson requires msgr2
+        ceph_args+=" --ms-bind-msgr2=true"
+        ceph_args+=" --ms-bind-msgr1=false"
+    else
+        ceph_args+=" --debug-osd=20"
+        ceph_args+=" --enable-experimental-unrecoverable-data-corrupting-features=*"
+        ceph_args+=" --osd-mclock-profile=high_recovery_ops"
+    fi
+    echo "$ceph_args"
+}
+
+#######################################################################
+
+##
 # Create (prepare) and run (activate) an osd by the name osd.**id**
 # with data in **dir**/**id**.  The logs can be found in
 # **dir**/osd.**id**.log, the pid file is **dir**/osd.**id**.pid and
@@ -754,28 +858,17 @@ function run_osd() {
     shift
     local osd_data=$dir/$id
 
-    local ceph_args="$CEPH_ARGS"
-    ceph_args+=" --osd-failsafe-full-ratio=.99"
-    ceph_args+=" --osd-journal-size=100"
-    ceph_args+=" --osd-scrub-load-threshold=2000"
-    ceph_args+=" --osd-data=$osd_data"
-    ceph_args+=" --osd-journal=${osd_data}/journal"
-    ceph_args+=" --chdir="
-    ceph_args+=$EXTRA_OPTS
-    ceph_args+=" --run-dir=$dir"
-    ceph_args+=" --admin-socket=$(get_asok_path)"
-    ceph_args+=" --debug-osd=20"
+    local ceph_args="$(_osd_base_args $dir $id classic)"
+    # only when the OSD is created. Not used by activate_osd.
     ceph_args+=" --debug-ms=1"
     ceph_args+=" --debug-monc=20"
-    ceph_args+=" --log-file=$dir/\$name.log"
-    ceph_args+=" --pid-file=$dir/\$name.pid"
-    ceph_args+=" --osd-max-object-name-len=460"
-    ceph_args+=" --osd-max-object-namespace-len=64"
-    ceph_args+=" --enable-experimental-unrecoverable-data-corrupting-features=*"
-    ceph_args+=" --osd-mclock-profile=high_recovery_ops"
     ceph_args+=" "
     ceph_args+="$@"
     mkdir -p $osd_data
+
+    # to be used when the OSD is restarted
+    OSD_FLAVOR[$id]="classic"
+    OSD_EXTRA_ARGS[$id]="$*"
 
     local uuid=`uuidgen`
     echo "add osd$id $uuid"
@@ -831,43 +924,18 @@ function run_crimson_osd() {
     shift
     local osd_data=$dir/$id
 
-    local ceph_args="$CEPH_ARGS"
-    ceph_args+=" --osd-failsafe-full-ratio=.99"
-    ceph_args+=" --osd-journal-size=100"
-    ceph_args+=" --osd-scrub-load-threshold=2000"
-    ceph_args+=" --osd-data=$osd_data"
-    ceph_args+=" --osd-journal=${osd_data}/journal"
-    ceph_args+=" --chdir="
-    ceph_args+=$EXTRA_OPTS
-    ceph_args+=${CRIMSON_EXTRA_OPTS:+" $CRIMSON_EXTRA_OPTS"}
-    ceph_args+=" --run-dir=$dir"
-    ceph_args+=" --admin-socket=$(get_asok_path)"
-    ceph_args+=" --log-file=$dir/\$name.log"
-    ceph_args+=" --pid-file=$dir/\$name.pid"
-    ceph_args+=" --osd-max-object-name-len=460"
-    ceph_args+=" --osd-max-object-namespace-len=64"
-    # Crimson requires msgr2
-    ceph_args+=" --ms-bind-msgr2=true"
-    ceph_args+=" --ms-bind-msgr1=false"
+    local ceph_args="$(_osd_base_args $dir $id crimson)"
     ceph_args+=" "
     ceph_args+="$@"
     mkdir -p $osd_data
 
-    # Save the original arguments in global array for potential restart
-    CRIMSON_OSD_ARGS[$id]="$@"
+    # to be used when the OSD is restarted
+    OSD_FLAVOR[$id]="crimson"
+    OSD_EXTRA_ARGS[$id]="$*"
 
     # Find ceph-osd-crimson binary
-    local crimson_osd=""
-    if [ -f "./bin/crimson-osd" ]; then
-        crimson_osd="./bin/crimson-osd"
-    elif [ -f "$CEPH_ROOT/build/bin/crimson-osd" ]; then
-        crimson_osd="$CEPH_ROOT/build/bin/crimson-osd"
-    elif command -v ceph-osd-crimson &>/dev/null; then
-        crimson_osd="ceph-osd-crimson"
-    else
-        echo "ERROR: ceph-osd-crimson binary not found"
-        return 1
-    fi
+    local crimson_osd
+    crimson_osd=$(_osd_binary crimson) || return 1
 
     # Enable crimson in the cluster
     ceph config set global enable_experimental_unrecoverable_data_corrupting_features crimson || return 1
@@ -937,6 +1005,10 @@ function run_osd_filestore() {
     ceph_args+=" "
     ceph_args+="$@"
     mkdir -p $osd_data
+
+    # to be used when the OSD is restarted
+    OSD_FLAVOR[$id]="classic"
+    OSD_EXTRA_ARGS[$id]="$*"
 
     local uuid=`uuidgen`
     echo "add osd$osd $uuid"
@@ -1014,6 +1086,9 @@ function destroy_osd() {
     ceph osd purge osd.$id --yes-i-really-mean-it || return 1
     teardown $dir/$id || return 1
     rm -fr $dir/$id
+    # the id may be used again, by an OSD of another kind
+    unset "OSD_FLAVOR[$id]"
+    unset "OSD_EXTRA_ARGS[$id]"
 }
 
 function test_destroy_osd() {
@@ -1036,7 +1111,10 @@ function test_destroy_osd() {
 # the pid file is **dir**/osd.**id**.pid and the admin socket is
 # **dir**/**id**/ceph-osd.**id**.asok.
 #
-# The remaining arguments are passed verbatim to ceph-osd.
+# The OSD is started as what it was created as (a Classic or a Crimson
+# OSD), and with the arguments that were given to run_osd (or to
+# run_crimson_osd) when it was created. The remaining arguments are
+# added to those, and override them on a conflict.
 #
 # Two mandatory arguments must be provided: --fsid and --mon-host
 # Instead of adding them to every call to activate_osd, they can be
@@ -1073,55 +1151,26 @@ function activate_osd() {
     shift
     local osd_data=$dir/$id
 
-    local ceph_args="$CEPH_ARGS"
-    ceph_args+=" --osd-failsafe-full-ratio=.99"
-    ceph_args+=" --osd-journal-size=100"
-    ceph_args+=" --osd-scrub-load-threshold=2000"
-    ceph_args+=" --osd-data=$osd_data"
-    ceph_args+=" --osd-journal=${osd_data}/journal"
-    ceph_args+=" --chdir="
-    ceph_args+=$EXTRA_OPTS
-    ceph_args+=" --run-dir=$dir"
-    ceph_args+=" --admin-socket=$(get_asok_path)"
-    ceph_args+=" --log-file=$dir/\$name.log"
-    ceph_args+=" --pid-file=$dir/\$name.pid"
-    ceph_args+=" --osd-max-object-name-len=460"
-    ceph_args+=" --osd-max-object-namespace-len=64"
+    # the OSD is restarted as what it was created as
+    local flavor=$(_osd_flavor $dir $id)
+    local osd_binary
+    osd_binary=$(_osd_binary $flavor) || return 1
+
+    local ceph_args="$(_osd_base_args $dir $id $flavor)"
     mkdir -p $osd_data
 
-    # Check if this is a Crimson OSD by checking the type file
-    local osd_binary="ceph-osd"
-    if [ -f "$osd_data/type" ]; then
-        local osd_type=$(cat $osd_data/type)
-        if [ "$osd_type" = "seastore" ]; then
-            # This is a Crimson OSD, use crimson-osd binary
-            if [ -f "./bin/crimson-osd" ]; then
-                osd_binary="./bin/crimson-osd"
-            elif [ -f "$CEPH_ROOT/build/bin/crimson-osd" ]; then
-                osd_binary="$CEPH_ROOT/build/bin/crimson-osd"
-            elif command -v ceph-osd-crimson &>/dev/null; then
-                osd_binary="ceph-osd-crimson"
-            else
-                echo "ERROR: crimson-osd binary not found for OSD $id"
-                return 1
-            fi
-            # Crimson requires msgr2 and explicit objectstore type
-            ceph_args+=" --ms-bind-msgr2=true"
-            ceph_args+=" --ms-bind-msgr1=false"
-            ceph_args+=" --osd_objectstore=$osd_type"
-        else
-            # Classic OSD
-            ceph_args+=" --debug-osd=20"
-            ceph_args+=" --enable-experimental-unrecoverable-data-corrupting-features=*"
-            ceph_args+=" --osd-mclock-profile=high_recovery_ops"
-        fi
-    else
-        # No type file, assume classic OSD
-        ceph_args+=" --debug-osd=20"
-        ceph_args+=" --enable-experimental-unrecoverable-data-corrupting-features=*"
-        ceph_args+=" --osd-mclock-profile=high_recovery_ops"
+    if [ "$flavor" = "crimson" ] && [ -f "$osd_data/type" ]; then
+        # Crimson requires an explicit objectstore type
+        ceph_args+=" --osd_objectstore=$(cat $osd_data/type)"
     fi
 
+    # the arguments the OSD was created with, followed by those of this
+    # call. On a conflict, the later one wins: an argument given here
+    # overrides the recorded one. (Nothing to add if the caller repeats
+    # the arguments the OSD was created with.)
+    if [ "${OSD_EXTRA_ARGS[$id]}" != "$*" ]; then
+        ceph_args+=" ${OSD_EXTRA_ARGS[$id]}"
+    fi
     ceph_args+=" "
     ceph_args+="$@"
 
@@ -1221,6 +1270,78 @@ function test_activate_osd_skip_benchmark() {
 
     teardown $dir || return 1
 }
+##
+# The value of the configuration option **name** of osd.**id**, as
+# reported by the (running) OSD.
+#
+function _osd_config_get() {
+    local id=$1
+    local name=$2
+
+    ceph --format=json tell osd.$id config get $name | jq -r ".$name"
+}
+
+function test_activate_osd_recorded_args() {
+    local dir=$1
+
+    setup $dir || return 1
+
+    run_mon $dir a --osd_pool_default_size=1 --mon_allow_pool_size_one=true || return 1
+    run_mgr $dir x || return 1
+    run_osd $dir 0 --osd_scrub_chunk_min=7 --osd_scrub_chunk_max=33 || return 1
+    run_osd $dir 1 || return 1
+    test "$(_osd_config_get 0 osd_scrub_chunk_min)" = 7 || return 1
+    test "$(_osd_config_get 0 osd_scrub_chunk_max)" = 33 || return 1
+    local chunk_max_def=$(_osd_config_get 1 osd_scrub_chunk_max)
+    test "$chunk_max_def" != 33 || return 1
+
+    # a restarted OSD gets the arguments it was created with
+    kill_daemons $dir TERM osd || return 1
+    activate_osd $dir 0 || return 1
+    activate_osd $dir 1 || return 1
+    test "$(_osd_config_get 0 osd_scrub_chunk_min)" = 7 || return 1
+    test "$(_osd_config_get 0 osd_scrub_chunk_max)" = 33 || return 1
+    # ... and not those of another OSD
+    test "$(_osd_config_get 1 osd_scrub_chunk_max)" = "$chunk_max_def" || return 1
+
+    # an argument of activate_osd overrides the recorded one. The
+    # other recorded arguments are kept.
+    kill_daemons $dir TERM osd.0 || return 1
+    activate_osd $dir 0 --osd_scrub_chunk_max=44 || return 1
+    test "$(_osd_config_get 0 osd_scrub_chunk_min)" = 7 || return 1
+    test "$(_osd_config_get 0 osd_scrub_chunk_max)" = 44 || return 1
+
+    # the arguments of activate_osd are used only once
+    kill_daemons $dir TERM osd.0 || return 1
+    activate_osd $dir 0 || return 1
+    test "$(_osd_config_get 0 osd_scrub_chunk_max)" = 33 || return 1
+
+    # the arguments may be repeated by the caller
+    kill_daemons $dir TERM osd.0 || return 1
+    activate_osd $dir 0 --osd_scrub_chunk_min=7 --osd_scrub_chunk_max=33 || return 1
+    test "$(_osd_config_get 0 osd_scrub_chunk_min)" = 7 || return 1
+    test "$(_osd_config_get 0 osd_scrub_chunk_max)" = 33 || return 1
+
+    # objectstore_tool restarts the OSD, too
+    create_rbd_pool || return 1
+    wait_for_clean || return 1
+    objectstore_tool $dir 0 --op list > /dev/null || return 1
+    test "$(_osd_config_get 0 osd_scrub_chunk_min)" = 7 || return 1
+    test "$(_osd_config_get 0 osd_scrub_chunk_max)" = 33 || return 1
+    local ceph_osd_args="--osd_scrub_chunk_max=55"
+    objectstore_tool $dir 0 --op list > /dev/null || return 1
+    test "$(_osd_config_get 0 osd_scrub_chunk_min)" = 7 || return 1
+    test "$(_osd_config_get 0 osd_scrub_chunk_max)" = 55 || return 1
+
+    # nothing is remembered for an OSD that was destroyed
+    destroy_osd $dir 0 || return 1
+    test -z "${OSD_FLAVOR[0]}" || return 1
+    test -z "${OSD_EXTRA_ARGS[0]}" || return 1
+    test "${OSD_FLAVOR[1]}" = "classic" || return 1
+
+    teardown $dir || return 1
+}
+
 #######################################################################
 
 ##
@@ -1538,81 +1659,20 @@ function _objectstore_tool_nowait() {
     shift
     local id=$1
     shift
-    local osd_data=$dir/$id
 
-    # Check if this is a crimson OSD - they need KILL signal instead of TERM
+    # Crimson OSDs (Seastar-based) don't respond well to TERM, use KILL
     local signal="TERM"
-    if [ -f "$osd_data/type" ]; then
-        local osd_type=$(cat $osd_data/type)
-        if [ "$osd_type" = "seastore" ]; then
-            # Crimson OSDs (Seastar-based) don't respond well to TERM, use KILL
-            signal="KILL"
-        fi
+    if [ "$(_osd_flavor $dir $id)" = "crimson" ]; then
+        signal="KILL"
     fi
 
     kill_daemons $dir $signal osd.$id >&2 < /dev/null || return 1
 
     _objectstore_tool_nodown $dir $id "$@" || return 1
 
-    # Check if this is a crimson OSD and restart appropriately
-    if [ -f "$osd_data/type" ]; then
-        local osd_type=$(cat $osd_data/type)
-        if [ "$osd_type" = "seastore" ]; then
-            # For crimson OSDs, we need to restart with crimson-osd
-            # Extract the crimson-osd binary path
-            local crimson_osd=""
-            if [ -f "./bin/crimson-osd" ]; then
-                crimson_osd="./bin/crimson-osd"
-            elif [ -f "$CEPH_ROOT/build/bin/crimson-osd" ]; then
-                crimson_osd="$CEPH_ROOT/build/bin/crimson-osd"
-            elif command -v ceph-osd-crimson &>/dev/null; then
-                crimson_osd="ceph-osd-crimson"
-            else
-                echo "ERROR: crimson-osd binary not found for restarting OSD $id"
-                return 1
-            fi
-
-            # Build the command line arguments (similar to run_crimson_osd but for restart)
-            local ceph_args="$CEPH_ARGS"
-            ceph_args+=" --osd-failsafe-full-ratio=.99"
-            ceph_args+=" --osd-journal-size=100"
-            ceph_args+=" --osd-scrub-load-threshold=2000"
-            ceph_args+=" --osd-data=$osd_data"
-            ceph_args+=" --osd-journal=${osd_data}/journal"
-            ceph_args+=" --chdir="
-            ceph_args+=$EXTRA_OPTS
-            ceph_args+=" --run-dir=$dir"
-            ceph_args+=" --admin-socket=$(get_asok_path)"
-            ceph_args+=" --log-file=$dir/\$name.log"
-            ceph_args+=" --pid-file=$dir/\$name.pid"
-            ceph_args+=" --osd-max-object-name-len=460"
-            ceph_args+=" --osd-max-object-namespace-len=64"
-            ceph_args+=" --ms-bind-msgr2=true"
-            ceph_args+=" --ms-bind-msgr1=false"
-            ceph_args+=" "
-
-            # Restore original arguments from global array
-            if [ -n "${CRIMSON_OSD_ARGS[$id]}" ]; then
-                ceph_args+="${CRIMSON_OSD_ARGS[$id]}"
-                ceph_args+=" "
-            fi
-            ceph_args+="$ceph_osd_args"
-
-            echo "Restarting crimson osd.$id" >&2
-            $crimson_osd -i $id $ceph_args >&2 &
-
-            # Wait for OSD to come up (unless noup is set)
-            if ! ceph osd dump --format=json | jq '.flags_set[]' | grep -q '"noup"' ; then
-                wait_for_osd up $id >&2 || return 1
-            fi
-        else
-            # Regular OSD, use activate_osd
-            activate_osd $dir $id $ceph_osd_args >&2 || return 1
-        fi
-    else
-        # No type file, assume regular OSD
-        activate_osd $dir $id $ceph_osd_args >&2 || return 1
-    fi
+    # activate_osd restarts the OSD with the arguments it was created
+    # with. $ceph_osd_args, if set by the caller, is added to them.
+    activate_osd $dir $id $ceph_osd_args >&2 || return 1
 }
 
 ##
@@ -1629,7 +1689,8 @@ function _objectstore_tool_nowait() {
 # @param STDOUT the output of ceph-objectstore-tool
 # @return 0 on success, 1 on error
 #
-# The value of $ceph_osd_args will be passed to restarted osds
+# The OSD is restarted with the arguments it was created with (see
+# activate_osd). The value of $ceph_osd_args, if set, is added to them.
 #
 function objectstore_tool() {
     local dir=$1

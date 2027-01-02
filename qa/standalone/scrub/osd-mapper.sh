@@ -127,12 +127,10 @@ function TEST_truncated_sna_record() {
         (( extr_dbg >= 1 )) || rm $tmp_fn1
     done
 
-    orig_osd_args=" ${cluster_conf['osd_args']}"
-    orig_osd_args=" $(echo $orig_osd_args)"
-    (( extr_dbg >= 2 )) && echo "Copied OSD args: /$orig_osd_args/ /${orig_osd_args:1}/"
+    # the OSDs are restarted with the arguments they were created with
     for sdn in $(seq 0 $(expr $osdn - 1))
     do
-      CEPH_ARGS="$CEPH_ARGS $orig_osd_args" activate_osd $dir $sdn
+      activate_osd $dir $sdn
     done
     sleep 1
 
