@@ -1416,3 +1416,109 @@ class TestBalMask(CephFSTestCase):
         self.fs.set_max_mds(3)
         self.status = self.fs.wait_for_daemons()
         self._wait_subtrees([('/1', 1)], status=self.status, timeout=600)
+
+class TestDirfragReplicaMap(CephFSTestCase):
+    """
+    The userspace client keeps, per dirfrag, the ranks that the auth MDS
+    reports as holding a replica of it (frag_repmap), and sends requests
+    that need no auth MDS, such as lookups, to one of them.
+    """
+    MDSS_REQUIRED = 2
+    CLIENTS_REQUIRED = 2
+    NREAD = 50
+
+    def setUp(self):
+        super().setUp()
+        if not isinstance(self.mount_b, FuseMount):
+            self.skipTest("frag_repmap is kept by the userspace client only")
+
+        # keep the fragtree as the test splits it, and replicate d for read
+        # load at its first reads: an MDS may advertise only the replicas
+        # of a dirfrag that it replicated for read load
+        for key, value in (('mds_bal_merge_size', 0),
+                           ('mds_bal_split_size', 100000),
+                           ('mds_bal_replicate_threshold', 1)):
+            self.config_set('mds', key, value)
+            self.addCleanup(self.config_rm, 'mds', key)
+        self.fs.set_max_mds(2)
+        self.status = self.fs.wait_for_daemons()
+
+        # d is a subtree root on rank 0, so its replies name rank 0 as the
+        # auth of its dirfrags, and rank 1 holds a replica of them as the
+        # parent of its subtree d/s1 (an empty directory is not exported)
+        self.mount_a.run_shell_payload(
+            f"mkdir -p d/s1 && touch d/s1/f && "
+            f"for i in $(seq 0 {self.NREAD - 1}); do touch d/f$i; done")
+        self.mount_a.setfattr("d", "ceph.dir.pin", "0")
+        self.mount_a.setfattr("d/s1", "ceph.dir.pin", "1")
+        self._wait_subtrees([('/d', 0), ('/d/s1', 1)], status=self.status,
+                            rank="all", path="/d", timeout=60)
+        self.ino = self.mount_b.path_to_ino("d")
+        self.lookups = 0
+
+    def _lookup(self, count=20):
+        # negative lookups of names never looked up before, from mount_b:
+        # mount_a created d and may answer them from its cache.  The reply
+        # to each carries the dirfrag of d and its replicas.
+        start = self.lookups
+        self.lookups += count
+        self.mount_b.run_shell_payload(
+            f"for i in $(seq {start} {self.lookups - 1}); do "
+            f"stat d/nx_$i >/dev/null 2>&1; done; true")
+
+    def _wait_read_replicated(self):
+        """
+        Read the files of d from a new mount_a each pass, so that the
+        lookups go to rank 0, until rank 0 replicated d for read load.
+        """
+        try:
+            with safe_while(sleep=1, tries=30) as proceed:
+                while proceed():
+                    self.mount_a.umount_wait()
+                    self.mount_a.mount_wait()
+                    self.mount_a.run_shell_payload(
+                        f"for i in $(seq 0 {self.NREAD - 1}); do "
+                        f"stat d/f$i >/dev/null; done")
+                    dirs = self.fs.rank_asok(['dump', 'dir', '/d'], rank=0,
+                                             status=self.status)
+                    log.info(f"dirfrags of d on rank 0: "
+                             f"{[(d.get('dirfrag'), d.get('is_rep')) for d in dirs or []]}")
+                    if dirs and all(d.get('is_rep') for d in dirs):
+                        return
+        except MaxWhileTries as e:
+            raise RuntimeError("d was not replicated for read load") from e
+
+    def _repmap(self):
+        for e in self.mount_b.admin_socket(['dump_cache'])['cache']:
+            if 'dir_hashed' in e and int(e['ino'], 16) == self.ino:
+                return {d['frag']: sorted(d['repmap'])
+                        for d in e.get('dirfrags', [])}
+        return {}
+
+    def test_split_drops_parent_replicas(self):
+        """
+        After d is split, the replicas recorded for the frag that is no
+        longer a leaf must be dropped with its fragmap entry.
+        """
+        self._wait_read_replicated()
+        with safe_while(sleep=1, tries=30) as proceed:
+            while proceed():
+                self._lookup()
+                repmap = self._repmap()
+                log.info(f"repmap of d before the split: {repmap}")
+                if repmap.get('0/0'):
+                    break
+
+        self.fs.rank_asok(["dirfrag", "split", "/d", "0/0", "1"],
+                          rank=0, status=self.status)
+
+        # wait for the replicas of a child frag: the client then knows
+        # that 0/0 is split
+        with safe_while(sleep=1, tries=30) as proceed:
+            while proceed():
+                self._lookup()
+                repmap = self._repmap()
+                log.info(f"repmap of d after the split: {repmap}")
+                if any(f != '0/0' for f in repmap):
+                    break
+        self.assertNotIn('0/0', repmap)

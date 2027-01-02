@@ -496,7 +496,7 @@ void Inode::dump(Formatter *f) const
   if (is_dir()) {
     f->dump_int("dir_hashed", (int)dir_hashed);
     f->dump_int("dir_replicated", (int)dir_replicated);
-    if (dir_replicated) {
+    if (!frag_repmap.empty()) {
       f->open_array_section("dirfrags");
       for (const auto &frag : frag_repmap) {
         f->open_object_section("frags");
