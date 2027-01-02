@@ -2,7 +2,9 @@ import orchestrator
 from .fixtures import wait
 import pytest
 from types import SimpleNamespace
-from unittest.mock import patch, PropertyMock
+from unittest.mock import MagicMock, patch, PropertyMock
+
+from kubernetes.client.rest import ApiException
 
 from rook.module import RookOrchestrator
 from rook.rook_cluster import RookCluster
@@ -183,3 +185,27 @@ class TestFetchK8sItems(object):
             # the custom-object api returns a plain dict
             items = fetch_k8s_items(lambda: {'items': ['cr0', 'cr1']})
             assert items == ['cr0', 'cr1']
+
+
+class TestAvailable(object):
+
+    def _orchestrator(self):
+        ro = RookOrchestrator('rook', None, self)
+        ro._rook_env = SimpleNamespace(has_namespace=lambda: True, namespace='rook-ceph')
+        return ro
+
+    def test_probe_lists_a_single_pod(self):
+        ro = self._orchestrator()
+        k8s = MagicMock()
+        with patch.object(RookOrchestrator, 'k8s', new_callable=PropertyMock, return_value=k8s):
+            assert ro.available() == (True, '', {})
+        k8s.list_namespaced_pod.assert_called_once_with('rook-ceph', limit=1)
+
+    def test_probe_reports_an_unreachable_api(self):
+        ro = self._orchestrator()
+        k8s = MagicMock()
+        k8s.list_namespaced_pod.side_effect = ApiException(status=503, reason='unavailable')
+        with patch.object(RookOrchestrator, 'k8s', new_callable=PropertyMock, return_value=k8s):
+            available, msg, _ = ro.available()
+        assert not available
+        assert msg.startswith('Cannot reach Kubernetes API')

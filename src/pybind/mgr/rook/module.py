@@ -149,7 +149,9 @@ class RookOrchestrator(MgrModule, orchestrator.Orchestrator):
             return False, "ceph-mgr not running in Rook cluster", {}
 
         try:
-            self.k8s.list_namespaced_pod(self._rook_env.namespace)
+            # A reachability probe: one pod is enough. A full list of a big namespace is parsed in
+            # pure Python and holds the GIL for seconds on every call.
+            self.k8s.list_namespaced_pod(self._rook_env.namespace, limit=1)
         except ApiException as e:
             return False, "Cannot reach Kubernetes API: {}".format(e), {}
         else:
