@@ -371,17 +371,23 @@ auto RGWRESTSimpleRequest::forward_request(const DoutPrefixProvider *dpp, const 
   RGWEnv new_env;
   req_info new_info(cct, &new_env);
   new_info.rebuild_from(info);
-  string bucket_encode;
-  string request_uri_encode;
-  size_t pos = new_info.request_uri.substr(1, new_info.request_uri.size() - 1).find("/");
-  string bucket = new_info.request_uri.substr(1, pos);
-  url_encode(bucket, bucket_encode);
-  if (std::string::npos != pos)
-    request_uri_encode = string("/") + bucket_encode + new_info.request_uri.substr(pos + 1);
-  else
-    request_uri_encode = string("/") + bucket_encode;
-  new_info.request_uri = request_uri_encode;
+  if (!new_info.request_uri.starts_with('/')) {
+    ldpp_dout(dpp, 0) << "ERROR: refusing to forward a request whose path does "
+        "not begin with '/'" << dendl;
+    return tl::unexpected(-EINVAL);
+  }
+  if (!info.effective_uri.empty()) {
+    // an effective_uri holds the bucket and object names decoded; a request_uri
+    // is the path as received, which is sent as it is, so that the receiver
+    // decodes it to the bucket and object this zone decoded it to
+    new_info.request_uri = rgw::auth::s3::aws4_uri_encode(new_info.request_uri,
+                                                         false);
+  }
 
+  // the request line carries only the parameters that are not system
+  // parameters, and the connection's own; the request's system parameters
+  // would otherwise be signed without being sent
+  new_info.args.get_sys_params().clear();
   for (auto& param : params) {
     new_info.args.append(param.first, param.second);
   }
@@ -440,8 +446,14 @@ auto RGWRESTSimpleRequest::forward_request(const DoutPrefixProvider *dpp, const 
   string params_str;
   get_params_str(new_info.args.get_params(), params_str);
 
-  endpoint.set_path(new_info.request_uri);
-  endpoint.set_query(params_str);
+  try {
+    endpoint.set_path(new_info.request_uri);
+    endpoint.set_query(params_str);
+  } catch (const std::exception& e) {
+    ldpp_dout(dpp, 0) << "ERROR: refusing to forward a request whose path is "
+        "not valid in a URL: " << e.what() << dendl;
+    return tl::unexpected(-EINVAL);
+  }
 
   bufferlist::iterator bliter;
 
