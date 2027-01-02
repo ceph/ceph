@@ -10,9 +10,21 @@
 #include "common/ceph_json.h"
 #include "common/io_exerciser/IoSequence.h"
 #include "common/json/OSDStructures.h"
+#include "common/debug.h"
+#include "common/dout.h"
+#include "common/errno.h"
+#include "crush/crush.h"
 #include "librados/librados_asio.h"
 
 #include <boost/asio/io_context.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <thread>
+#include <utility>
+
+#define dout_subsys ceph_subsys_rados
+#define dout_context g_ceph_context
 
 using RadosIo = ceph::io_exerciser::RadosIo;
 using ConsistencyChecker = ceph::consistency::ConsistencyChecker;
@@ -283,9 +295,20 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
                readOp.length[i] * block_size, &op_info->bufferlist[i],
                nullptr);
     }
-    auto read_cb = [this, op_info](boost::system::error_code ec, version_t ver,
-                                   bufferlist bl) {
-      ceph_assert(ec == boost::system::errc::success);
+    auto read_cb = [this, op_info, readOp](boost::system::error_code ec,
+                                           version_t ver, bufferlist bl) {
+      int r = -ec.value();
+      while (r != 0) {
+        check_failed_read(readOp, r);
+        librados::ObjectReadOperation retry;
+        for (int i = 0; i < N; i++) {
+          op_info->bufferlist[i].clear();
+          retry.read(op_info->offset[i] * block_size,
+                     op_info->length[i] * block_size, &op_info->bufferlist[i],
+                     nullptr);
+        }
+        r = io.operate(primary_oid, &retry, nullptr);
+      }
       for (int i = 0; i < N; i++) {
         ceph_assert(db->validate(op_info->bufferlist[i], op_info->offset[i],
                                  op_info->length[i], pool,
@@ -349,7 +372,9 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
     }
     auto write_cb = [this, writeOp](boost::system::error_code ec,
                                     version_t ver) {
-      ceph_assert(ec != boost::system::errc::success);
+      if (ec == boost::system::errc::success) {
+        check_unfailed_write(writeOp);
+      }
       finish_io();
     };
     librados::async_operate(asio.get_executor(), io, primary_oid,
@@ -538,10 +563,13 @@ void RadosIo::applyWriteTruncateOp(IoOp& op) {
       wop.truncate(writeTruncOp.size[i] * block_size);
     }
 
-    auto write_cb = [this](boost::system::error_code ec, version_t ver) {
+    auto write_cb = [this, writeTruncOp](boost::system::error_code ec,
+                                         version_t ver) {
       if constexpr (opType == OpType::FailedWriteTruncate ||
                     opType == OpType::FailedWriteTruncate2) {
-        ceph_assert(ec != boost::system::errc::success);
+        if (ec == boost::system::errc::success) {
+          check_unfailed_write(writeTruncOp);
+        }
       } else {
         ceph_assert(ec == boost::system::errc::success);
       }
@@ -584,13 +612,9 @@ void RadosIo::applyWriteTruncateOp(IoOp& op) {
   }
 }
 
-void RadosIo::applyInjectOp(IoOp& op) {
-  bufferlist osdmap_outbl, inject_outbl;
+ceph::messaging::osd::OSDMapReply RadosIo::get_osd_map() {
+  bufferlist osdmap_outbl;
   auto formatter = std::make_unique<JSONFormatter>(false);
-
-  int osd = -1;
-  std::vector<int> shard_order;
-
   ceph::messaging::osd::OSDMapRequest osdMapRequest{pool, get_primary_oid(), ""};
   int rc = send_mon_command(osdMapRequest, rados, "OSDMapRequest", {},
                             &osdmap_outbl, formatter.get());
@@ -602,31 +626,225 @@ void RadosIo::applyInjectOp(IoOp& op) {
 
   ceph::messaging::osd::OSDMapReply reply;
   reply.decode_json(&p);
+  return reply;
+}
 
-  osd = reply.acting_primary;
-  shard_order = reply.acting;
+// nullopt when a split or merge has moved the object out of pgid
+std::optional<ceph::messaging::osd::PGQueryReply> RadosIo::query_pg(
+    const std::string& pgid) {
+  for (int attempt = 1; attempt <= 60; attempt++) {
+    if (get_osd_map().pgid != pgid) {
+      return std::nullopt;
+    }
+    bufferlist outbl;
+    auto formatter = std::make_unique<JSONFormatter>(false);
+    ceph::messaging::osd::PGQueryRequest request{pgid};
+    encode_json("PGQueryRequest", request, formatter.get());
+    std::ostringstream oss;
+    formatter->flush(oss);
+    int rc = rados.pg_command(pgid.c_str(), oss.str(), {}, &outbl, nullptr);
+    if (rc == 0) {
+      JSONParser p;
+      bool success = p.parse(outbl.c_str(), outbl.length());
+      ceph_assert(success);
+      ceph::messaging::osd::PGQueryReply reply;
+      reply.decode_json(&p);
+      return reply;
+    }
+    dout(0) << "pg " << pgid << " query failed: " << cpp_strerror(rc)
+            << dendl;
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+  }
+  return ceph::messaging::osd::PGQueryReply{"unknown", 0};
+}
 
+template <typename S>
+void RadosIo::inject_error(const InjectKey& key, S& request) {
+  auto [write, type, shard] = key;
+  for (int attempt = 1;; attempt++) {
+    auto map = get_osd_map();
+    bufferlist outbl;
+    auto formatter = std::make_unique<JSONFormatter>(false);
+    int rc = send_osd_command(map.acting_primary, request, rados,
+                              "InjectECErrorRequest", {}, &outbl,
+                              formatter.get());
+    if (rc == 0) {
+      int shard_osd = std::cmp_less(shard, map.acting.size())
+                          ? map.acting[shard]
+                          : CRUSH_ITEM_NONE;
+      injected_errors[key] = {
+          map.acting_primary, map.epoch, map.pgid,
+          shard_osd != map.acting_primary && shard_osd != CRUSH_ITEM_NONE};
+      if (write) {
+        last_write_inject = key;
+      }
+      // The inject went to the primary of the monitor's map, which can be
+      // newer than the map the objecter sends the next ops with
+      rc = rados.wait_for_latest_osdmap();
+      ceph_assert(rc == 0);
+      return;
+    }
+    if (attempt == 60) {
+      ceph_abort_msg(fmt::format("error inject to osd.{} failed: {}",
+                                 map.acting_primary, cpp_strerror(rc)));
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+  }
+}
+
+template <typename S>
+void RadosIo::clear_error(const InjectKey& key, S& request) {
+  auto it = injected_errors.find(key);
+  for (int attempt = 1;; attempt++) {
+    int osd = it != injected_errors.end() ? it->second.osd
+                                          : get_osd_map().acting_primary;
+    bufferlist outbl;
+    auto formatter = std::make_unique<JSONFormatter>(false);
+    int rc = send_osd_command(osd, request, rados, "InjectECClearErrorRequest",
+                              {}, &outbl, formatter.get());
+    if (rc == 0) {
+      break;
+    }
+    if (attempt == 60) {
+      // An inject does not survive a restart
+      dout(0) << "clearing the error inject on osd." << osd
+              << " failed: " << cpp_strerror(rc) << dendl;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+  }
+  if (it != injected_errors.end()) {
+    injected_errors.erase(it);
+  }
+  if (last_write_inject == key) {
+    last_write_inject.reset();
+  }
+}
+
+void RadosIo::check_unfailed_write(const IoOp& op) {
+  auto it = last_write_inject ? injected_errors.find(*last_write_inject)
+                              : injected_errors.end();
+  if (it == injected_errors.end()) {
+    ceph_abort_msg(fmt::format("{} succeeded with no write error injected",
+                               op.to_string(block_size)));
+  }
+  const InjectedError& e = it->second;
+  // In the interval it was injected in, the primary holding the inject
+  // fails every write that sends the shard a sub-write
+  if (e.shard_on_other_osd) {
+    auto pg = query_pg(e.pgid);
+    if (pg && pg->same_interval_since <= e.epoch) {
+      ceph_abort_msg(fmt::format(
+          "{} succeeded with a write error injected on osd.{} at epoch {}, "
+          "pg {} same_interval_since {}",
+          op.to_string(block_size), e.osd, e.epoch, e.pgid,
+          pg->same_interval_since));
+    }
+  }
+  dout(0) << op.to_string(block_size)
+          << " succeeded: the write error injected on osd." << e.osd
+          << " at epoch " << e.epoch
+          << (e.shard_on_other_osd ? " was lost to an interval change"
+                                   : " is for a shard no other OSD holds")
+          << dendl;
+  if (op.getOpType() == OpType::FailedWriteTruncate ||
+      op.getOpType() == OpType::FailedWriteTruncate2) {
+    // The data written is the data the object held, but the truncates are
+    // not: clear the inject so that it cannot fail the restoring write, and
+    // put the object back
+    auto key = *last_write_inject;
+    ceph::messaging::osd::InjectECClearErrorRequest<
+        InjectOpType::WriteFailAndRollback>
+        request{pool, primary_oid, std::get<2>(key),
+                static_cast<uint64_t>(std::get<1>(key))};
+    clear_error(key, request);
+    bufferlist bl = db->generate_data(0, om->get_primary_size());
+    int rc = io.write_full(primary_oid, bl);
+    ceph_assert(rc == 0);
+  }
+}
+
+// An injected read error is decoded around only while at least k other
+// shards hold the object. Under thrashing the PG can be active with fewer:
+// after an interval change a new shard can still be waiting for recovery
+void RadosIo::check_failed_read(const IoOp& op, int r) {
+  auto it = std::ranges::find_if(injected_errors, [](const auto& e) {
+    return !std::get<0>(e.first);
+  });
+  if (r != -EIO || it == injected_errors.end()) {
+    ceph_abort_msg(fmt::format("{} failed: {}", op.to_string(block_size),
+                               cpp_strerror(r)));
+  }
+  auto key = it->first;
+  const InjectedError e = it->second;
+  auto pg = query_pg(e.pgid);
+  if (pg && pg->same_interval_since <= e.epoch &&
+      pg->state.find("clean") != std::string::npos) {
+    ceph_abort_msg(fmt::format(
+        "{} failed with a read error injected on shard {} (osd.{} at epoch "
+        "{}), pg {} {} same_interval_since {}",
+        op.to_string(block_size), std::get<2>(key), e.osd, e.epoch, e.pgid,
+        pg->state, pg->same_interval_since));
+  }
+  dout(0) << op.to_string(block_size)
+          << " failed with a read error injected on shard " << std::get<2>(key)
+          << " (osd." << e.osd << " at epoch " << e.epoch << "): pg "
+          << e.pgid << " is "
+          << (pg ? fmt::format("{} since epoch {}", pg->state,
+                               pg->same_interval_since)
+                 : std::string("split or merged"))
+          << ", so fewer than k other shards may hold the object;"
+          << " clearing the inject and reading again" << dendl;
+  if (std::get<1>(key) == 0) {
+    ceph::messaging::osd::InjectECClearErrorRequest<InjectOpType::ReadEIO>
+        request{pool, primary_oid, std::get<2>(key),
+                static_cast<uint64_t>(std::get<1>(key))};
+    clear_error(key, request);
+  } else {
+    ceph::messaging::osd::InjectECClearErrorRequest<
+        InjectOpType::ReadMissingShard>
+        request{pool, primary_oid, std::get<2>(key),
+                static_cast<uint64_t>(std::get<1>(key))};
+    clear_error(key, request);
+  }
+}
+
+// The OSD's own recovery and backfill reads also see an injected read
+// error, and it marks the shard's copy missing. If no k other shards hold
+// the object then, it is unfound for good, so inject only into a clean PG
+bool RadosIo::pg_clean_for_read_inject(int shard) {
+  std::string pgid = get_osd_map().pgid;
+  auto pg = query_pg(pgid);
+  if (pg && pg->state.find("clean") != std::string::npos) {
+    return true;
+  }
+  dout(0) << "not injecting a read error on shard " << shard << ": pg "
+          << pgid << " is "
+          << (pg ? pg->state : std::string("split or merged")) << dendl;
+  return false;
+}
+
+void RadosIo::applyInjectOp(IoOp& op) {
   switch (op.getOpType()) {
     case OpType::InjectReadError: {
       InjectReadErrorOp& errorOp = static_cast<InjectReadErrorOp&>(op);
+      InjectKey key{false, static_cast<int>(errorOp.type.value_or(0)),
+                    errorOp.shard};
 
+      if (!pg_clean_for_read_inject(errorOp.shard)) {
+        break;
+      }
       if (errorOp.type == 0) {
         ceph::messaging::osd::InjectECErrorRequest<InjectOpType::ReadEIO>
             injectErrorRequest{pool,         primary_oid,          errorOp.shard,
                                errorOp.type, errorOp.when, errorOp.duration};
-        int rc = send_osd_command(osd, injectErrorRequest, rados,
-                                  "InjectECErrorRequest", {},
-                                  &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
+        inject_error(key, injectErrorRequest);
       } else if (errorOp.type == 1) {
         ceph::messaging::osd::InjectECErrorRequest<
             InjectOpType::ReadMissingShard>
             injectErrorRequest{pool,         primary_oid,          errorOp.shard,
                                errorOp.type, errorOp.when, errorOp.duration};
-        int rc = send_osd_command(osd, injectErrorRequest, rados,
-                                  "InjectECErrorRequest", {},
-                                  &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
+        inject_error(key, injectErrorRequest);
       } else {
         ceph_abort_msg("Unsupported inject type");
       }
@@ -634,28 +852,20 @@ void RadosIo::applyInjectOp(IoOp& op) {
     }
     case OpType::InjectWriteError: {
       InjectWriteErrorOp& errorOp = static_cast<InjectWriteErrorOp&>(op);
+      InjectKey key{true, static_cast<int>(errorOp.type.value_or(0)),
+                    errorOp.shard};
 
       if (errorOp.type == 0) {
         ceph::messaging::osd::InjectECErrorRequest<
             InjectOpType::WriteFailAndRollback>
             injectErrorRequest{pool,         primary_oid,          errorOp.shard,
                                errorOp.type, errorOp.when, errorOp.duration};
-        int rc = send_osd_command(osd, injectErrorRequest, rados,
-                                  "InjectECErrorRequest", {},
-                                  &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
+        inject_error(key, injectErrorRequest);
       } else if (errorOp.type == 3) {
         ceph::messaging::osd::InjectECErrorRequest<InjectOpType::WriteOSDAbort>
             injectErrorRequest{pool,         primary_oid,          errorOp.shard,
                                errorOp.type, errorOp.when, errorOp.duration};
-        int rc = send_osd_command(osd, injectErrorRequest, rados,
-                                  "InjectECErrorRequest", {},
-                                  &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
-
-        // This inject is sent directly to the shard we want to inject the error
-        // on
-        osd = shard_order[errorOp.shard];
+        inject_error(key, injectErrorRequest);
       } else {
         ceph_abort("Unsupported inject type");
       }
@@ -665,22 +875,18 @@ void RadosIo::applyInjectOp(IoOp& op) {
     case OpType::ClearReadErrorInject: {
       ClearReadErrorInjectOp& errorOp =
           static_cast<ClearReadErrorInjectOp&>(op);
+      InjectKey key{false, static_cast<int>(errorOp.type.value_or(0)),
+                    errorOp.shard};
 
       if (errorOp.type == 0) {
         ceph::messaging::osd::InjectECClearErrorRequest<InjectOpType::ReadEIO>
             clearErrorInject{pool, primary_oid, errorOp.shard, errorOp.type};
-        int rc = send_osd_command(osd, clearErrorInject, rados,
-                                  "InjectECClearErrorRequest", {},
-                                  &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
+        clear_error(key, clearErrorInject);
       } else if (errorOp.type == 1) {
         ceph::messaging::osd::InjectECClearErrorRequest<
             InjectOpType::ReadMissingShard>
             clearErrorInject{pool, primary_oid, errorOp.shard, errorOp.type};
-        int rc = send_osd_command(osd, clearErrorInject, rados,
-                                  "InjectECClearErrorRequest", {},
-                                  &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
+        clear_error(key, clearErrorInject);
       } else {
         ceph_abort("Unsupported inject type");
       }
@@ -690,23 +896,19 @@ void RadosIo::applyInjectOp(IoOp& op) {
     case OpType::ClearWriteErrorInject: {
       ClearReadErrorInjectOp& errorOp =
           static_cast<ClearReadErrorInjectOp&>(op);
+      InjectKey key{true, static_cast<int>(errorOp.type.value_or(0)),
+                    errorOp.shard};
 
       if (errorOp.type == 0) {
         ceph::messaging::osd::InjectECClearErrorRequest<
             InjectOpType::WriteFailAndRollback>
             clearErrorInject{pool, primary_oid, errorOp.shard, errorOp.type};
-        int rc = send_osd_command(osd, clearErrorInject, rados,
-                                  "InjectECClearErrorRequest", {},
-                                  &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
+        clear_error(key, clearErrorInject);
       } else if (errorOp.type == 3) {
         ceph::messaging::osd::InjectECClearErrorRequest<
             InjectOpType::WriteOSDAbort>
             clearErrorInject{pool, primary_oid, errorOp.shard, errorOp.type};
-        int rc = send_osd_command(osd, clearErrorInject, rados,
-                                  "InjectECClearErrorRequest", {},
-                                  &inject_outbl, formatter.get());
-        ceph_assert(rc == 0);
+        clear_error(key, clearErrorInject);
       } else {
         ceph_abort("Unsupported inject type");
       }

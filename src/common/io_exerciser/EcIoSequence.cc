@@ -51,6 +51,8 @@ std::unique_ptr<IoSequence> EcIoSequence::generate_sequence(
     case Sequence::SEQUENCE_SEQ16:
       [[fallthrough]];
     case Sequence::SEQUENCE_SEQ17:
+      [[fallthrough]];
+    case Sequence::SEQUENCE_SEQ18:
       return std::make_unique<ReadInjectSequence>(obj_size_range, seed,
                                                   sequence, km, mappinglayers, check_consistency);
     case Sequence::SEQUENCE_SEQ10:
@@ -142,9 +144,11 @@ void EcIoSequence::select_random_shard_to_inject_write_error(
     std::optional<std::pair<int, int>> km,
     std::optional<std::pair<std::string_view, std::string_view>>
         mappinglayers) {
-  // Write errors do not support injecting to the primary OSD
+  // Write errors do not support injecting to the primary OSD. Every write
+  // updates the parity shards, but with EC optimizations a data shard the
+  // write does not touch gets no sub-write, so there is nothing to fail.
   if (km) {
-    shard_to_inject = rng(1, km->first + km->second - 1);
+    shard_to_inject = rng(km->first, km->first + km->second - 1);
   }
   if (mappinglayers) {
     int count = std::ranges::count(mappinglayers->first, 'D');
@@ -285,6 +289,7 @@ ceph::io_exerciser::Seq10::Seq10(
       inject_error_done(false),
       failed_write_done(false),
       read_done(false),
+      clear_inject_done(false),
       successful_write_done(false),
       test_all_lengths(false),  // Only test length(1) due to time constraints
       test_all_sizes(
@@ -410,7 +415,7 @@ ceph::io_exerciser::Seq19::Seq19(
 }
 
 Sequence ceph::io_exerciser::Seq19::get_id() const {
-  return Sequence::SEQUENCE_SEQ18;
+  return Sequence::SEQUENCE_SEQ19;
 }
 
 std::string ceph::io_exerciser::Seq19::get_name() const {

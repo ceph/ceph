@@ -39,6 +39,22 @@ struct OSDMapReply {
   void decode_json(JSONObj* obj);
 };
 
+struct PGQueryRequest {
+  std::string pgid;
+  std::string format = "json";
+
+  void dump(Formatter* f) const;
+  void decode_json(JSONObj* obj);
+};
+
+struct PGQueryReply {
+  std::string state;
+  epoch_t same_interval_since;
+
+  void dump(Formatter* f) const;
+  void decode_json(JSONObj* obj);
+};
+
 struct OSDPoolGetRequest {
   std::string pool;
   std::string var;
