@@ -78,6 +78,7 @@ if(NOT WIN32)
   add_subdirectory(osdc)
   add_subdirectory(immutable_object_cache)
   add_subdirectory(exporter)
+  add_subdirectory(cephbpf)
 endif(NOT WIN32)
 
 if(WITH_RADOSGW)
@@ -687,6 +688,9 @@ endif()
 #add dependency from fio just to ensure the plugin build isn't failing
 if(WITH_FIO)
   add_dependencies(tests fio_ceph_objectstore)
+endif()
+if(WITH_EBPF_TRACE)
+  add_dependencies(tests radostrace)
 endif()
 
 if(WITH_RBD)
