@@ -1,0 +1,31 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Swift FormPost now applies the form's `max_file_count`, as OpenStack
+          Swift does: the first file past the count is refused with `400` "FormPost:
+          Max File Count Exceeded", and the files before it stay stored. In a form with
+          a `redirect` field, a file past the count that is not the form's first file
+          is answered, like every other error while files are stored, with `303` to
+          the redirect URL without a status or message. A `max_file_count` or
+          `max_file_size` that is not a decimal number without a sign (blanks around
+          it are ignored) counts as 0: a `max_file_size` of `+1024`, which was read
+          as 1024, now refuses every file that is not empty. A form without
+          `max_file_count` counts as 0, so its first file is refused.
+        - |
+          Swift FormPost now applies `max_file_size` to each file of a form, as
+          OpenStack Swift does, instead of to the total of its files, and records
+          every file with its own size, ETag and Content-Type. Files stored before the
+          upgrade keep what was recorded: every file after the first of a form has the
+          total size of the form's files up to it as its size (in listings, bucket
+          stats and quota), the first file's ETag, and the Content-Type of the first
+          file that had one. Where the placement compresses, such a file was stored
+          uncompressed under the first file's compression record: a GET answers with
+          the first file's size and does not return the file's data, and
+          `radosgw-admin object stat` shows a `compression` record whose blocks do
+          not end at the file's `size`. Without compression a GET returns the file's
+          data, and `radosgw-admin bucket list` shows an `accounted_size` above its
+          `size` (unless the files before it were empty) until one of its attributes
+          is changed, as `radosgw-admin bucket chown` changes its ACL. Upload these
+          files again.
