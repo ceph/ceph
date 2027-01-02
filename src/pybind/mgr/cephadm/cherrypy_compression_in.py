@@ -49,6 +49,9 @@ class CompressionDecoderTool:
                 decompressed_size = len(decompressed)
                 cherrypy.request.body = io.BytesIO(decompressed)
                 cherrypy.request.headers['Content-Encoding'] = 'identity'
+                # the handler only sees the decompressed body: keep the
+                # size it had on the wire, for the agent report stats
+                cherrypy.request.compressed_body_size = original_size
                 cherrypy.log(f"[compression_in] {encoding} decompressed {original_size} → {decompressed_size} bytes", severity=10)  # DEBUG
             except DecompressedBodyTooLarge:
                 cherrypy.log(

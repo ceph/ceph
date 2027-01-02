@@ -943,7 +943,13 @@ class HostData:
             content_encoding = cherrypy.request.headers.get('Content-Encoding', 'identity')
             raw_body = cherrypy.request.body.read()
             self.mgr.log.debug(f">>> Received payload from {remote_ip}, Content-Encoding: {content_encoding}")
-            return json.loads(raw_body.decode('utf-8'))
+            data = json.loads(raw_body.decode('utf-8'))
+            stats = getattr(self.mgr, 'agent_metadata_stats', None)
+            if stats:
+                # set by the compression_in tool when the body came gzipped
+                wire_size = getattr(cherrypy.request, 'compressed_body_size', None)
+                stats.record_report_body(len(raw_body), wire_size)
+            return data
         except Exception as e:
             self.mgr.log.error(f"Failed to read request body: {e}")
             return None
