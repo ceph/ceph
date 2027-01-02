@@ -535,6 +535,13 @@ static int build_token(const string& swift_user,
                        const utime_t& expiration,
                        bufferlist& bl)
 {
+  // an empty secret is an all-zero HMAC key: a token signed with it proves
+  // nothing about the caller
+  if (key.empty()) {
+    dout(0) << "NOTICE: empty swift key for swift user " << swift_user << dendl;
+    return -EPERM;
+  }
+
   using ceph::encode;
   encode(swift_user, bl);
   encode(nonce, bl);
@@ -788,6 +795,12 @@ void RGW_SWIFT_Auth_Get::execute(optional_yield y)
     goto done;
   }
 
+  // build the token before writing X-Storage-Url, so that a key that
+  // cannot sign one is refused like a wrong key
+  using rgw::auth::swift::encode_token;
+  if ((ret = encode_token(s->cct, swift_key->id, swift_key->key, bl)) < 0)
+    goto done;
+
   if (!g_conf()->rgw_swift_tenant_name.empty()) {
     tenant_path = "/AUTH_";
     tenant_path.append(g_conf()->rgw_swift_tenant_name);
@@ -798,10 +811,6 @@ void RGW_SWIFT_Auth_Get::execute(optional_yield y)
 
   dump_header(s, "X-Storage-Url", swift_url + swift_prefix + "/v1" +
               tenant_path);
-
-  using rgw::auth::swift::encode_token;
-  if ((ret = encode_token(s->cct, swift_key->id, swift_key->key, bl)) < 0)
-    goto done;
 
   {
     static constexpr auto PREFIX = "AUTH_rgwtk"sv;

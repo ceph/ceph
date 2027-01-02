@@ -589,6 +589,7 @@ int RGWAccessKeyPool::modify_key(RGWUserAdminOpState& op_state, std::string *err
   std::string id;
   std::string key = op_state.get_secret_key();
   int key_type = op_state.get_key_type();
+  std::map<std::string, RGWAccessKey> *keys = nullptr;
 
   switch (key_type) {
   case KEY_TYPE_S3:
@@ -597,6 +598,7 @@ int RGWAccessKeyPool::modify_key(RGWUserAdminOpState& op_state, std::string *err
       set_err_msg(err_msg, "no access key specified");
       return -ERR_INVALID_ACCESS_KEY;
     }
+    keys = access_keys;
     break;
   case KEY_TYPE_SWIFT:
     id = op_state.build_default_swift_kid();
@@ -604,6 +606,7 @@ int RGWAccessKeyPool::modify_key(RGWUserAdminOpState& op_state, std::string *err
       set_err_msg(err_msg, "no subuser specified");
       return -EINVAL;
     }
+    keys = swift_keys;
     break;
   default:
     set_err_msg(err_msg, "invalid key type");
@@ -615,23 +618,18 @@ int RGWAccessKeyPool::modify_key(RGWUserAdminOpState& op_state, std::string *err
     return -ERR_INVALID_ACCESS_KEY;
   }
 
+  // start from the stored key, so that the fields the request does not set
+  // (secret, active, create_date) keep their values
   RGWAccessKey modify_key;
-  map<std::string, RGWAccessKey>::iterator kiter;
-  if (key_type == KEY_TYPE_SWIFT) {
+  if (auto k = keys->find(id); k != keys->end()) {
+    modify_key = k->second;
+  } else {
     modify_key.id = id;
     modify_key.subuser = op_state.get_subuser();
-  } else if (key_type == KEY_TYPE_S3) {
-    kiter = access_keys->find(id);
-    if (kiter != access_keys->end()) {
-      modify_key = kiter->second;
-    }
   }
 
   if (op_state.will_gen_secret()) {
-    char secret_key_buf[SECRET_KEY_LEN + 1];
-    int key_buf_size = sizeof(secret_key_buf);
-    gen_rand_alphanumeric_plain(g_ceph_context, secret_key_buf, key_buf_size);
-    key = secret_key_buf;
+    rgw_generate_secret_key(g_ceph_context, key);
   }
 
   if (!key.empty()) {
@@ -645,11 +643,7 @@ int RGWAccessKeyPool::modify_key(RGWUserAdminOpState& op_state, std::string *err
     modify_key.create_date = *op_state.create_date;
   }
 
-  if (key_type == KEY_TYPE_S3) {
-    (*access_keys)[id] = modify_key;
-  } else if (key_type == KEY_TYPE_SWIFT) {
-    (*swift_keys)[id] = modify_key;
-  }
+  (*keys)[id] = modify_key;
 
   return 0;
 }
