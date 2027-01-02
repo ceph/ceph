@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #include "rgw_gc.h"
+#include "rgw_gc_chain.h"
 
 #include "rgw_tools.h"
 #include "common/Clock.h" // for ceph_clock_now()
@@ -16,6 +17,7 @@
 #include "include/random.h"
 #include "rgw_gc_log.h"
 
+#include <iterator>
 #include <list> // XXX
 #include <sstream>
 #include "xxhash.h"
@@ -71,41 +73,41 @@ std::tuple<int, std::optional<cls_rgw_obj_chain>> RGWGC::send_split_chain(const 
   ldpp_dout(this, 20) << "RGWGC::send_split_chain - tag is: " << tag << dendl;
 
   if (cct->_conf->rgw_max_chunk_size) {
-    cls_rgw_obj_chain broken_chain;
     cls_rgw_gc_set_entry_op op;
     op.info.tag = tag;
-    size_t base_encoded_size = op.estimate_encoded_size();
-    size_t total_encoded_size = base_encoded_size;
+    const size_t base_encoded_size = op.estimate_encoded_size();
+    const uint64_t max_chunk = cct->_conf->rgw_max_chunk_size;
 
-    ldpp_dout(this, 20) << "RGWGC::send_split_chain - rgw_max_chunk_size is: " << cct->_conf->rgw_max_chunk_size << dendl;
+    ldpp_dout(this, 20) << "RGWGC::send_split_chain - rgw_max_chunk_size is: " << max_chunk << dendl;
 
-    for (auto it = chain.objs.begin(); it != chain.objs.end(); it++) {
-      ldpp_dout(this, 20) << "RGWGC::send_split_chain - adding obj with name: " << it->key << dendl;
-      broken_chain.objs.emplace_back(*it);
-      total_encoded_size += it->estimate_encoded_size();
-
-      ldpp_dout(this, 20) << "RGWGC::send_split_chain - total_encoded_size is: " << total_encoded_size << dendl;
-
-      if (total_encoded_size > cct->_conf->rgw_max_chunk_size) { //dont add to chain, and send to gc
-        broken_chain.objs.pop_back();
-        --it;
-        ldpp_dout(this, 20) << "RGWGC::send_split_chain - more than, dont add to broken chain and send chain" << dendl;
-        auto ret = send_chain(broken_chain, tag, y);
-        if (ret < 0) {
-          broken_chain.objs.insert(broken_chain.objs.end(), it, chain.objs.end()); // add all the remainder objs to the list to be deleted inline
-          ldpp_dout(this, 0) << "RGWGC::send_split_chain - send chain returned error: " << ret << dendl;
-          return {ret, {broken_chain}};
-        }
-        broken_chain.objs.clear();
-        total_encoded_size = base_encoded_size;
+    // Decide the batches before sending. The previous loop added an object,
+    // then popped it and stepped the iterator backwards when the batch no
+    // longer fit. An object larger than rgw_max_chunk_size never fit, so
+    // that loop retried it forever and enqueued an empty GC chain each
+    // time. On send_chain() failure the stepped-back iterator also handed
+    // the last kept object back twice for inline deletion.
+    const auto batches = rgw_gc_split_chain(chain, max_chunk, base_encoded_size);
+    for (auto it = batches.begin(); it != batches.end(); ++it) {
+      size_t total_encoded_size = base_encoded_size;
+      for (const auto& obj : it->objs) {
+        total_encoded_size += obj.estimate_encoded_size();
+        ldpp_dout(this, 20) << "RGWGC::send_split_chain - adding obj with name: " << obj.key
+                            << " total_encoded_size is: " << total_encoded_size << dendl;
       }
-    }
-    if (!broken_chain.objs.empty()) { //when the chain is smaller than or equal to rgw_max_chunk_size
-      ldpp_dout(this, 20) << "RGWGC::send_split_chain - sending leftover objects" << dendl;
-      auto ret = send_chain(broken_chain, tag, y);
+      const bool more = std::next(it) != batches.end();
+      if (more) {
+        ldpp_dout(this, 20) << "RGWGC::send_split_chain - more than, dont add to broken chain and send chain" << dendl;
+      } else {
+        ldpp_dout(this, 20) << "RGWGC::send_split_chain - sending leftover objects" << dendl;
+      }
+      auto ret = send_chain(*it, tag, y);
       if (ret < 0) {
+        cls_rgw_obj_chain leftover;
+        for (auto rest = it; rest != batches.end(); ++rest) {
+          leftover.objs.insert(leftover.objs.end(), rest->objs.begin(), rest->objs.end());
+        }
         ldpp_dout(this, 0) << "RGWGC::send_split_chain - send chain returned error: " << ret << dendl;
-        return {ret, {broken_chain}};
+        return {ret, {std::move(leftover)}};
       }
     }
   } else {
