@@ -48,6 +48,8 @@ struct MMonCommandAck;
 struct MLogAck;
 struct MConfig;
 
+class AuthClientHandler;
+class RotatingKeyRing;
 enum class log_flushing_t;
 
 namespace crimson::mon {
@@ -60,15 +62,17 @@ class Client : public crimson::net::Dispatcher,
 {
   EntityName entity_name;
   KeyRing keyring;
+  // kept between mon sessions, as in the classic MonClient
+  // See: https://tracker.ceph.com/issues/84623
+  std::unique_ptr<RotatingKeyRing> rotating_keyring;
+  // the handler of the last session that authenticated
+  std::unique_ptr<AuthClientHandler> auth;
+  seastar::lowres_system_clock::time_point last_rotating_renew_sent;
   const uint32_t want_keys;
 
   MonMap monmap;
   bool ready_to_send = false;
   seastar::shared_ptr<Connection> active_con;
-  // The latest mon session that authenticated, kept between sessions to
-  // build the authorizers for non-mon peers, as classic keeps its `auth`.
-  // See: https://tracker.ceph.com/issues/84623
-  seastar::shared_ptr<Connection> auth_con;
   std::vector<seastar::shared_ptr<Connection>> pending_conns;
   // set when _finish_auth() makes a pending connection the active one, and
   // taken by the one reopen_session() that then opens its session
@@ -189,7 +193,21 @@ private:
 			     const std::vector<uint32_t>& allowed_methods,
 			     const std::vector<uint32_t>& allowed_modes) final;
 
+public:
+  enum class auth_result_t {
+    success = 0,
+    failure,
+    canceled
+  };
 private:
+  enum class request_t {
+    rotating,
+    general,
+  };
+  seastar::future<std::optional<auth_result_t>> do_auth_single(request_t);
+  seastar::future<auth_result_t> do_auth(request_t);
+  seastar::future<> renew_tickets();
+  seastar::future<> renew_rotating_keyring();
   seastar::future<> _check_auth_tickets();
 
   void tick();
