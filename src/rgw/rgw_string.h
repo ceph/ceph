@@ -6,6 +6,8 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <limits.h>
+#include <algorithm>
+#include <cctype>
 #include <string_view>
 #include <string>
 #include <stdexcept>
@@ -16,7 +18,14 @@ struct ltstr_nocase
 {
   bool operator()(const std::string& s1, const std::string& s2) const
   {
-    return strcasecmp(s1.c_str(), s2.c_str()) < 0;
+    /* deliberately not strcasecmp(s1.c_str(), s2.c_str()): that stops at the
+     * first NUL, so every map ordered by this comparator would treat
+     * "acl\0<junk>" as equivalent to "acl" */
+    return std::lexicographical_compare(
+      s1.begin(), s1.end(), s2.begin(), s2.end(),
+      [](unsigned char c1, unsigned char c2) {
+        return std::tolower(c1) < std::tolower(c2);
+      });
   }
 };
 
