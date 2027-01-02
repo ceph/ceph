@@ -30,6 +30,8 @@
 #include "rgw_iam_managed_policy.h"
 #include "rgw_op.h"
 #include "rgw_process_env.h"
+#include "rgw_pubsub.h"
+#include "rgw_rest_pubsub.h"
 #include "rgw_sal_config.h"
 
 using std::string;
@@ -1472,6 +1474,305 @@ TEST(MatchPolicy, ARN)
   EXPECT_FALSE(match_policy("a:b:c", "A:B:C", flag)); // case sensitive
   EXPECT_TRUE(match_policy("a:*:e", "a:bcd:e", flag));
   EXPECT_FALSE(match_policy("a:*", "a:b:c", flag)); // cannot span segments
+}
+
+TEST_F(PolicyTest, EvalTopicArn) {
+  const std::string text = R"({
+    "Version": "2012-10-17",
+    "Statement": [
+      {"Effect": "Allow", "Action": "sns:*", "Resource": "*"},
+      {"Effect": "Deny", "Action": "sns:GetTopicAttributes",
+       "Resource": "arn:aws:sns:zonegroup:account:topic"}
+    ]
+  })";
+  // parsed as topic policies are, without a tenant
+  auto p = Policy(cct.get(), nullptr, text, true);
+  Environment e;
+  boost::optional<Principal> principal;
+
+  // a statement written for a topic's ARN applies to every TopicArn that
+  // names the topic, whatever partition, service and region it spells
+  for (const std::string topic_arn : {"arn:aws:sns:zonegroup:account:topic",
+                                      "arn:aws-cn:sns:zonegroup:account:topic",
+                                      "arn:aws:s3:zonegroup:account:topic",
+                                      "arn:aws:sns:other:account:topic",
+                                      "arn:aws:sns::account:topic",
+                                      "arn:aws-us-gov:sqs:other:account:topic"}) {
+    const auto arn = parse_topic_arn(topic_arn, "zonegroup");
+    ASSERT_TRUE(arn) << topic_arn;
+    EXPECT_EQ(make_topic_arn("zonegroup", "account", "topic"), *arn) << topic_arn;
+    EXPECT_EQ(p.eval(e, none, snsGetTopicAttributes, *arn, principal),
+              Effect::Deny) << topic_arn;
+  }
+
+  const auto other_topic = parse_topic_arn("arn:aws:sns:zonegroup:account:other",
+                                           "zonegroup");
+  ASSERT_TRUE(other_topic);
+  EXPECT_EQ(p.eval(e, none, snsGetTopicAttributes, *other_topic, principal),
+            Effect::Allow);
+  const auto other_account = parse_topic_arn("arn:aws:sns:zonegroup:other:topic",
+                                             "zonegroup");
+  ASSERT_TRUE(other_account);
+  EXPECT_EQ(p.eval(e, none, snsGetTopicAttributes, *other_account, principal),
+            Effect::Allow);
+
+  const auto tenant_topic = parse_topic_arn("arn:aws:sns:other::topic", "zonegroup");
+  ASSERT_TRUE(tenant_topic);
+  EXPECT_EQ(make_topic_arn("zonegroup", "", "topic"), *tenant_topic);
+
+  EXPECT_FALSE(parse_topic_arn("", "zonegroup"));
+  EXPECT_FALSE(parse_topic_arn("topic", "zonegroup"));
+  EXPECT_FALSE(parse_topic_arn("arn:aws:sns:zonegroup:account:", "zonegroup"));
+  EXPECT_FALSE(parse_topic_arn("arn:example:sns:zonegroup:account:topic", "zonegroup"));
+}
+
+TEST_F(PolicyTest, EvalResourceArns) {
+  const ARN bucket(Partition::aws, Service::s3, "", "", "bucket");
+  const ARN other(Partition::aws, Service::s3, "", "", "other");
+  Environment e;
+
+  const auto eval = [&] (const std::string& element, auto resource) {
+    const std::string text = R"({
+      "Version": "2012-10-17",
+      "Statement": [{"Effect": "Allow", "Action": "s3:ListBucket", ")" +
+      element + R"(": "arn:aws:s3:::bucket"}]
+    })";
+    const auto p = Policy(cct.get(), nullptr, text, true);
+    boost::optional<Principal> principal;
+    return p.eval(e, none, s3ListBucket, resource, principal);
+  };
+  using One = boost::optional<const ARN&>;
+  using Set = std::span<const ARN>;
+
+  // a set of one ARN, or of none, is the same as that ARN or no resource
+  EXPECT_EQ(Effect::Allow, eval("Resource", One(bucket)));
+  EXPECT_EQ(Effect::Allow, eval("Resource", Set(&bucket, 1)));
+  EXPECT_EQ(Effect::Pass, eval("Resource", One(other)));
+  EXPECT_EQ(Effect::Pass, eval("Resource", Set(&other, 1)));
+  EXPECT_EQ(Effect::Pass, eval("Resource", One()));
+  EXPECT_EQ(Effect::Pass, eval("Resource", Set()));
+
+  EXPECT_EQ(Effect::Pass, eval("NotResource", One(bucket)));
+  EXPECT_EQ(Effect::Pass, eval("NotResource", Set(&bucket, 1)));
+  EXPECT_EQ(Effect::Allow, eval("NotResource", One(other)));
+  EXPECT_EQ(Effect::Allow, eval("NotResource", Set(&other, 1)));
+  EXPECT_EQ(Effect::Pass, eval("NotResource", One()));
+  EXPECT_EQ(Effect::Pass, eval("NotResource", Set()));
+
+  // Resource and NotResource match a set if they match any ARN of it
+  for (const auto& arns : {std::vector<ARN>{bucket, other},
+                           std::vector<ARN>{other, bucket}}) {
+    EXPECT_EQ(Effect::Allow, eval("Resource", Set(arns)));
+    EXPECT_EQ(Effect::Pass, eval("NotResource", Set(arns)));
+  }
+}
+
+TEST_F(PolicyTest, TopicArnsOfEveryZonegroup) {
+  std::optional<RGWPeriod> period{std::in_place};
+  period->period_map.zonegroups.emplace("id1", RGWZoneGroup{"id1", "zonegroup1"});
+  period->period_map.zonegroups.emplace("id2", RGWZoneGroup{"id2", "zonegroup2"});
+  const auto zonegroups = get_zonegroup_names(period, "zonegroup2");
+  EXPECT_EQ((std::vector<std::string>{"zonegroup2", "zonegroup1"}), zonegroups);
+  EXPECT_EQ((std::vector<std::string>{"zonegroup2"}),
+            get_zonegroup_names(std::nullopt, "zonegroup2"));
+
+  // a topic reached in zonegroup2, created in either
+  const auto arn = make_topic_arn("zonegroup2", "account", "topic");
+  const auto arns = get_topic_arns(arn, zonegroups);
+  ASSERT_EQ(2u, arns.size());
+  EXPECT_EQ(arn, arns[0]);
+  EXPECT_EQ(make_topic_arn("zonegroup1", "account", "topic"), arns[1]);
+}
+
+// an account user that every policy principal matches
+class AccountIdentity : public Identity {
+  const rgw_owner owner;
+  const std::optional<RGWAccountInfo> account{std::in_place};
+  const std::string tenant;
+ public:
+  explicit AccountIdentity(const rgw_owner& owner) : owner(owner) {}
+
+  ACLOwner get_aclowner() const override { return {owner, ""}; }
+  uint32_t get_perms_from_aclspec(const DoutPrefixProvider*,
+                                  const aclspec_t&) const override {
+    return RGW_PERM_NONE;
+  }
+  bool is_admin() const override { return false; }
+  bool is_owner_of(const rgw_owner& o) const override { return o == owner; }
+  bool is_root() const override { return false; }
+  uint32_t get_perm_mask() const override { return RGW_PERM_FULL_CONTROL; }
+  void to_str(std::ostream& out) const override { out << "AccountIdentity"; }
+  bool is_identity(const Principal&) const override { return true; }
+  uint32_t get_identity_type() const override { return TYPE_RGW; }
+  std::optional<ARN> get_caller_identity() const override { return std::nullopt; }
+  std::string get_acct_name() const override { return {}; }
+  std::string get_subuser() const override { return {}; }
+  const std::string& get_tenant() const override { return tenant; }
+  const std::optional<RGWAccountInfo>& get_account() const override {
+    return account;
+  }
+};
+
+// evaluates policies against a topic as the topic operations do
+class TopicPolicyTest : public PolicyTest {
+ protected:
+  const rgw_owner account = rgw_account_id{"account"};
+  const rgw_owner other_account = rgw_account_id{"other"};
+  RGWProcessEnv penv;
+  RGWEnv rgw_env;
+  req_state s{cct.get(), penv, &rgw_env, 0};
+
+  // the topic's ARNs, as a request to a gateway in the first zonegroup has them
+  static std::vector<ARN> topic_arns(const std::vector<std::string>& zonegroups) {
+    return get_topic_arns(make_topic_arn(zonegroups.front(), "account", "topic"),
+                          zonegroups);
+  }
+
+  static std::string topic_in(const std::string& region) {
+    return "arn:aws:sns:" + region + ":account:topic";
+  }
+
+  static std::string statement(const std::string& effect,
+                               const std::string& element,
+                               const std::string& resource) {
+    return R"({"Effect": ")" + effect + R"(", "Principal": {"AWS": "*"}, )"
+        R"("Action": "sns:*", ")" + element + R"(": ")" + resource + R"("})";
+  }
+
+  Policy parse(const std::string& statements) const {
+    return Policy(cct.get(), nullptr, R"({"Version": "2012-10-17", "Statement": [)" +
+                  statements + "]}", true);
+  }
+
+  void set_policies(const std::string& identity, const std::string& session) {
+    s.auth.identity = std::make_unique<AccountIdentity>(account);
+    s.iam_identity_policies.clear();
+    if (!identity.empty()) {
+      s.iam_identity_policies.push_back(parse(identity));
+    }
+    s.session_policies.clear();
+    if (!session.empty()) {
+      s.session_policies.push_back(parse(session));
+    }
+  }
+
+  // each argument is a policy's list of statements, or empty for no policy
+  bool allowed(const std::vector<ARN>& arns, const rgw_owner& topic_owner,
+               const std::string& identity, const std::string& topic,
+               const std::string& session = "") {
+    set_policies(identity, session);
+    boost::optional<Policy> topic_policy;
+    if (!topic.empty()) {
+      topic_policy = parse(topic);
+    }
+    return verify_topic_permission(&s, &s, topic_owner, arns, topic_policy,
+                                   snsGetTopicAttributes);
+  }
+
+  // the same answer is expected from an identity policy and a topic policy
+  void expect_allowed(bool result, const std::vector<ARN>& arns,
+                      const std::string& statements) {
+    EXPECT_EQ(result, allowed(arns, account, statements, "")) << statements;
+    EXPECT_EQ(result, allowed(arns, account, "", statements)) << statements;
+  }
+
+  // whether a statement with this element applies to the topic, as an Allow
+  // and as a Deny
+  void expect_applies(bool applies, const std::vector<ARN>& arns,
+                      const std::string& element, const std::string& resource) {
+    expect_allowed(applies, arns, statement("Allow", element, resource));
+    expect_allowed(!applies, arns, statement("Allow", "Resource", "*") + ", " +
+                   statement("Deny", element, resource));
+  }
+};
+
+TEST_F(TopicPolicyTest, ResourceInEveryZonegroup) {
+  for (const auto& arns : {topic_arns({"zonegroup1", "zonegroup2"}),
+                           topic_arns({"zonegroup2", "zonegroup1"})}) {
+    ASSERT_EQ(2u, arns.size());
+    // a statement that names the topic in any zonegroup applies
+    for (const std::string region : {"zonegroup1", "zonegroup2", "zonegroup*", "*"}) {
+      expect_applies(true, arns, "Resource", topic_in(region));
+    }
+    // an ARN that no zonegroup gives the topic names nothing
+    for (const std::string resource : {"arn:aws:sns:other:account:*",
+                                       "arn:aws-cn:s3:*:account:*",
+                                       "arn:aws:sns:zonegroup1:other:*",
+                                       "arn:aws:sns:*:account:other"}) {
+      expect_applies(false, arns, "Resource", resource);
+    }
+  }
+}
+
+TEST_F(TopicPolicyTest, NotResourceInEveryZonegroup) {
+  for (const auto& arns : {topic_arns({"zonegroup1", "zonegroup2"}),
+                           topic_arns({"zonegroup2", "zonegroup1"})}) {
+    ASSERT_EQ(2u, arns.size());
+    // a statement that excludes the topic in any zonegroup does not apply
+    for (const std::string region : {"zonegroup1", "zonegroup2", "zonegroup*", "*"}) {
+      expect_applies(false, arns, "NotResource", topic_in(region));
+    }
+    // one that excludes something else does
+    for (const std::string resource : {"arn:aws:sns:other:account:*",
+                                       "arn:aws-cn:s3:*:account:*",
+                                       "arn:aws:sns:zonegroup1:other:*",
+                                       "arn:aws:sns:*:account:other"}) {
+      expect_applies(true, arns, "NotResource", resource);
+    }
+  }
+}
+
+TEST_F(TopicPolicyTest, OneZonegroup) {
+  const auto arns = topic_arns({"zonegroup1"});
+  ASSERT_EQ(1u, arns.size());
+  expect_applies(true, arns, "Resource", topic_in("zonegroup1"));
+  expect_applies(false, arns, "Resource", topic_in("zonegroup2"));
+  expect_applies(false, arns, "NotResource", topic_in("zonegroup1"));
+  expect_applies(true, arns, "NotResource", topic_in("zonegroup2"));
+}
+
+TEST_F(TopicPolicyTest, TwoPoliciesInEveryZonegroup) {
+  const auto arns = topic_arns({"zonegroup1", "zonegroup2"});
+  const auto allow1 = statement("Allow", "Resource", topic_in("zonegroup1"));
+  const auto allow2 = statement("Allow", "Resource", topic_in("zonegroup2"));
+  const auto allow_other = statement("Allow", "Resource",
+                                     "arn:aws:sns:*:account:other");
+
+  // a request from another account needs an Allow from the identity policy and
+  // from the topic policy. each may name the topic in its own zonegroup
+  EXPECT_TRUE(allowed(arns, other_account, allow1, allow1));
+  EXPECT_TRUE(allowed(arns, other_account, allow1, allow2));
+  EXPECT_TRUE(allowed(arns, other_account, allow2, allow1));
+  EXPECT_FALSE(allowed(arns, other_account, allow1, ""));
+  EXPECT_FALSE(allowed(arns, other_account, "", allow2));
+  EXPECT_FALSE(allowed(arns, other_account, allow1, allow_other));
+  EXPECT_FALSE(allowed(arns, other_account, allow_other, allow2));
+
+  // so does a session policy, with the identity policy
+  EXPECT_TRUE(allowed(arns, account, allow1, "", allow1));
+  EXPECT_TRUE(allowed(arns, account, allow1, "", allow2));
+  EXPECT_TRUE(allowed(arns, account, allow2, "", allow1));
+  EXPECT_FALSE(allowed(arns, account, allow1, "", allow_other));
+  EXPECT_FALSE(allowed(arns, account, allow_other, "", allow2));
+}
+
+TEST_F(TopicPolicyTest, NewTopicInEveryZonegroup) {
+  // CreateTopic and DeleteTopic of a topic that does not exist evaluate the
+  // identity policies only
+  const auto arns = topic_arns({"zonegroup2", "zonegroup1"});
+  const auto create = [&] (const std::string& statements) {
+    set_policies(statements, "");
+    return verify_user_permission(&s, &s, arns, rgw::IAM::snsCreateTopic, true);
+  };
+  const auto allow_all = statement("Allow", "Resource", "*") + ", ";
+  for (const std::string region : {"zonegroup1", "zonegroup2"}) {
+    const auto topic = topic_in(region);
+    EXPECT_TRUE(create(statement("Allow", "Resource", topic))) << region;
+    EXPECT_FALSE(create(allow_all + statement("Deny", "Resource", topic))) << region;
+    EXPECT_FALSE(create(statement("Allow", "NotResource", topic))) << region;
+    EXPECT_TRUE(create(allow_all + statement("Deny", "NotResource", topic))) << region;
+  }
+  EXPECT_FALSE(create(statement("Allow", "Resource", topic_in("other"))));
 }
 
 Action_t set_range_bits(std::uint64_t start, std::uint64_t end)

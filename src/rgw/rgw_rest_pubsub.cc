@@ -109,15 +109,16 @@ bool validate_topic_name(const std::string& name, std::string& message)
   return true;
 }
 
-auto validate_topic_arn(const std::string& str, std::string& message)
+auto validate_topic_arn(rgw::sal::Driver* driver, const std::string& str,
+                        std::string& message)
   -> boost::optional<rgw::ARN>
 {
   if (str.empty()) {
     message = "Missing required element TopicArn";
     return boost::none;
   }
-  auto arn = rgw::ARN::parse(str);
-  if (!arn || arn->resource.empty()) {
+  auto arn = parse_topic_arn(str, driver->get_zone()->get_zonegroup().get_name());
+  if (!arn) {
     message = "Invalid value for TopicArn";
     return boost::none;
   }
@@ -166,12 +167,13 @@ auto get_policy_from_text(req_state* const s, const std::string& policy_text)
 using rgw::IAM::Effect;
 
 bool verify_topic_permission(const DoutPrefixProvider* dpp, req_state* s,
-                             const rgw_owner& owner, const rgw::ARN& arn,
+                             const rgw_owner& owner,
+                             const std::vector<rgw::ARN>& arns,
                              const boost::optional<rgw::IAM::Policy>& policy,
                              uint64_t op)
 {
   const auto effect = evaluate_resource_permission(
-      dpp, s->env, *s->auth.identity, op, arn, arn, owner, policy,
+      dpp, s->env, *s->auth.identity, op, arns, arns, owner, policy,
       s->iam_identity_policies, s->session_policies);
   if (effect == Effect::Deny) {
     return false;
@@ -217,6 +219,15 @@ bool verify_topic_permission(const DoutPrefixProvider* dpp, req_state* s,
   return false;
 }
 
+// the ARNs that a policy statement may name the topic by in this realm
+static std::vector<rgw::ARN> get_topic_arns(const req_state* s,
+                                            const rgw::ARN& arn)
+{
+  const auto& site = *s->penv.site;
+  return get_topic_arns(arn, get_zonegroup_names(
+      site.get_period(), site.get_zonegroup().get_name()));
+}
+
 // parse topic policy if present and evaluate permissions
 bool verify_topic_permission(const DoutPrefixProvider* dpp, req_state* s,
                              const rgw_pubsub_topic& topic,
@@ -230,7 +241,8 @@ bool verify_topic_permission(const DoutPrefixProvider* dpp, req_state* s,
     }
   }
 
-  return verify_topic_permission(dpp, s, topic.owner, arn, policy, op);
+  return verify_topic_permission(dpp, s, topic.owner, get_topic_arns(s, arn),
+                                 policy, op);
 }
 
 bool should_forward_request_to_master(req_state* s, rgw::sal::Driver* driver) {
@@ -305,9 +317,8 @@ class RGWPSCreateTopicOp : public RGWOp {
     // dest object only stores endpoint info
     dest.arn_topic = topic_name;
     // the topic ARN will be sent in the reply
-    topic_arn = rgw::ARN{rgw::Partition::aws, rgw::Service::sns,
-        driver->get_zone()->get_zonegroup().get_name(),
-        get_account_or_tenant(s->owner.id), topic_name};
+    topic_arn = make_topic_arn(driver->get_zone()->get_zonegroup().get_name(),
+                               get_account_or_tenant(s->owner.id), topic_name);
     return 0;
   }
 
@@ -360,7 +371,7 @@ class RGWPSCreateTopicOp : public RGWOp {
       // if no topic policy exists, just check identity policies for denies
       // account users require an Allow, non-account users just check for Deny
       const bool mandatory_policy{s->auth.identity->get_account()};
-      if (!verify_user_permission(this, s, topic_arn,
+      if (!verify_user_permission(this, s, get_topic_arns(s, topic_arn),
                                   rgw::IAM::snsCreateTopic,
                                   mandatory_policy)) {
         return -ERR_AUTHORIZATION;
@@ -548,10 +559,16 @@ void RGWPSListTopicsOp::execute(optional_yield y) {
   if (s->auth.identity->get_account()) {
     return;
   }
+  const std::string& zonegroup = driver->get_zone()->get_zonegroup().get_name();
+  const std::string& account = get_account_or_tenant(s->owner.id);
   for (auto it = result.topics.cbegin(); it != result.topics.cend();) {
-    const auto arn = rgw::ARN::parse(it->second.arn);
-    if (!arn || !verify_topic_permission(this, s, it->second, *arn,
-                                         rgw::IAM::snsGetTopicAttributes)) {
+    // a v1 notification's topic delivers to, and is authorized as, the topic
+    // named by dest.arn_topic
+    const auto& dest = it->second.dest;
+    const auto arn = make_topic_arn(zonegroup, account,
+        dest.arn_topic.empty() ? it->second.name : dest.arn_topic);
+    if (!verify_topic_permission(this, s, it->second, arn,
+                                 rgw::IAM::snsGetTopicAttributes)) {
       result.topics.erase(it++);
     } else {
       ++it;
@@ -569,7 +586,7 @@ class RGWPSGetTopicOp : public RGWOp {
   rgw_pubsub_topic result;
   
   int get_params() {
-    auto arn = validate_topic_arn(s->info.args.get("TopicArn"), s->err.message);
+    auto arn = validate_topic_arn(driver, s->info.args.get("TopicArn"), s->err.message);
     if (!arn) {
       return -EINVAL;
     }
@@ -655,7 +672,7 @@ class RGWPSGetTopicAttributesOp : public RGWOp {
   rgw_pubsub_topic result;
   
   int get_params() {
-    auto arn = validate_topic_arn(s->info.args.get("TopicArn"), s->err.message);
+    auto arn = validate_topic_arn(driver, s->info.args.get("TopicArn"), s->err.message);
     if (!arn) {
       return -EINVAL;
     }
@@ -747,7 +764,7 @@ class RGWPSSetTopicAttributesOp : public RGWOp {
   std::string attribute_name;
 
   int get_params() {
-    auto arn = validate_topic_arn(s->info.args.get("TopicArn"), s->err.message);
+    auto arn = validate_topic_arn(driver, s->info.args.get("TopicArn"), s->err.message);
     if (!arn) {
       return -EINVAL;
     }
@@ -964,7 +981,7 @@ class RGWPSDeleteTopicOp : public RGWOp {
   std::optional<rgw_pubsub_topic> topic;
   
   int get_params() {
-    auto arn = validate_topic_arn(s->info.args.get("TopicArn"), s->err.message);
+    auto arn = validate_topic_arn(driver, s->info.args.get("TopicArn"), s->err.message);
     if (!arn) {
       return -EINVAL;
     }
@@ -1010,7 +1027,7 @@ class RGWPSDeleteTopicOp : public RGWOp {
       // if no topic policy exists, just check identity policies
       // account users require an Allow, non-account users just check for Deny
       const bool mandatory_policy = !!s->auth.identity->get_account();
-      if (!verify_user_permission(this, s, topic_arn,
+      if (!verify_user_permission(this, s, get_topic_arns(s, topic_arn),
                                   rgw::IAM::snsDeleteTopic,
                                   mandatory_policy)) {
         return -ERR_AUTHORIZATION;
@@ -1258,8 +1275,9 @@ int RGWPSCreateNotifOp::init_processing(optional_yield y)
       return -EINVAL;
     }
 
-    const auto arn = rgw::ARN::parse(c.topic_arn);
-    if (!arn || arn->resource.empty()) {
+    const auto arn = parse_topic_arn(c.topic_arn,
+        driver->get_zone()->get_zonegroup().get_name());
+    if (!arn) {
       s->err.message = "Invalid Topic ARN";
       return -EINVAL;
     }
@@ -1338,7 +1356,8 @@ void RGWPSCreateNotifOp::execute(optional_yield y) {
   for (const auto& c : configurations.list) {
     const auto& notif_name = c.id;
 
-    const auto arn = rgw::ARN::parse(c.topic_arn);
+    const auto arn = parse_topic_arn(c.topic_arn,
+        driver->get_zone()->get_zonegroup().get_name());
     if (!arn) { // already validated above
       continue;
     }
@@ -1406,7 +1425,8 @@ void RGWPSCreateNotifOp::execute_v2(optional_yield y) {
     for (const auto &c : configurations.list) {
       const auto &notif_name = c.id;
 
-      const auto arn = rgw::ARN::parse(c.topic_arn);
+      const auto arn = parse_topic_arn(c.topic_arn,
+          driver->get_zone()->get_zonegroup().get_name());
       if (!arn) { // already validated above
         continue;
       }

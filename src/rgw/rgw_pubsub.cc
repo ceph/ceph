@@ -59,6 +59,50 @@ void parse_topic_metadata_key(const std::string& key,
   } 
 }
 
+rgw::ARN make_topic_arn(const std::string& zonegroup,
+                        const std::string& account,
+                        const std::string& topic_name)
+{
+  return rgw::ARN{rgw::Partition::aws, rgw::Service::sns, zonegroup, account,
+                  topic_name};
+}
+
+boost::optional<rgw::ARN> parse_topic_arn(const std::string& topic_arn,
+                                          const std::string& zonegroup)
+{
+  const auto arn = rgw::ARN::parse(topic_arn);
+  if (!arn || arn->resource.empty()) {
+    return boost::none;
+  }
+  return make_topic_arn(zonegroup, arn->account, arn->resource);
+}
+
+std::vector<std::string> get_zonegroup_names(
+    const std::optional<RGWPeriod>& period, const std::string& local_zonegroup)
+{
+  std::vector<std::string> names{local_zonegroup};
+  if (period) {
+    for (const auto& [id, zonegroup] : period->period_map.zonegroups) {
+      if (zonegroup.get_name() != local_zonegroup) {
+        names.push_back(zonegroup.get_name());
+      }
+    }
+  }
+  return names;
+}
+
+std::vector<rgw::ARN> get_topic_arns(const rgw::ARN& arn,
+                                     const std::vector<std::string>& zonegroups)
+{
+  std::vector<rgw::ARN> arns{arn};
+  for (const auto& zonegroup : zonegroups) {
+    if (zonegroup != arn.region) {
+      arns.push_back(make_topic_arn(zonegroup, arn.account, arn.resource));
+    }
+  }
+  return arns;
+}
+
 void set_event_id(std::string& id, const std::string& hash, const utime_t& ts) {
   char buf[64];
   const auto len = snprintf(buf, sizeof(buf), "%010ld.%06ld.%s", (long)ts.sec(), (long)ts.usec(), hash.c_str());

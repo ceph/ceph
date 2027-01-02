@@ -4,6 +4,7 @@
 #pragma once
 
 #include "common/versioned_variant.h"
+#include "rgw_arn.h"
 #include "rgw_sal_fwd.h"
 #include "rgw_zone.h"
 #include "rgw_notify_event_type.h"
@@ -690,3 +691,26 @@ std::string get_topic_metadata_key(const rgw_pubsub_topic& topic);
 void parse_topic_metadata_key(const std::string& key,
                               std::string& tenant_name,
                               std::string& topic_name);
+
+// the ARN that CreateTopic gives a topic
+rgw::ARN make_topic_arn(const std::string& zonegroup,
+                        const std::string& account,
+                        const std::string& topic_name);
+
+// the ARN that CreateTopic gives the topic that a TopicArn names in this
+// zonegroup. a topic is looked up by the account and resource of the TopicArn
+// alone, so its partition, service and region select nothing and are replaced
+boost::optional<rgw::ARN> parse_topic_arn(const std::string& topic_arn,
+                                          const std::string& zonegroup);
+
+// the names of the zonegroups of the realm, the local one first, or the local
+// zonegroup's name alone outside a realm
+std::vector<std::string> get_zonegroup_names(
+    const std::optional<RGWPeriod>& period, const std::string& local_zonegroup);
+
+// the ARNs that a policy statement may name a topic by: the given ARN, which
+// CreateTopic gives the topic in this zonegroup, and the ARN it gives the
+// topic in each of the other zonegroups, since topics are shared by the realm.
+// no ARN a request spells or a topic's metadata stores is among them
+std::vector<rgw::ARN> get_topic_arns(const rgw::ARN& arn,
+                                     const std::vector<std::string>& zonegroups);

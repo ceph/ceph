@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <iterator>
 #include <ranges>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 
@@ -1868,6 +1869,13 @@ bool verify_user_permission(const DoutPrefixProvider* dpp,
                             const rgw::ARN& res,
                             const uint64_t op,
                             bool mandatory_policy=true);
+// the same for a resource that has several ARNs. a policy statement matches
+// the resource if it matches any of them. res must not be empty
+bool verify_user_permission(const DoutPrefixProvider* dpp,
+                            req_state * const s,
+                            std::span<const rgw::ARN> res,
+                            const uint64_t op,
+                            bool mandatory_policy=true);
 bool verify_user_permission_no_policy(const DoutPrefixProvider* dpp,
                                       req_state * const s,
                                       int perm);
@@ -1880,6 +1888,19 @@ rgw::IAM::Effect evaluate_resource_permission(
     uint64_t op,
     const rgw::ARN& identity_arn,
     boost::optional<const rgw::ARN&> resource_arn,
+    const rgw_owner& resource_owner,
+    const boost::optional<rgw::IAM::Policy>& resource_policy,
+    const std::vector<rgw::IAM::Policy>& identity_policies,
+    const std::vector<rgw::IAM::Policy>& session_policies);
+// the same for a resource that has several ARNs. a policy statement matches
+// the resource if it matches any of them. identity_arns must not be empty
+rgw::IAM::Effect evaluate_resource_permission(
+    const DoutPrefixProvider* dpp,
+    const rgw::IAM::Environment& env,
+    const rgw::auth::Identity& identity,
+    uint64_t op,
+    std::span<const rgw::ARN> identity_arns,
+    std::span<const rgw::ARN> resource_arns,
     const rgw_owner& resource_owner,
     const boost::optional<rgw::IAM::Policy>& resource_policy,
     const std::vector<rgw::IAM::Policy>& identity_policies,

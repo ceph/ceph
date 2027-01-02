@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -739,10 +740,13 @@ struct Statement {
 
   std::vector<Condition> conditions;
 
+  // resources holds every ARN of the one resource that the request names.
+  // Resource and NotResource each match the resource if they match any of
+  // them. it is empty if no resource is specified
   Effect eval(const Environment& e,
               boost::optional<const rgw::auth::Identity&> ida,
               std::uint64_t action,
-              boost::optional<const ARN&> resource,
+              std::span<const ARN> resources,
               const LogOut& eval_log,
               boost::optional<rgw::auth::Principal>& principal) const;
 
@@ -818,6 +822,24 @@ struct Policy {
       return eval(e, ida, action, resource, dpp, principal);
   }
 
+  // evaluate a resource that has several ARNs, see Statement::eval()
+  Effect eval(const Environment& e,
+              boost::optional<const rgw::auth::Identity&> ida,
+              std::uint64_t action,
+              std::span<const ARN> resources,
+              boost::optional<rgw::auth::Principal>& principal) const {
+    return eval(e, ida, action, resources, {}, principal);
+  }
+
+  Effect eval(const DoutPrefixProvider* dpp,
+              const Environment& e,
+              boost::optional<const rgw::auth::Identity&> ida,
+              std::uint64_t action,
+              std::span<const ARN> resources,
+              boost::optional<rgw::auth::Principal>& principal) const {
+    return eval(e, ida, action, resources, dpp, principal);
+  }
+
   Effect eval_principal(
       const Environment& e,
       boost::optional<const rgw::auth::Identity&> ida,
@@ -861,6 +883,13 @@ struct Policy {
   }
 
 private:
+
+  Effect eval(const Environment& e,
+              boost::optional<const rgw::auth::Identity&> ida,
+              std::uint64_t action,
+              std::span<const ARN> resources,
+              const LogOut& eval_log,
+              boost::optional<rgw::auth::Principal>& principal) const;
 
   Effect eval(const Environment& e,
               boost::optional<const rgw::auth::Identity&> ida,

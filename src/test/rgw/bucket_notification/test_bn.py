@@ -4925,6 +4925,233 @@ def test_topic_permissions_cross_tenant():
     topic_permissions(another_tenant="boom")
 
 
+def topic_arn_with(arn, partition=None, service=None, region=None):
+    """the same topic's ARN with other partition, service or region fields"""
+    fields = arn.split(':', 5)
+    if partition:
+        fields[1] = partition
+    if service:
+        fields[2] = service
+    if region:
+        fields[3] = region
+    return ':'.join(fields)
+
+
+def expect_client_error(code, func, **kwargs):
+    try:
+        func(**kwargs)
+        assert False, f"'{code}' error is expected"
+    except ClientError as err:
+        if 'Error' in err.response:
+            assert err.response['Error']['Code'] == code
+        else:
+            assert err.response['Code'] == code
+
+
+@pytest.mark.basic_test
+def test_topic_policy_with_other_arn_fields():
+    """ a topic policy statement applies to the topic whatever partition,
+    service or region the TopicArn of a request spells """
+    conn1 = connection()
+    conn2, arn2 = another_user()
+    zonegroup = get_config_zonegroup()
+    bucket_name = gen_bucket_name()
+    topic_name = bucket_name + TOPIC_SUFFIX
+    actions = ["sns:Publish", "sns:SetTopicAttributes", "sns:GetTopicAttributes", "sns:DeleteTopic"]
+    topic_policy = json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "AllowEveryone",
+                "Effect": "Allow",
+                "Principal": {"AWS": "*"},
+                "Action": actions,
+                "Resource": "*"
+            },
+            {
+                "Sid": "DenyUser",
+                "Effect": "Deny",
+                "Principal": {"AWS": arn2},
+                "Action": actions,
+                "Resource": f"arn:aws:sns:{zonegroup}::{topic_name}"
+            }
+        ]
+    })
+    endpoint_address = 'amqp://127.0.0.1:7001'
+    endpoint_args = 'push-endpoint='+endpoint_address+'&amqp-exchange=amqp.direct&amqp-ack-level=none'
+    topic_conf = PSTopicS3(conn1, topic_name, zonegroup, endpoint_args=endpoint_args, policy_text=topic_policy)
+    topic_arn = topic_conf.set_config()
+    topic_conf2 = PSTopicS3(conn2, topic_name, zonegroup, endpoint_args=endpoint_args)
+    _ = conn2.create_bucket(bucket_name)
+    notification_name = bucket_name + NOTIFICATION_SUFFIX
+
+    try:
+        for other_arn in (topic_arn,
+                          topic_arn_with(topic_arn, partition='aws-cn'),
+                          topic_arn_with(topic_arn, service='s3'),
+                          topic_arn_with(topic_arn, region='other'),
+                          topic_arn_with(topic_arn, partition='aws-cn', service='s3', region='other')):
+            _, status = topic_conf2.get_config(topic_arn=other_arn)
+            assert status == 403
+            expect_client_error('AuthorizationError', topic_conf2.set_attributes,
+                                attribute_name="persistent", attribute_val="false",
+                                topic_arn=other_arn)
+            topic_conf_list = [{'Id': notification_name, 'TopicArn': other_arn,
+                                'Events': []}]
+            s3_notification_conf2 = PSNotificationS3(conn2, bucket_name, topic_conf_list)
+            expect_client_error('AccessDenied', s3_notification_conf2.set_config)
+            expect_client_error('AuthorizationError', topic_conf2.del_config,
+                                topic_arn=other_arn)
+
+        # the topic keeps its ARN
+        _, status = topic_conf.get_config()
+        assert status == 200
+        response = topic_conf.client.get_topic_attributes(TopicArn=topic_arn)
+        assert response['Attributes']['TopicArn'] == topic_arn
+    finally:
+        topic_conf.del_config()
+        conn2.delete_bucket(bucket_name)
+
+
+def store_topic_arn(topic_arn, stored_arn):
+    """ store a topic with another ARN, as one written by a gateway that stored
+    the TopicArn of a SetTopicAttributes request """
+    fields = topic_arn.split(':')
+    key = f'topic:{fields[4]}:{fields[5]}'
+    result = admin(['metadata', 'get', key], get_config_cluster())
+    assert result[1] == 0
+    metadata = json.loads(result[0])
+    metadata['data']['arn'] = stored_arn
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as f:
+        json.dump(metadata, f)
+        f.flush()
+        _, rc = admin(['metadata', 'put', key, '--infile', f.name], get_config_cluster())
+        assert rc == 0
+
+
+@pytest.mark.basic_test
+def test_topic_policy_with_stored_arn_of_another_spelling():
+    """ a topic stored with an ARN that no zonegroup gives it: a topic policy
+    statement written for that ARN does not apply, and the topic's next
+    SetTopicAttributes stores its own ARN """
+    conn1 = connection()
+    conn2, arn2 = another_user()
+    zonegroup = get_config_zonegroup()
+    bucket_name = gen_bucket_name()
+    topic_name = bucket_name + TOPIC_SUFFIX
+    endpoint_address = 'amqp://127.0.0.1:7001'
+    endpoint_args = 'push-endpoint='+endpoint_address+'&amqp-exchange=amqp.direct&amqp-ack-level=none'
+    topic_conf = PSTopicS3(conn1, topic_name, zonegroup, endpoint_args=endpoint_args)
+    topic_arn = topic_conf.set_config()
+    stored_arn = topic_arn_with(topic_arn, partition='aws-cn', service='s3', region='other')
+
+    actions = ["sns:Publish", "sns:SetTopicAttributes", "sns:GetTopicAttributes", "sns:DeleteTopic"]
+    topic_policy = json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "AllowUser",
+                "Effect": "Allow",
+                "Principal": {"AWS": arn2},
+                "Action": actions,
+                "Resource": stored_arn
+            }
+        ]
+    })
+    topic_conf = PSTopicS3(conn1, topic_name, zonegroup, endpoint_args=endpoint_args, policy_text=topic_policy)
+    topic_conf.set_config()
+    store_topic_arn(topic_arn, stored_arn)
+    response = topic_conf.client.get_topic_attributes(TopicArn=topic_arn)
+    assert response['Attributes']['TopicArn'] == stored_arn
+
+    topic_conf2 = PSTopicS3(conn2, topic_name, zonegroup, endpoint_args=endpoint_args)
+    _ = conn2.create_bucket(bucket_name)
+    notification_name = bucket_name + NOTIFICATION_SUFFIX
+    try:
+        for arn in (topic_arn, stored_arn):
+            _, status = topic_conf2.get_config(topic_arn=arn)
+            assert status == 403
+            expect_client_error('AuthorizationError', topic_conf2.set_attributes,
+                                attribute_name="persistent", attribute_val="false",
+                                topic_arn=arn)
+            topic_conf_list = [{'Id': notification_name, 'TopicArn': arn,
+                                'Events': []}]
+            s3_notification_conf2 = PSNotificationS3(conn2, bucket_name, topic_conf_list)
+            expect_client_error('AccessDenied', s3_notification_conf2.set_config)
+            expect_client_error('AuthorizationError', topic_conf2.del_config,
+                                topic_arn=arn)
+
+        # the owner's next SetTopicAttributes stores the topic's own ARN
+        topic_conf.set_attributes(attribute_name="OpaqueData", attribute_val="data",
+                                  topic_arn=stored_arn)
+        response = topic_conf.client.get_topic_attributes(TopicArn=topic_arn)
+        assert response['Attributes']['TopicArn'] == topic_arn
+    finally:
+        topic_conf.del_config()
+        conn2.delete_bucket(bucket_name)
+
+
+@pytest.mark.basic_test
+def test_list_topics_with_stored_arn_of_another_tenant():
+    """ ListTopics leaves out a topic that a topic policy denies the caller by
+    its ARN, also when the topic is stored with an ARN of another tenant """
+    conn1 = connection()
+    conn2, arn2 = another_user()
+    zonegroup = get_config_zonegroup()
+    bucket_name = gen_bucket_name()
+    topic_name = bucket_name + TOPIC_SUFFIX
+    endpoint_address = 'amqp://127.0.0.1:7001'
+    endpoint_args = 'push-endpoint='+endpoint_address+'&amqp-exchange=amqp.direct&amqp-ack-level=none'
+    topic_conf = PSTopicS3(conn1, topic_name, zonegroup, endpoint_args=endpoint_args)
+    topic_arn = topic_conf.set_config()
+    topic_policy = json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "AllowEveryone",
+                "Effect": "Allow",
+                "Principal": {"AWS": "*"},
+                "Action": ["sns:GetTopicAttributes"],
+                "Resource": "*"
+            },
+            {
+                "Sid": "DenyUser",
+                "Effect": "Deny",
+                "Principal": {"AWS": arn2},
+                "Action": ["sns:GetTopicAttributes"],
+                "Resource": topic_arn
+            }
+        ]
+    })
+    topic_conf = PSTopicS3(conn1, topic_name, zonegroup, endpoint_args=endpoint_args, policy_text=topic_policy)
+    topic_conf.set_config()
+    topic_conf2 = PSTopicS3(conn2, topic_name, zonegroup, endpoint_args=endpoint_args)
+
+    def listed():
+        res, status = topic_conf2.get_list()
+        assert status // 100 == 2
+        result = res.get('ListTopicsResponse', {}).get('ListTopicsResult', {})
+        topics = result.get('Topics', {})
+        members = topics['member'] if topics else []
+        if isinstance(members, dict):
+            members = [members]
+        return [m.get('TopicArn') for m in members]
+
+    try:
+        assert topic_arn not in listed()
+        fields = topic_arn.split(':', 5)
+        fields[4] = 'other' if fields[4] != 'other' else 'another'
+        stored_arn = ':'.join(fields)
+        store_topic_arn(topic_arn, stored_arn)
+        response = topic_conf.client.get_topic_attributes(TopicArn=topic_arn)
+        assert response['Attributes']['TopicArn'] == stored_arn
+        assert stored_arn not in listed()
+        _, status = topic_conf2.get_config(topic_arn=topic_arn)
+        assert status == 403
+    finally:
+        topic_conf.del_config()
+
+
 @pytest.mark.basic_test
 def test_topic_no_permissions():
     """ test topic set/get/delete permissions """

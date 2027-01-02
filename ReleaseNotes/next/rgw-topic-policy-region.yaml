@@ -1,0 +1,28 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          A topic's ARN in a policy statement now matches every request for the
+          topic. Earlier, it did not match a request whose `TopicArn` had a
+          different partition, service or region.
+        - |
+          In a realm with several zonegroups, a topic's ARN in the `Resource` or
+          `NotResource` of a policy statement matches the topic whichever of the
+          zonegroups its region names. For example, a `Deny` on the topic's ARN
+          in one zonegroup applies to requests in every zonegroup.
+        - |
+          An ARN in a policy statement no longer matches a topic if its region
+          is neither a zonegroup of the realm nor a wildcard. For example, a
+          `Deny` on `arn:aws:sns:us-east-1:<account>:<topic>` has no effect in a
+          realm without a zonegroup `us-east-1`.
+    upgrade:
+      notes:
+        - |
+          Before you upgrade RGW, check the topic ARNs in your user, group,
+          role and topic policies. The partition must be `aws`, the service
+          `sns` and the region a zonegroup of the realm (see
+          `radosgw-admin zonegroup list`), or a wildcard. An ARN with other
+          values stops matching topics after the upgrade: a `Deny` on it no
+          longer applies, and a `NotResource` with it no longer excludes the
+          topic. Correct it first.
