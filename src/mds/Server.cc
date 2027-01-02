@@ -5341,7 +5341,10 @@ void Server::handle_client_readdir(const MDRequestRef& mdr)
     // better for the MDS to do the work, if we think the client will stat any of these files.
     if (dnl->is_remote() && !in) {
       in = mdcache->get_inode(dnl->get_remote_ino());
-      if (in) {
+      if (in && in->is_being_purged()) {
+	dout(10) << "skipping remote link " << *dn << " to purging " << *in << dendl;
+	continue;
+      } else if (in) {
 	dn->link_remote(dnl, in);
       } else if (dn->state_test(CDentry::STATE_BADREMOTEINO)) {
 	dout(10) << "skipping bad remote ino on " << *dn << dendl;
@@ -8159,6 +8162,10 @@ void Server::handle_client_link(const MDRequestRef& mdr)
       mdcache->find_ino_peers(ino, new C_MDS_TryFindInode(this, mdr, mdcache, ino));
       return;
     }
+    if (targeti->state_test(CInode::STATE_PURGING)) {
+      respond_to_request(mdr, -ESTALE);
+      return;
+    }
     mdr->pin(targeti);
 
     if (!(mdr->locking_state & MutationImpl::SNAP2_LOCKED)) {
@@ -9070,15 +9077,17 @@ void Server::_unlink_local(const MDRequestRef& mdr, CDentry *dn, CDentry *strayd
     mdcache->predirty_journal_parents(mdr, &le->metablob, in, straydn->get_dir(), PREDIRTY_PRIMARY|PREDIRTY_DIR, 1);
 
     pi.inode->update_backtrace();
+    // This may add to in's old_inodes, which add_primary_dentry() journals.
+    mdcache->journal_cow_dentry(mdr.get(), &le->metablob, dn);
     le->metablob.add_primary_dentry(straydn, in, true, true);
   } else {
     // remote link.  update remote inode.
     mdcache->predirty_journal_parents(mdr, &le->metablob, in, dn->get_dir(), PREDIRTY_DIR, -1);
     mdcache->predirty_journal_parents(mdr, &le->metablob, in, 0, PREDIRTY_PRIMARY);
     mdcache->journal_dirty_inode(mdr.get(), &le->metablob, in);
+    mdcache->journal_cow_dentry(mdr.get(), &le->metablob, dn);
   }
 
-  mdcache->journal_cow_dentry(mdr.get(), &le->metablob, dn);
   le->metablob.add_null_dentry(dn, true);
 
   if (in->is_dir()) {
@@ -10461,6 +10470,14 @@ void Server::_rename_prepare(const MDRequestRef& mdr,
   if (destdn->is_auth())
     mdcache->predirty_journal_parents(mdr, metablob, srci, destdn->get_dir(), flags, 1);
 
+  // Save what the snapshots need before any inode goes into the metablob:
+  // this may add to the old_inodes of srci and oldin, which
+  // add_primary_dentry() journals.
+  if (destdn->is_auth() && !destdnl->is_null())
+    mdcache->journal_cow_dentry(mdr.get(), metablob, destdn, CEPH_NOSNAP, 0, destdnl);
+  if (srcdn->is_auth())
+    mdcache->journal_cow_dentry(mdr.get(), metablob, srcdn, CEPH_NOSNAP, 0, srcdnl);
+
   // add it all to the metablob
   // target inode
   if (!linkmerge) {
@@ -10510,9 +10527,7 @@ void Server::_rename_prepare(const MDRequestRef& mdr,
   // dest
   if (srcdnl->is_remote()) {
     ceph_assert(!linkmerge);
-    if (destdn->is_auth() && !destdnl->is_null())
-      mdcache->journal_cow_dentry(mdr.get(), metablob, destdn, CEPH_NOSNAP, 0, destdnl);
-    else
+    if (!destdn->is_auth() || destdnl->is_null())
       destdn->first = mdcache->get_global_snaprealm()->get_newest_seq() + 1;
 
     if (destdn->is_auth())
@@ -10544,9 +10559,6 @@ void Server::_rename_prepare(const MDRequestRef& mdr,
       }
     }
     
-    if (destdn->is_auth() && !destdnl->is_null())
-      mdcache->journal_cow_dentry(mdr.get(), metablob, destdn, CEPH_NOSNAP, 0, destdnl);
-
     destdn->first = mdcache->get_global_snaprealm()->get_newest_seq() + 1;
     {
       auto do_corruption = inject_rename_corrupt_dentry_first;
@@ -10579,7 +10591,6 @@ void Server::_rename_prepare(const MDRequestRef& mdr,
   // src
   if (srcdn->is_auth()) {
     dout(10) << " journaling srcdn " << *srcdn << dendl;
-    mdcache->journal_cow_dentry(mdr.get(), metablob, srcdn, CEPH_NOSNAP, 0, srcdnl);
     // also journal the inode in case we need do peer rename rollback. It is Ok to add
     // both primary and NULL dentries. Because during journal replay, null dentry is
     // processed after primary dentry.
@@ -13232,7 +13243,10 @@ bool Server::build_snap_diff(
     // better for the MDS to do the work, if we think the client will stat any of these files.
     if (dnl->is_remote() && !in) {
       in = mdcache->get_inode(dnl->get_remote_ino());
-      if (in) {
+      if (in && in->is_being_purged()) {
+	dout(10) << "skipping remote link " << *dn << " to purging " << *in << dendl;
+	continue;
+      } else if (in) {
 	dout(20) << __func__ << " remote in: " << *in << dendl;
 	dn->link_remote(dnl, in);
       } else if (dn->state_test(CDentry::STATE_BADREMOTEINO)) {

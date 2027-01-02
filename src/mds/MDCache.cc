@@ -9005,7 +9005,14 @@ int MDCache::path_traverse(const MDRequestRef& mdr, MDSContextFactory& cf,
         ceph_assert(dnl->is_remote());
         // do we have it?
         in = get_inode(dnl->get_remote_ino());
-        if (in) {
+        if (in && in->is_being_purged()) {
+	  // A stale link, e.g. in a snapshot, to an inode without old versions.
+	  // Not ESTALE: callers take that for a missing base inode and retry.
+	  dout(7) << "traverse: remote link " << *dn << " to purging " << *in << dendl;
+	  if (pdnvec)
+	    pdnvec->clear();
+	  return -ENOENT;
+        } else if (in) {
 	  dout(7) << "linking in remote in " << *in << dendl;
 	  dn->link_remote(dnl, in);
 	} else {
@@ -9277,6 +9284,7 @@ void MDCache::open_remote_dirfrag(CInode *diri, frag_t approxfg, MDSContext *fin
  *
  * will return inode for primary, or link up/open up remote link's inode as necessary.
  * If it's not available right now, puts mdr on wait list and returns null.
+ * If it is being purged, replies to mdr with -ENOENT and returns null.
  */
 CInode *MDCache::get_dentry_inode(CDentry *dn, const MDRequestRef& mdr, bool projected)
 {
@@ -9293,7 +9301,11 @@ CInode *MDCache::get_dentry_inode(CDentry *dn, const MDRequestRef& mdr, bool pro
 
   ceph_assert(dnl->is_remote());
   CInode *in = get_inode(dnl->get_remote_ino());
-  if (in) {
+  if (in && in->is_being_purged()) {
+    dout(7) << "get_dentry_inode remote link " << *dn << " to purging " << *in << dendl;
+    mds->server->respond_to_request(mdr, -ENOENT);
+    return 0;
+  } else if (in) {
     dout(7) << "get_dentry_inode linking in remote in " << *in << dendl;
     dn->link_remote(dnl, in);
     return in;

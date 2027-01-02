@@ -383,6 +383,8 @@ void StrayManager::enqueue(CDentry *dn, bool trunc)
    * enqueing it twice */
   dn->state_set(CDentry::STATE_PURGING);
   in->state_set(CInode::STATE_PURGING);
+  if (trunc)
+    in->state_set(CInode::STATE_PURGINGHEAD);
 
   /* We must clear this as soon as enqueuing it, to prevent the journal
    * expiry code from seeing a dirty parent and trying to write a backtrace */
@@ -921,7 +923,7 @@ void StrayManager::_truncate_stray_logged(CDentry *dn, MutationRef& mut)
 
   mut->apply();
 
-  in->state_clear(CInode::STATE_PURGING);
+  in->state_clear(CInode::STATE_PURGING | CInode::STATE_PURGINGHEAD);
   dn->state_clear(CDentry::STATE_PURGING | CDentry::STATE_PURGINGPINNED);
   dn->put(CDentry::PIN_PURGING);
 

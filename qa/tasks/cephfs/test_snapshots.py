@@ -641,6 +641,80 @@ class TestSnapshots(CephFSTestCase):
         self.mount_a.run_shell(["rmdir", "d1/.snap/s1"])
         self.mount_a.run_shell(["rm", "-rf", "d0", "d1"])
 
+    def test_snap_versions_after_failover(self):
+        """
+        That a snapshot keeps the files and directories that are removed,
+        overwritten or renamed after it, with their attributes, when another
+        MDS takes over from the journal.
+        """
+        self.fs.set_allow_new_snaps(True)
+        # A file that had a second link keeps its old versions in its inode,
+        # like a directory does.
+        self.mount_a.run_shell_payload(dedent("""
+            set -e
+            mkdir -p d/to
+            cd d
+            for i in $(seq 8); do
+                for f in rm-empty rm-data over-empty over-data mv-data; do
+                    case $f in
+                    *-empty) : > $f.$i;;
+                    *) echo $f.$i > $f.$i;;
+                    esac
+                    ln $f.$i tmp
+                    rm tmp
+                done
+                mkdir -m 751 rm-dir.$i mv-dir.$i
+                echo new > new-empty.$i
+                echo new > new-data.$i
+            done
+            sync
+            mkdir .snap/s1
+        """))
+
+        def snap_state():
+            # mount again, so that the client has nothing of it in its cache
+            self.mount_a.umount_wait()
+            self.mount_a.mount_wait()
+            return self.mount_a.run_shell_payload(dedent("""
+                cd d/.snap/s1
+                for f in *.[1-8]; do
+                    stat -c "%n %F %a %h" $f || true
+                    if [ -f $f ]; then
+                        stat -c "%n %s" $f
+                        cat $f || true
+                    fi
+                done
+            """)).stdout.getvalue()
+
+        before = snap_state()
+        self.mount_a.run_shell_payload(dedent("""
+            set -e
+            cd d
+            for i in $(seq 8); do
+                rm rm-empty.$i rm-data.$i
+                rmdir rm-dir.$i
+                mv -f new-empty.$i over-empty.$i
+                mv -f new-data.$i over-data.$i
+                mv mv-data.$i mv-dir.$i to/
+            done
+            sync
+        """))
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        self.assertEqual(before, snap_state())
+
+        # An old version that is missing shows the attributes of the head.
+        self.mount_a.run_shell_payload(dedent("""
+            set -e
+            cd d/to
+            for i in $(seq 8); do
+                echo more >> mv-data.$i
+                chmod 700 mv-data.$i mv-dir.$i
+            done
+            sync
+        """))
+        self.assertEqual(before, snap_state())
+
     class SnapLimitViolationException(Exception):
         failed_snapshot_number = -1
 
