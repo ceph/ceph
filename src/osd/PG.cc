@@ -254,6 +254,20 @@ void PG::lock(bool no_lockdep) const
   dout(30) << "lock" << dendl;
 }
 
+bool PG::try_lock() const
+{
+  if (!_lock.try_lock()) {
+    return false;
+  }
+#ifndef CEPH_DEBUG_MUTEX
+  locked_by = std::this_thread::get_id();
+#endif
+  ceph_assert(!recovery_state.debug_has_dirty_state());
+
+  dout(30) << "try_lock" << dendl;
+  return true;
+}
+
 bool PG::is_locked() const
 {
   return ceph_mutex_is_locked(_lock);
@@ -2535,12 +2549,14 @@ void PG::with_pg_stats(ceph::coarse_real_clock::time_point now_is,
 		       std::function<void(const pg_stat_t&, epoch_t lec)>&& f)
 {
   dout(30) << __func__ << dendl;
-  // possibly update the scrub state & timers
-  lock();
-  if (m_scrubber) {
-    m_scrubber->update_scrub_stats(now_is);
+  // possibly update the scrub state & timers. An op waiting for the disk holds
+  // the lock: skip this then, a hung disk must not stop the reports to the mgr.
+  if (try_lock()) {
+    if (m_scrubber) {
+      m_scrubber->update_scrub_stats(now_is);
+    }
+    unlock();
   }
-  unlock();
 
   // now - the actual publishing
   std::lock_guard l{pg_stats_publish_lock};
