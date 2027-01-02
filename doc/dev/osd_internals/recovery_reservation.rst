@@ -17,6 +17,16 @@ will always be granted (i.e., cannot be rejected), but they may take
 some time to be granted if the remotes have already granted all their
 remote reservation slots.
 
+Log-based recovery does not start if any of the participating OSDs is
+marked full in the OSD map. This is checked before the local reservation
+is requested, and again whenever the PG activates a new map while
+waiting for the local or the remote reservations. (A PG might advance
+through several maps, then activate only the last one. Only that one is
+checked). If an OSD is full, the primary drops all the reservations it
+has requested, marks the PG recovery_toofull, waits
+(osd_recovery_retry_interval), and then retries. The check is not
+repeated once recovery has started.
+
 After all reservations are acquired, log-based recovery proceeds as it
 would without the reservation system.
 

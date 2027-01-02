@@ -57,7 +57,7 @@ public:
       return new PGPeeringEvent(
 	query_epoch,
 	query_epoch,
-	RemoteRecoveryReserved());
+        RemoteRecoveryReserved(query_epoch));
     case RELEASE:
       return new PGPeeringEvent(
 	query_epoch,

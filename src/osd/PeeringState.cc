@@ -688,6 +688,30 @@ void PeeringState::check_full_transition(OSDMapRef lastmap, OSDMapRef osdmap)
   }
 }
 
+bool PeeringState::is_recovery_toofull() const
+{
+  return !cct->_conf->osd_debug_skip_full_check_in_recovery &&
+    get_osdmap()->check_full(acting_recovery_backfill);
+}
+
+void PeeringState::suspend_recovery_toofull()
+{
+  psdout(10) << fmt::format(
+                  "{}: retry delay {}", __func__,
+                  cct->_conf->osd_recovery_retry_interval)
+             << dendl;
+  // a no-op if the reservation was not requested yet
+  pl->cancel_local_background_io_reservation();
+  state_clear(PG_STATE_RECOVERY_WAIT);
+  state_set(PG_STATE_RECOVERY_TOOFULL);
+  pl->schedule_event_after(
+    std::make_shared<PGPeeringEvent>(
+      get_osdmap_epoch(),
+      get_osdmap_epoch(),
+      DoRecovery()),
+    cct->_conf->osd_recovery_retry_interval);
+}
+
 bool PeeringState::should_restart_peering(
   int newupprimary,
   int newactingprimary,
@@ -7260,7 +7284,7 @@ PeeringState::RepNotRecovering::react(const RequestRecoveryPrio &evt)
     std::make_unique<PGPeeringEvent>(
       ps->get_osdmap_epoch(),
       ps->get_osdmap_epoch(),
-      RemoteRecoveryReserved()),
+      RemoteRecoveryReserved(ps->get_osdmap_epoch())),
     std::move(preempt));
   return transit<RepWaitRecoveryReserved>();
 }
@@ -7290,7 +7314,8 @@ PeeringState::RepNotRecovering::react(const RemotePoolMigrationRequest &evt)
 /*---RepWaitRecoveryReserved--*/
 PeeringState::RepWaitRecoveryReserved::RepWaitRecoveryReserved(my_context ctx)
   : my_base(ctx),
-    NamedState(context< PeeringMachine >().state_history, "Started/ReplicaActive/RepWaitRecoveryReserved")
+    NamedState(context< PeeringMachine >().state_history, "Started/ReplicaActive/RepWaitRecoveryReserved"),
+    request_epoch(context< PeeringMachine >().state->get_osdmap_epoch())
 {
   context< PeeringMachine >().log_enter(state_name);
 }
@@ -7299,6 +7324,13 @@ boost::statechart::result
 PeeringState::RepWaitRecoveryReserved::react(const RemoteRecoveryReserved &evt)
 {
   DECLARE_LOCALS;
+  if (evt.epoch < request_epoch) {
+    psdout(10) << fmt::format(
+                    "ignoring a late grant from {}, requested in {}",
+                    evt.epoch, request_epoch)
+               << dendl;
+    return discard_event();
+  }
   pl->send_cluster_message(
     ps->primary.osd,
     TOPNSPC::make_message<MRecoveryReserve>(
@@ -7579,14 +7611,14 @@ void PeeringState::Activating::exit()
 
 PeeringState::WaitLocalRecoveryReserved::WaitLocalRecoveryReserved(my_context ctx)
   : my_base(ctx),
-    NamedState(context< PeeringMachine >().state_history, "Started/Primary/Active/WaitLocalRecoveryReserved")
+    NamedState(context< PeeringMachine >().state_history, "Started/Primary/Active/WaitLocalRecoveryReserved"),
+    request_epoch(context< PeeringMachine >().state->get_osdmap_epoch())
 {
   context< PeeringMachine >().log_enter(state_name);
   DECLARE_LOCALS;
 
   // Make sure all nodes that part of the recovery aren't full
-  if (!ps->cct->_conf->osd_debug_skip_full_check_in_recovery &&
-      ps->get_osdmap()->check_full(ps->acting_recovery_backfill)) {
+  if (ps->is_recovery_toofull()) {
     post_event(RecoveryTooFull());
     return;
   }
@@ -7598,7 +7630,7 @@ PeeringState::WaitLocalRecoveryReserved::WaitLocalRecoveryReserved(my_context ct
     std::make_unique<PGPeeringEvent>(
       ps->get_osdmap_epoch(),
       ps->get_osdmap_epoch(),
-      LocalRecoveryReserved()),
+      LocalRecoveryReserved(request_epoch)),
     std::make_unique<PGPeeringEvent>(
       ps->get_osdmap_epoch(),
       ps->get_osdmap_epoch(),
@@ -7607,27 +7639,39 @@ PeeringState::WaitLocalRecoveryReserved::WaitLocalRecoveryReserved(my_context ct
 }
 
 boost::statechart::result
+PeeringState::WaitLocalRecoveryReserved::react(const LocalRecoveryReserved &evt)
+{
+  DECLARE_LOCALS;
+  // Cancelling a reservation does not retract a grant that is already on its
+  // way. As we only retry after the 'full' flag was cleared, i.e. in a newer
+  // map, a grant for a cancelled request is always older than this one.
+  if (evt.epoch < request_epoch) {
+    psdout(10) << fmt::format(
+                    "ignoring a late grant from {}, requested in {}",
+                    evt.epoch, request_epoch)
+               << dendl;
+    return discard_event();
+  }
+  return transit<WaitRemoteRecoveryReserved>();
+}
+
+boost::statechart::result
 PeeringState::WaitLocalRecoveryReserved::react(const RecoveryTooFull &evt)
 {
   DECLARE_LOCALS;
-  ps->state_set(PG_STATE_RECOVERY_TOOFULL);
-  pl->schedule_event_after(
-    std::make_shared<PGPeeringEvent>(
-      ps->get_osdmap_epoch(),
-      ps->get_osdmap_epoch(),
-      DoRecovery()),
-    ps->cct->_conf->osd_recovery_retry_interval);
+  ps->suspend_recovery_toofull();
   return transit<NotRecovering>();
 }
 
 boost::statechart::result
-PeeringState::WaitLocalRecoveryReserved::react(const AdvMap& ev)
+PeeringState::WaitLocalRecoveryReserved::react(const ActMap &evt)
 {
   DECLARE_LOCALS;
-  if (!ps->cct->_conf->osd_debug_skip_full_check_in_recovery &&
-      ps->get_osdmap()->check_full(ps->acting_recovery_backfill)) {
+  // An OSD might have been marked full since we've entered this state.
+  // Note: not checked on AdvMap, as that map might start a new interval. Once
+  // we get here, we know that it did not.
+  if (ps->is_recovery_toofull()) {
     post_event(RecoveryTooFull());
-    return discard_event();
   }
   return forward_event();
 }
@@ -7646,12 +7690,23 @@ PeeringState::WaitRemoteRecoveryReserved::WaitRemoteRecoveryReserved(my_context 
     remote_recovery_reservation_it(context< Active >().remote_shards_to_reserve_recovery.begin())
 {
   context< PeeringMachine >().log_enter(state_name);
-  post_event(RemoteRecoveryReserved());
+  // send the first request
+  post_event(RemoteRecoveryReserved(request_epoch));
 }
 
 boost::statechart::result
 PeeringState::WaitRemoteRecoveryReserved::react(const RemoteRecoveryReserved &evt) {
   DECLARE_LOCALS;
+
+  // A replica only handles our request once it has the map in which the request
+  // was sent. An older grant is for a request that was since released.
+  if (evt.epoch < request_epoch) {
+    psdout(10) << fmt::format(
+                    "ignoring a late grant from {}, requested in {}",
+                    evt.epoch, request_epoch)
+               << dendl;
+    return discard_event();
+  }
 
   if (remote_recovery_reservation_it !=
       context< Active >().remote_shards_to_reserve_recovery.end()) {
@@ -7665,6 +7720,7 @@ PeeringState::WaitRemoteRecoveryReserved::react(const RemoteRecoveryReserved &ev
 	ps->get_osdmap_epoch(),
 	ps->get_recovery_priority()),
       ps->get_osdmap_epoch());
+    request_epoch = ps->get_osdmap_epoch();
     ++remote_recovery_reservation_it;
   } else {
     post_event(AllRemotesReserved());
@@ -7673,15 +7729,46 @@ PeeringState::WaitRemoteRecoveryReserved::react(const RemoteRecoveryReserved &ev
 }
 
 boost::statechart::result
-PeeringState::WaitRemoteRecoveryReserved::react(const AdvMap& ev)
+PeeringState::WaitRemoteRecoveryReserved::react(const ActMap &evt)
 {
   DECLARE_LOCALS;
-  if (!ps->cct->_conf->osd_debug_skip_full_check_in_recovery &&
-      ps->get_osdmap()->check_full(ps->acting_recovery_backfill)) {
+  // see WaitLocalRecoveryReserved::react(const ActMap &)
+  if (ps->is_recovery_toofull()) {
     post_event(RecoveryTooFull());
-    return discard_event();
   }
   return forward_event();
+}
+
+boost::statechart::result
+PeeringState::WaitRemoteRecoveryReserved::react(const RecoveryTooFull &evt)
+{
+  DECLARE_LOCALS;
+  release_reservations();
+  ps->suspend_recovery_toofull();
+  return transit<NotRecovering>();
+}
+
+/// release all the remote reservations requested so far, granted or not
+void PeeringState::WaitRemoteRecoveryReserved::release_reservations()
+{
+  DECLARE_LOCALS;
+  // The last replica we have sent a request to might not have granted it yet.
+  // In that state (RepWaitRecoveryReserved) a replica ignores
+  // MRecoveryReserve::RELEASE: it would keep the request queued, and would
+  // then crash on our next request. MBackfillReserve::RELEASE cancels the
+  // reservation whether it was granted or not, also in older OSDs.
+  for (auto it = context< Active >().remote_shards_to_reserve_recovery.begin();
+       it != remote_recovery_reservation_it;
+       ++it) {
+    ceph_assert(*it != ps->pg_whoami);
+    pl->send_cluster_message(
+      it->osd,
+      TOPNSPC::make_message<MBackfillReserve>(
+        MBackfillReserve::RELEASE,
+        spg_t(context< PeeringMachine >().spgid.pgid, it->shard),
+        ps->get_osdmap_epoch()),
+      ps->get_osdmap_epoch());
+  }
 }
 
 void PeeringState::WaitRemoteRecoveryReserved::exit()
