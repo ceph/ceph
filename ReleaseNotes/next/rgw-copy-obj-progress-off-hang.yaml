@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          A cross-zonegroup `CopyObject` of a large object no longer hangs when
+          `rgw_copy_obj_progress` is disabled. See
+          [issue 83172](https://tracker.ceph.com/issues/83172).
