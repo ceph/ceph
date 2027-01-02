@@ -79,7 +79,7 @@ struct chunk_result_t {
    *    See iterate_scrub_maintained_stats() for the relevant members.
    *
    * The following stats member contains both, but the two sets are
-   * disjoint and treated seperately.
+   * disjoint and treated separately.
    */
   object_stat_sum_t stats;
 

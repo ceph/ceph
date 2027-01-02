@@ -565,7 +565,7 @@ int DaosBucket::trim_usage(const DoutPrefixProvider* dpp, uint64_t start_epoch,
 int DaosBucket::remove_objs_from_index(
     const DoutPrefixProvider* dpp,
     std::list<rgw_obj_index_key>& objs_to_unlink) {
-  /* XXX: CHECK: Unlike RadosStore, there is no seperate bucket index table.
+  /* XXX: CHECK: Unlike RadosStore, there is no separate bucket index table.
    * Delete all the object in the list from the object table of this
    * bucket
    */

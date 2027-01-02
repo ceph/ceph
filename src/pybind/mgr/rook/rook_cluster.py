@@ -675,7 +675,7 @@ class RookCluster(object):
     def apply_filesystem(self, spec: ServiceSpec, num_replicas: int,
                          leaf_type: str) -> str:
         # TODO use spec.placement
-        # TODO warn if spec.extended has entries we don't kow how
+        # TODO warn if spec.extended has entries we don't know how
         #      to action.
         all_hosts = self.get_hosts()
         def _update_fs(new: cfs.CephFilesystem) -> cfs.CephFilesystem:
@@ -841,7 +841,7 @@ class RookCluster(object):
 
     def apply_nfsgw(self, spec: NFSServiceSpec, mgr: 'RookOrchestrator') -> str:
         # TODO use spec.placement
-        # TODO warn if spec.extended has entries we don't kow how
+        # TODO warn if spec.extended has entries we don't know how
         #      to action.
         # TODO Number of pods should be based on the list of hosts in the
         #      PlacementSpec.

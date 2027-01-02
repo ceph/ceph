@@ -200,7 +200,7 @@ class FSPerfStats(object):
                             if client in self.client_metadata['metadata'][fs_name]:
                                 self.log.info("purge client metadata for {0}".format(client))
                                 self.client_metadata['metadata'][fs_name].pop(client)
-                        except:
+                        except Exception:
                             pass
                     if fs_name in self.client_metadata['metadata'] and not bool(self.client_metadata['metadata'][fs_name]):
                         self.client_metadata['metadata'].pop(fs_name)
