@@ -11,6 +11,7 @@
 
 #include "rgw_acl_s3.h"
 #include "driver/rados/rgw_user.h"
+#include "rgw_auth.h"
 #include "rgw_sal.h"
 
 #define dout_subsys ceph_subsys_rgw
@@ -723,6 +724,24 @@ int create_policy_from_headers(const DoutPrefixProvider* dpp,
     }
   }
 
+  return 0;
+}
+
+int check_acl_owner(const rgw::auth::Identity& identity,
+                    const ACLOwner& existing_owner,
+                    RGWAccessControlPolicy& policy)
+{
+  if (existing_owner.empty() ||
+      existing_owner.id == policy.get_owner().id) {
+    return 0;
+  }
+  if (!identity.is_owner_of(existing_owner.id) ||
+      !identity.is_owner_of(policy.get_owner().id)) {
+    return -EPERM;
+  }
+  if (!std::holds_alternative<rgw_account_id>(policy.get_owner().id)) {
+    policy.set_owner(existing_owner);
+  }
   return 0;
 }
 

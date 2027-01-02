@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `PutBucketAcl` and `PutObjectAcl` no longer move a bucket or object
+          owned by an account to the user ID of one of the account's users. A user
+          of an account may still name either its user ID or its account ID as the
+          `Owner` of the ACL it sends. Naming its user ID keeps the stored owner.
+          Naming its account ID still moves a bucket or object owned by its user
+          ID to the account.

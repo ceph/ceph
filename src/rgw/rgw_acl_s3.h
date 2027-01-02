@@ -48,4 +48,16 @@ int create_policy_from_headers(const DoutPrefixProvider* dpp,
                                const RGWEnv& env,
                                RGWAccessControlPolicy& policy);
 
+/// Check the owner named by a policy that replaces an ACL, and set the owner
+/// to store. The policy may name the existing owner or, if the identity owns
+/// both, another id of the same identity, such as the user id and the account
+/// id of a user that was migrated into an account. The stored owner may move
+/// from the identity's user id to its account id, but not from an account to
+/// a user id: every principal of the account shares an account's resources,
+/// so in that case the existing owner is kept. Returns -EPERM for any other
+/// owner.
+int check_acl_owner(const rgw::auth::Identity& identity,
+                    const ACLOwner& existing_owner,
+                    RGWAccessControlPolicy& policy);
+
 } // namespace rgw::s3
