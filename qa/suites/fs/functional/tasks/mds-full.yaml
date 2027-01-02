@@ -1,3 +1,11 @@
+teuthology:
+  postmerge:
+    - |
+      -- crimson-osd has its own in-memory object store. It takes its size
+      -- from "memstore device bytes" too.
+      if py_attrgetter(yaml.overrides.ceph).get('crimson_compat') then
+        yaml.overrides.ceph.conf.osd["osd objectstore"] = "cyanstore"
+      end
 overrides:
   ceph:
     cephfs:
@@ -17,7 +25,7 @@ overrides:
     conf:
       mon:
         mon osd nearfull ratio: 0.6
-        mon osd backfillfull ratio: 0.6
+        mon osd backfillfull_ratio: 0.6
         mon osd full ratio: 0.7
       osd:
         osd mon report interval: 5
