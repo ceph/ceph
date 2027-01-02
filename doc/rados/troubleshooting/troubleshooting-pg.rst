@@ -73,14 +73,21 @@ Pool Size = 1
 If you have :confval:`osd_pool_default_size` set to ``1``, you will have only one copy
 of the object. OSDs rely on other OSDs to tell them which objects they should
 have. If one OSD has a copy of an object and there is no second copy, then
-there is no second OSD to tell the first OSD that it should have that copy. For
-each placement group mapped to the first OSD (see ``ceph pg dump``), you can
-force the first OSD to notice the placement groups it needs by running a
+there is no second OSD to tell the first OSD that it should have that copy.
+
+.. warning:: ``ceph osd force-create-pg`` recreates a lost PG. Ceph then stops
+   trying to recover the data of that PG, and that data is permanently lost.
+   Run it only if you are certain that all copies of the PG are lost.
+
+For each placement group mapped to the first OSD (see ``ceph pg dump``), you
+can force the first OSD to notice the placement groups it needs by running a
 command of the following form:
 
 .. prompt:: bash #
 
-   ceph osd force-create-pg <pgid>
+   ceph osd force-create-pg <pgid> [--yes-i-really-mean-it]
+
+The command is refused unless ``--yes-i-really-mean-it`` is passed.
 
 
 CRUSH Map Errors
@@ -197,7 +204,9 @@ anyway, run a command of the following form:
 
 .. prompt:: bash #
 
-   ceph osd lost 1
+   ceph osd lost {osd-id} [--yes-i-really-mean-it]
+
+The command is refused unless ``--yes-i-really-mean-it`` is passed.
 
 Recovery will proceed.
 
@@ -335,10 +344,10 @@ mark the "unfound" objects as "lost", run a command of the following form:
 
 .. prompt:: bash #
 
-   ceph pg 2.5 mark_unfound_lost revert|delete
+   ceph pg 2.4 mark_unfound_lost {mode}
 
-Here the final argument (``revert|delete``) specifies how the cluster should
-deal with lost objects.
+Here the final argument (``revert`` or ``delete``) specifies how the cluster
+should deal with lost objects.
 
 The ``delete`` option will cause the cluster to forget about them entirely.
 
@@ -775,12 +784,16 @@ constraint by displaying ("dumping") the rule, as shown here:
 
 
 Resolve this problem by creating a new pool in which PGs are allowed to have
-OSDs residing on the same host by running the following commands:
+OSDs residing on the same host. Take the values of ``<k>`` and ``<m>`` from the
+profile of the existing pool.
+``ceph osd pool get erasurepool erasure_code_profile`` names that profile, and
+``ceph osd erasure-code-profile get <profile>`` shows its settings. Run
+commands of the following form:
 
 .. prompt:: bash #
 
-   ceph osd erasure-code-profile set myprofile crush-failure-domain=osd
-   ceph osd pool create erasurepool erasure myprofile
+   ceph osd erasure-code-profile set myprofile-osd k=<k> m=<m> crush-failure-domain=osd
+   ceph osd pool create erasurepool-osd erasure myprofile-osd
 
 
 CRUSH Gives up too Soon
