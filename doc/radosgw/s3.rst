@@ -89,6 +89,8 @@ The following table describes the support status for current Amazon S3 functiona
 +---------------------------------+-----------------+--------------------------------------------------+
 | **Multipart Uploads**           | Supported       |                                                  |
 +---------------------------------+-----------------+--------------------------------------------------+
+| **GetPart**                     | Supported       | See :ref:`rgw-s3-get-part` for limitations       |
++---------------------------------+-----------------+--------------------------------------------------+
 | **Object Tagging**              | Supported       | See :ref:`tag_policy` for Policy verbs           |
 +---------------------------------+-----------------+--------------------------------------------------+
 | **Bucket Tagging**              | Supported       |                                                  |

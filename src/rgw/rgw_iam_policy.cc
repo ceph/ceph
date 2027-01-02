@@ -105,6 +105,7 @@ static const actpair actpairs[] =
  { "s3:GetPublicAccessBlock", s3GetPublicAccessBlock },
  { "s3:GetObjectAcl", s3GetObjectAcl },
  { "s3:GetObject", s3GetObject },
+ { "s3:GetIncompleteUpload", s3GetIncompleteUpload },
  { "s3:GetObjectAttributes", s3GetObjectAttributes },
  { "s3:GetObjectVersionAttributes", s3GetObjectVersionAttributes },
  { "s3:GetObjectTorrent", s3GetObjectTorrent },
@@ -1421,6 +1422,9 @@ std::string_view action_bit_string(action_t action) {
 
   case s3GetObjectVersionAcl:
     return "s3:GetObjectVersionAcl";
+
+  case s3GetIncompleteUpload:
+    return "s3:GetIncompleteUpload";
 
   case s3PutObjectAcl:
     return "s3:PutObjectAcl";

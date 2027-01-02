@@ -127,6 +127,7 @@ enum action_t {
   s3ReplicateTags,
   s3PutAccountPublicAccessBlock,
   s3GetAccountPublicAccessBlock,
+  s3GetIncompleteUpload,
   s3All,
 
   s3objectlambdaGetObject,
