@@ -30,6 +30,7 @@
 #include "include/cephfs/ceph_ll_client.h"
 #include "common/filepath.h"
 #include "include/interval_set.h"
+#include "BlockDiffScanner.h"
 #include "include/lru.h"
 #include "include/types.h"
 #include "include/cephfs/metrics/Types.h"
@@ -171,6 +172,10 @@ enum {
   l_c_fscrypt_dec_lat,
   l_c_fscrypt_rd_lat,
   l_c_fscrypt_wr_lat,
+  l_c_blockdiff_scans,
+  l_c_blockdiff_scans_ahead,
+  l_c_blockdiff_listsnaps,
+  l_c_blockdiff_wait,
   l_c_last,
 };
 
@@ -229,6 +234,8 @@ struct scan_state_t {
   int fd1;
   int fd2;
   uint64_t index;
+  // set when the client lists the objects itself, the fds are not used then
+  BlockDiffScanRef scan;
 };
 
 struct dir_result_t {
@@ -501,8 +508,11 @@ public:
   int readdir_r(dir_result_t *dirp, struct dirent *de);
   int readdirplus_r(dir_result_t *dirp, struct dirent *de, struct ceph_statx *stx, unsigned want, unsigned flags, Inode **out);
 
+  // @group and @ahead are for the scan done by the client itself, see
+  // _file_blockdiff_direct_init()
   int file_blockdiff_init_state(const char *path1, const char *path2,
-				const UserPerm &perms, struct scan_state_t **state);
+                                const UserPerm &perms, struct scan_state_t **state,
+                                std::string_view group = {}, bool ahead = false);
   int file_blockdiff(struct scan_state_t *state, const UserPerm &perms,
 		     std::vector<std::pair<uint64_t,uint64_t>> *blocks);
   int file_blockdiff_finish(struct scan_state_t *state);
@@ -2422,6 +2432,17 @@ private:
   Finisher remount_finisher;
   Finisher async_ino_releasor;
   Finisher objecter_finisher;
+  // Lists the objects of files for blockdiff when the MDS is not asked to
+  // (client_file_blockdiff_direct_scan). Made on first use.
+  std::unique_ptr<BlockDiffScanner> blockdiff_scanner;
+  BlockDiffScanner *_get_blockdiff_scanner();
+  void _set_blockdiff_limits();
+  int _blockdiff_snap_inode(const char *path, const UserPerm &perms,
+                            bool ahead, InodeRef *in);
+  int _file_blockdiff_direct_init(const char *path1, const char *path2,
+                                  const UserPerm &perms,
+                                  struct scan_state_t **state,
+                                  std::string_view group, bool ahead);
   // Completes the OSD reads of non-blocking sync reads
   // (C_Read_Sync_NonBlocking), which may wait for an MDS reply.
   Finisher nonblocking_read_finisher;

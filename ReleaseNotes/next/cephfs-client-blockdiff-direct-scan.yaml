@@ -1,0 +1,18 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          libcephfs can find the blocks of a file that changed between two
+          snapshots by listing the objects of the file itself, in place of
+          asking the MDS, with the new `client_file_blockdiff_direct_scan`
+          option (default: `false`). The new call
+          `ceph_file_blockdiff_prepare()` starts the listing of a file before
+          its changed blocks are asked for. `cephfs-mirror` turns the option
+          on for the file system it mirrors from and prepares the files the
+          crawler finds, so the changed blocks of a file are looked up while
+          the file waits for a data synchronization thread.
+        - |
+          The defaults of `client_file_blockdiff_max_concurrent_object_scans`
+          and `mds_file_blockdiff_max_concurrent_object_scans` change from 16
+          to 64.

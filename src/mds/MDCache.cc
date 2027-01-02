@@ -93,6 +93,7 @@
 #include "osdc/Filer.h"
 #include "osdc/Objecter.h"
 #include "osdc/Striper.h"
+#include "osdc/ObjectSnapDiff.h"
 
 #include "events/EMetaBlob.h"
 #include "events/ESubtreeMap.h"
@@ -15364,102 +15365,16 @@ void MDCache::aggregate_snap_sets(const std::vector<std::unique_ptr<SnapSetConte
     }
 
     if (snap_set->r == 0) {
-      auto &clones = snap_set->snaps.clones;
-      if (clones.empty()) {
-        dout(10) << __func__ << ": no clones for objectid=" << snap_set->objectid << dendl;
-        continue;
-      }
-
-      // Select the version for @snapid using the OSD's object lookup rules.
-      // snapset.seq is the latest SnapContext sequence processed by the object.
-      // Use head when @snapid > snapset.seq; otherwise use the first historical
-      // clone with cloneid >= @snapid and require @snapid in its snaps vector.
-      // A clone's snaps vector lists the snapshot IDs covered by that version.
-      // Return clones.end() when no version exists, including an absent head.
-      // This does not apply read-time truncate_seq/truncate_size trimming.
-      // Use the requested snapids: in->last can be a global COW boundary,
-      // including another realm's snapshot or a snapshot-removal sequence.
-      auto head = clones.back().cloneid == CEPH_NOSNAP ? std::prev(clones.end()) : clones.end();
-      auto find_clone = [&](snapid_t snapid) {
-        if (snapid > snap_set->snaps.seq) {
-          return head;
-        }
-        auto it = std::find_if(clones.begin(), head,
-                               [snapid](const librados::clone_info_t &clone) {
-                                 return clone.cloneid >= snapid;
-                               });
-        if (it == head ||
-            std::find(it->snaps.begin(), it->snaps.end(), snapid) == it->snaps.end()) {
-          return clones.end();
-        }
-        return it;
-      };
-
-      auto it1 = find_clone(snapid1);
-      auto it2 = find_clone(snapid2);
-
-      uint64_t offset = Striper::get_file_offset(g_ceph_context, &(in2->get_inode()->layout),
-                                                 snap_set->objectid, 0);
-
-      if (it1 == it2) {
-        dout(10) << __func__ << ": objectid=" << snap_set->objectid
-                 << (it1 == clones.end() ? " exists in neither snap" : " is the same version in both snaps")
-                 << " (seq=" << snap_set->snaps.seq << ")" << dendl;
-        continue;
-      }
-
-      // If the object exists in only one snapshot, report that version's full
-      // data extent. CephFS reads a removed object as a hole in the newer
-      // snapshot.
-      if (it1 == clones.end() || it2 == clones.end()) {
-        bool created = it1 == clones.end();
-        auto sz = created ? it2->size : it1->size;
-        dout(10) << __func__ << ": objectid=" << snap_set->objectid << " exists only in snap "
-                 << (created ? snapid2 : snapid1) << " (seq=" << snap_set->snaps.seq << "): ["
-                 << offset << "~" << sz << "]" << dendl;
-        extents.union_insert(offset, sz);
-        dout(20) << __func__ << ": (modified) extents=" << extents << dendl;
-        continue;
-      }
-
-      ceph_assert(snapid1 < snapid2);
-      ceph_assert(it1 < it2);
-      interval_set<uint64_t> extent;
-
-      for (auto hops = std::distance(it1, it2); hops > 0; --hops) {
-	dout(20) << __func__ << ": [cloneid: " << it1->cloneid << " snaps: " << it1->snaps
-		 << " overlap: " << it1->overlap << "]" << dendl;
-	auto next_it = it1 + 1;
-	dout(20) << __func__ << ": [next cloneid: " << next_it->cloneid << " snaps: " << next_it->snaps
-		 << " overlap: " << next_it->overlap << "]" << dendl;
-	if (it1->size == 0 && next_it->size == 0) {
-	  // truncating an already empty object under a newer snap context
-	  // still clones it. the object is empty on both sides of this clone,
-	  // so there is no extent to report.
-	  dout(10) << __func__ << ": empty on both sides, nothing changed" << dendl;
-	  ++it1;
-	  continue;
-	}
-
-	// Include the discarded tail (or full object when next_it->size == 0):
-	// sparse regrowth can restore the file size without extending the
-	// newer object clone.
-	// TODO: report holes in BlockDiff structure so callers can optimize
-	// and punch holes rather than writing zeros.
-	auto sz = std::max(it1->size, next_it->size);
-
-	extent.clear();
-	extent.union_insert(offset, sz);
-	for (auto &overlap_region : it1->overlap) {
-	  uint64_t overlap_offset = Striper::get_file_offset(g_ceph_context, &(in2->get_inode()->layout),
-							     snap_set->objectid, overlap_region.first);
-	  extent.erase(overlap_offset, overlap_region.second);
-	}
-
-	dout(20) << __func__ << ": (non overlapping) extent=" << extent << dendl;
-	extents.union_of(extent);
-	dout(20) << __func__ << ": (modified) extents=" << extents << dendl;
-	++it1;
+      // the range logic is shared with the client, which can scan the
+      // objects itself (see object_snap_diff())
+      bool gather = g_conf()->subsys.should_gather(ceph_subsys_mds, 10);
+      std::ostringstream dbg;
+      object_snap_diff(g_ceph_context, snap_set->snaps, snap_set->objectid,
+                       in2->get_inode()->layout, snapid1, snapid2, &extents,
+                       gather ? &dbg : nullptr);
+      if (gather) {
+        dout(10) << __func__ << ": objectid=" << snap_set->objectid << " "
+                 << dbg.str() << ", (modified) extents=" << extents << dendl;
       }
     }
   }

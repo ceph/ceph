@@ -1,4 +1,5 @@
 set(libclient_srcs
+  BlockDiffScanner.cc
   Client.cc
   Dentry.cc
   Fh.cc

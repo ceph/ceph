@@ -711,6 +711,37 @@ int ceph_file_blockdiff_init(struct ceph_mount_info* cmount,
                              struct ceph_file_blockdiff_info* out_info);
 
 /**
+ * Initialize a blockdiff stream ahead of the time its results are needed.
+ *
+ * Like ceph_file_blockdiff_init(), for a client that finds the changed
+ * blocks itself (client_file_blockdiff_direct_scan). The client starts to
+ * look for them when it has room to, so that they are there, or on the way,
+ * when ceph_file_blockdiff() is called. Any number of streams can be
+ * prepared. Each one has to be released with ceph_file_blockdiff_finish().
+ *
+ * The call never waits for snapshot data that other clients have not
+ * written out yet.
+ *
+ * @param cmount the ceph mount handle to use for snapdiff retrieval.
+ * @param root_path  root path for snapshots-in-question
+ * @param rel_path subpath under the root to build delta for
+ * @param snap1 the first snapshot name
+ * @param snap2 the second snapshot name
+ * @param out_info resulting blockdiff stream handle to be used for blokdiff results
+                   retrieval via ceph_file_blockdiff().
+ * @returns 0 on success and negative error code otherwise: -EAGAIN if it
+ *          is not known yet that the snapshot data is written out (use
+ *          ceph_file_blockdiff_init() when the results are needed),
+ *          -EOPNOTSUPP if the client does not find the blocks itself.
+ */
+int ceph_file_blockdiff_prepare(struct ceph_mount_info* cmount,
+                                const char* root_path,
+                                const char* rel_path,
+                                const char* snap1,
+                                const char* snap2,
+                                struct ceph_file_blockdiff_info* out_info);
+
+/**
  * Get a set of file blockdiff's
  *
  * The returned extents include every block that changed between the two
