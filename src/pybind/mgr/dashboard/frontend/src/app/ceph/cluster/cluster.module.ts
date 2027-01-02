@@ -30,7 +30,8 @@ import {
   LayerModule,
   AccordionModule,
   MenuButtonModule,
-  ContextMenuModule
+  ContextMenuModule,
+  DatePickerModule
 } from 'carbon-components-angular';
 import Analytics from '@carbon/icons/es/analytics/16';
 import CloseFilled from '@carbon/icons/es/close--filled/16';
@@ -38,7 +39,6 @@ import ProgressBarRoundIcon from '@carbon/icons/es/progress-bar--round/32';
 import Connect from '@carbon/icons/es/connect/32';
 import {
   NgbActiveModal,
-  NgbDatepickerModule,
   NgbDropdownModule,
   NgbNavModule,
   NgbPopoverModule,
@@ -125,7 +125,6 @@ import { TextInputListComponent } from '~/app/shared/components/text-input-list/
     NgbTimepickerModule,
     TreeviewModule,
     CephSharedModule,
-    NgbDatepickerModule,
     NgbPopoverModule,
     NgbDropdownModule,
     PipesModule,
@@ -158,7 +157,8 @@ import { TextInputListComponent } from '~/app/shared/components/text-input-list/
     LayerModule,
     AccordionModule,
     MenuButtonModule,
-    ContextMenuModule
+    ContextMenuModule,
+    DatePickerModule
   ],
   declarations: [
     MonitorComponent,
