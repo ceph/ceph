@@ -19,6 +19,10 @@ PyObject *get_python_typed_option_value(
   case Option::TYPE_FLOAT:
     {
       PyObject *s = PyUnicode_FromString(value.c_str());
+      if (!s) {
+        // not valid UTF-8; the UnicodeDecodeError is already set
+        return nullptr;
+      }
       PyObject *f = PyFloat_FromString(s);
       Py_DECREF(s);
       return f;
