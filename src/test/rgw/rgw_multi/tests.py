@@ -16,7 +16,11 @@ from itertools import zip_longest
 from io import StringIO
 
 import boto3
+from botocore.auth import S3SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials as BotocoreCredentials
 from botocore.exceptions import ClientError
+from botocore.httpsession import URLLib3Session
 
 from nose.tools import eq_ as eq
 from nose.tools import assert_not_equal, assert_equal, assert_true, assert_false
@@ -1579,6 +1583,53 @@ def test_datalog_autotrim():
                 continue
             after_trim = dateutil.parser.isoparse(entries[0]['timestamp'])
             assert before_trim < after_trim, "any datalog entries must be newer than trim"
+
+def test_zonegroup_redirect():
+    """A GET in the wrong zonegroup redirects to the bucket's zonegroup."""
+    groups = [zg for zg in realm.current_period.zonegroups if zg.rw_zones]
+    if len(groups) < 2:
+        raise SkipTest('need two zonegroups with writable zones')
+
+    owner, other = groups[:2]
+    endpoints = owner.data.get('endpoints')
+    if not endpoints and owner.master_zone:
+        endpoints = owner.master_zone.data.get('endpoints')
+    if not endpoints:
+        raise SkipTest('bucket zonegroup has no redirect endpoint')
+    target = endpoints[0].rstrip('/')
+    source = other.rw_zones[0].gateways[0].endpoint()
+    if source == target:
+        raise SkipTest('need distinct zonegroup endpoints')
+
+    gateway = owner.rw_zones[0].gateways[0]
+    credentials = user.credentials[0]
+    client = get_gateway_connection(gateway, credentials, owner.name)
+    bucket = gen_bucket_name()
+    key = 'photos/test.jpg'
+    with contextlib.ExitStack() as cleanup:
+        client.create_bucket(Bucket=bucket, CreateBucketConfiguration={
+            'LocationConstraint': owner.name})
+        cleanup.callback(client.delete_bucket, Bucket=bucket)
+        client.put_object(Bucket=bucket, Key=key, Body=b'test')
+        cleanup.callback(client.delete_object, Bucket=bucket, Key=key)
+        realm_meta_checkpoint(realm)
+
+        # Inspect the first response without the S3 client's region retries.
+        creds = BotocoreCredentials(credentials.access_key, credentials.secret)
+        http = cleanup.enter_context(contextlib.closing(URLLib3Session()))
+
+        def get(endpoint, region, path):
+            request = AWSRequest(method='GET', url=endpoint + path)
+            S3SigV4Auth(creds, 's3', region).add_auth(request)
+            return http.send(request.prepare())
+
+        path = f'/{bucket}/{key}'
+        assert_equal(get(gateway.endpoint(), owner.name, path).status_code, 200)
+        for query in ('', '?response-content-language=en'):
+            response = get(source, other.name, path + query)
+            assert_equal(response.status_code, 301)
+            assert_equal(response.headers['Location'], target + path + query)
+
 
 def test_multi_zone_redirect():
     zonegroup = realm.master_zonegroup()
