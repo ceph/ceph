@@ -432,6 +432,12 @@ class RgwService(CephService):
                 'name': 'qat_compressor_enabled',
                 'value': 'true',
             })
+        else:
+            ret, out, err = self.mgr.check_mon_command({
+                'prefix': 'config rm',
+                'who': daemon_name,
+                'name': 'qat_compressor_enabled',
+            })
 
         daemon_spec.keyring = keyring
         daemon_spec.final_config, daemon_spec.deps = self.generate_config(deploy_ctx)
