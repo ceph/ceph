@@ -387,17 +387,38 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   static const int STATE_DISTEPHEMERALPIN       = (1<<20);
   static const int STATE_RANDEPHEMERALPIN       = (1<<21);
   static const int STATE_CLIENTWRITEABLE	= (1<<22);
+  /* On a replica: the auth of this directory found it large enough for a
+   * ceph.dir.pin.fragtree policy above it to distribute it (see
+   * mds_export_ephemeral_fragtree_min_entries).  The auth decides
+   * from the size, and every other rank follows it, so that all of them
+   * place the fragments the same way.  On the auth: the decision it last
+   * sent to the replicas with the filelock state.
+   */
+  static const int STATE_DISTTREELARGE		= (1<<23);
+  /* On the auth: its dirfragtree changed while the dirfragtreelock was in
+   * MIX, which does not send the tree to the replicas: only those with a
+   * replica of the fragmented dirfrags get a fragment_notify.  See
+   * Locker::scatter_eval().
+   */
+  static const int STATE_DFTUNSCATTERED		= (1<<24);
+  /* On the auth: a replica may hold another decision on the size than
+   * STATE_DISTTREELARGE, which was sent to one rank only (with the
+   * replica of the inode or with an exported fragment) or is not known
+   * here (after an import).  The next filelock state sent to the
+   * replicas gives all of them the current decision.
+   */
+  static const int STATE_DISTTREEUNSURE		= (1<<25);
 
   // orphan inode needs notification of releasing reference
   static const int STATE_ORPHAN =	STATE_NOTIFYREF;
 
   static const int MASK_STATE_EXPORTED =
     (STATE_DIRTY|STATE_NEEDSRECOVER|STATE_DIRTYPARENT|STATE_DIRTYPOOL|
-    STATE_DISTEPHEMERALPIN|STATE_RANDEPHEMERALPIN);
+    STATE_DISTEPHEMERALPIN|STATE_RANDEPHEMERALPIN|STATE_DFTUNSCATTERED);
   static const int MASK_STATE_EXPORT_KEPT =
     (STATE_FROZEN|STATE_AMBIGUOUSAUTH|STATE_EXPORTINGCAPS|
      STATE_QUEUEDEXPORTPIN|STATE_TRACKEDBYOFT|STATE_DELAYEDEXPORTPIN|
-     STATE_DISTEPHEMERALPIN|STATE_RANDEPHEMERALPIN);
+     STATE_DISTEPHEMERALPIN|STATE_RANDEPHEMERALPIN|STATE_DISTTREELARGE);
 
   /* These are for "permanent" state markers that are passed around between
    * MDS. Nothing protects/updates it like a typical MDS lock.
@@ -659,6 +680,7 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   bool has_subtree_or_exporting_dirfrag();
 
   void force_dirfrags();
+  void force_open_dirfrags_to_leaves();
   void verify_dirfrags();
 
   void get_stickydirs();
@@ -1048,14 +1070,53 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   void set_export_pin(mds_rank_t rank);
   void queue_export_pin(mds_rank_t target);
   void maybe_export_pin(bool update=false);
+  // re-evaluate the pins of the fragmented directories below this one
+  // that are in cache, after a ceph.dir.pin.fragtree change
+  void maybe_export_pin_fragmented_descendants();
 
   void set_ephemeral_pin(bool dist, bool rand);
   void clear_ephemeral_pin(bool dist, bool rand);
 
   void setxattr_ephemeral_dist(bool val=false);
+  void setxattr_ephemeral_dist_tree(bool val=false);
   bool is_ephemeral_dist() const {
     return state_test(STATE_DISTEPHEMERALPIN);
   }
+  // distributed by a ceph.dir.pin.fragtree policy above it, rather
+  // than by ceph.dir.pin.distributed on itself
+  bool is_ephemeral_dist_tree() const {
+    return is_ephemeral_dist() && !get_inode()->get_ephemeral_distributed_pin();
+  }
+  // the rank that dirfrag @fg of this ephemerally distributed directory is
+  // pinned to
+  mds_rank_t get_ephemeral_dist_rank(frag_t fg) const;
+  // fragmented, and large enough for a ceph.dir.pin.fragtree policy
+  // above it to distribute its fragments
+  bool is_dist_tree_fragmented() const;
+  // on a replica, take the decision of the auth on the size
+  void set_dist_tree_large(bool large);
+  // state_test() gives the bit, which never equals a bool true
+  bool is_dist_tree_large() const {
+    return state_test(STATE_DISTTREELARGE);
+  }
+  // whether a dirstat size change from @before to @after may change the
+  // decision of the auth on the size
+  bool dist_tree_size_crossed(int64_t before, int64_t after) const;
+  // fragmented and below a ceph.dir.pin.fragtree policy that does
+  // not distribute it (it is too small): its fragments belong in the
+  // subtree of its parent
+  bool is_dist_tree_gathered() const;
+  // whether a dirfrag of it, a subtree root here, was put on this rank by
+  // a ceph.dir.pin.fragtree policy, not moved here by the balancer
+  bool is_dist_tree_placed(const CDir *dir) const;
+  // before the policy stops distributing it, mark the dirfrags that it
+  // placed here and that no tick has marked yet
+  void mark_dist_tree_placed();
+  // on the auth, whether the replicas have not been sent the current
+  // decision on the size yet
+  bool is_dist_tree_unshared() const;
+  // on the auth, @large was sent to one rank only
+  void dist_tree_sent_one(bool large);
 
   double get_ephemeral_rand() const;
   void maybe_ephemeral_rand(double threshold=-1.0);

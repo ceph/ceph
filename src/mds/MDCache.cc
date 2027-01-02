@@ -20,6 +20,7 @@
 
 #include <errno.h>
 
+#include <cmath>
 #include <deque>
 #include <ostream>
 #include <string>
@@ -198,6 +199,9 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
 
   export_ephemeral_distributed_config =  g_conf().get_val<bool>("mds_export_ephemeral_distributed");
   export_ephemeral_random_config =  g_conf().get_val<bool>("mds_export_ephemeral_random");
+  export_ephemeral_dist_tree_min_entries = g_conf().get_val<uint64_t>("mds_export_ephemeral_fragtree_min_entries");
+  export_ephemeral_dist_tree_gather_ratio = g_conf().get_val<double>("mds_export_ephemeral_fragtree_gather_ratio");
+  replica_discover_reads = g_conf().get_val<uint64_t>("mds_bal_replica_discover_reads");
   export_ephemeral_random_max = g_conf().get_val<double>("mds_export_ephemeral_random_max");
   bal_export_pin = g_conf().get_val<bool>("mds_bal_export_pin");
 
@@ -240,6 +244,19 @@ void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDS
     /* copy to vector to avoid removals during iteration */
     ephemeral_pin_config_changed = true;
   }
+  if (changed.count("mds_bal_replica_discover_reads")) {
+    replica_discover_reads = g_conf().get_val<uint64_t>("mds_bal_replica_discover_reads");
+    replica_read_misses[0].clear();
+    replica_read_misses[1].clear();
+  }
+  if (changed.count("mds_export_ephemeral_fragtree_min_entries")) {
+    export_ephemeral_dist_tree_min_entries = g_conf().get_val<uint64_t>("mds_export_ephemeral_fragtree_min_entries");
+    ephemeral_pin_config_changed = true;
+  }
+  if (changed.count("mds_export_ephemeral_fragtree_gather_ratio")) {
+    export_ephemeral_dist_tree_gather_ratio = g_conf().get_val<double>("mds_export_ephemeral_fragtree_gather_ratio");
+    ephemeral_pin_config_changed = true;
+  }
   if (changed.count("mds_export_ephemeral_random")) {
     export_ephemeral_random_config = g_conf().get_val<bool>("mds_export_ephemeral_random");
     dout(10) << "Migrating any ephemeral random pinned inodes" << dendl;
@@ -249,6 +266,12 @@ void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDS
   if (ephemeral_pin_config_changed) {
     std::vector<CInode*> migrate;
     migrate.assign(export_ephemeral_pins.begin(), export_ephemeral_pins.end());
+    /* A ceph.dir.pin.fragtree policy may now distribute a fragmented
+     * directory that it did not before, which has no ephemeral pin yet. */
+    for (auto in : fragmented_dirs) {
+      if (!in->is_ephemerally_pinned())
+	migrate.push_back(in);
+    }
     for (auto& in : migrate) {
       in->maybe_export_pin(true);
     }
@@ -398,6 +421,7 @@ void MDCache::remove_inode(CInode *o)
     export_pin_delayed_queue.erase(o);
 
   o->clear_ephemeral_pin(true, true);
+  fragmented_dirs.erase(o);
 
   // remove from inode map
   if (o->last == CEPH_NOSNAP) {
@@ -980,6 +1004,96 @@ mds_rank_t MDCache::hash_into_rank_bucket(inodeno_t ino, frag_t fg)
 }
 
 
+uint64_t MDCache::get_ephemeral_dist_tree_gather_entries() const
+{
+  const uint64_t min = export_ephemeral_dist_tree_min_entries;
+  if (min == 0)
+    return 0;
+  // a little below the product, so that a ratio that double cannot hold
+  // exactly does not round up past an exact product: 100 * 0.07 is
+  // 7.000000000000001, which would round up to 8
+  double n = std::ceil((double)min * export_ephemeral_dist_tree_gather_ratio - 1e-9);
+  if (n < 1)
+    return 1;
+  if (n > (double)min)
+    return min;
+  return (uint64_t)n;
+}
+
+/*
+ * Rank for dirfrag @fg of a directory whose fragments are distributed by a
+ * ceph.dir.pin.fragtree policy above it.  Fragments are mapped by
+ * their ancestor at the minimum distribution depth, so that later splits
+ * of a large directory leave every fragment where it is, and those
+ * ancestors are dealt out to the ranks in turn, so that each rank gets an
+ * equal share of the name space.
+ */
+mds_rank_t MDCache::dist_tree_rank(inodeno_t ino, frag_t fg)
+{
+  const mds_rank_t max_mds = mds->mdsmap->get_max_mds();
+  if (max_mds == 0)
+    return MDS_RANK_NONE;
+  const unsigned bits = export_ephemeral_dist_frag_bits;
+  uint64_t n = rjhash64(ino);
+  if (bits > 0)
+    n += frag_t(fg.value(), bits).value() >> (24 - bits);
+  return mds_rank_t(n % max_mds);
+}
+
+bool MDCache::replica_read_missed_before(CDir *dir, std::string_view dname)
+{
+  /* A replica discovers a dentry for the reads clients send it only once
+   * that dentry has been read here mds_bal_replica_discover_reads times:
+   * one that is read once, like a file a client stats and then removes,
+   * is cheaper to forward, and is then not left replicated here for its
+   * unlink to gather.  0 never discovers.  The misses are counted by hash
+   * of the dirfrag and the name in two generations, the current one and
+   * the one before it, each of up to 64k entries and rotated every 30
+   * seconds, so the reads have to come within 30 to 60 seconds.  A hash
+   * collision only discovers a dentry early.
+   */
+  const uint64_t want = replica_discover_reads;
+  if (want == 0)
+    return false;
+  if (want == 1)
+    return true;
+  constexpr size_t max_misses = 65536;
+  constexpr auto window = std::chrono::seconds(30);
+  auto now = clock::now();
+  if (replica_read_misses[0].size() >= max_misses ||
+      now - replica_read_misses_rotated > window) {
+    replica_read_misses[1].swap(replica_read_misses[0]);
+    replica_read_misses[0].clear();
+    replica_read_misses_rotated = now;
+  }
+  uint64_t h = std::hash<std::string_view>{}(dname);
+  h ^= (uint64_t)dir->ino() * 0x9e3779b97f4a7c15ull + dir->get_frag().value();
+  uint64_t seen = 0;
+  for (auto& gen : replica_read_misses) {
+    if (auto p = gen.find(h); p != gen.end()) {
+      seen += p->second;
+      gen.erase(p);
+    }
+  }
+  if (seen + 1 >= want)
+    return true;
+  replica_read_misses[0][h] = seen + 1;
+  return false;
+}
+
+bool MDCache::is_in_auth_parent_subtree(CDir *dir)
+{
+  if (!dir->is_auth() || dir->is_ambiguous_auth())
+    return false;
+  if (!dir->is_subtree_root())
+    return true;
+  CDir *pdir = dir->get_parent_dir();
+  if (!pdir)
+    return false;
+  return get_subtree_root(pdir)->is_full_dir_auth();
+}
+
+
 // ====================================================================
 // subtree management
 
@@ -1467,6 +1581,21 @@ void MDCache::project_subtree_rename(CInode *diri, CDir *olddir, CDir *newdir)
   projected_subtree_renames[diri].push_back(pair<CDir*,CDir*>(olddir, newdir));
 }
 
+// whether @in or a directory above it carries a ceph.dir.pin.fragtree
+// policy
+static bool has_dist_tree_policy_above(const CInode *in)
+{
+  while (in) {
+    if (in->get_inode()->get_ephemeral_dist_tree_pin())
+      return true;
+    const CDentry *pdn = in->get_parent_dn();
+    if (!pdn)
+      break;
+    in = pdn->get_dir()->get_inode();
+  }
+  return false;
+}
+
 void MDCache::adjust_subtree_after_rename(CInode *diri, CDir *olddir, bool pop)
 {
   dout(10) << "adjust_subtree_after_rename " << *diri << " from " << *olddir << dendl;
@@ -1548,6 +1677,23 @@ void MDCache::adjust_subtree_after_rename(CInode *diri, CDir *olddir, bool pop)
 
     if (olddir != newdir)
       mds->balancer->adjust_pop_for_rename(newdir, dir, true);
+  }
+
+  /* A ceph.dir.pin.fragtree policy above a fragmented directory
+   * decides where its dirfrags go (see CInode::get_export_pin()).  A
+   * rename to another parent can bring the fragmented directories of the
+   * renamed tree under a policy or take them out of one, which nothing
+   * else would look at until they split or merge again: requeue them, as
+   * setting or clearing the policy does.  A policy inside the renamed
+   * tree moves with it, so only the two parents matter, and without a
+   * policy above either of them nothing changes.
+   */
+  if (olddir != newdir && diri->is_dir() &&
+      (has_dist_tree_policy_above(olddir->get_inode()) ||
+       has_dist_tree_policy_above(newdir->get_inode()))) {
+    if (fragmented_dirs.count(diri))
+      diri->maybe_export_pin(true);
+    diri->maybe_export_pin_fragmented_descendants();
   }
 
   show_subtrees();
@@ -5419,6 +5565,9 @@ void MDCache::handle_cache_rejoin_ack(const cref_t<MMDSCacheRejoin> &ack)
     auto q = lockbl.cbegin();
     in->_decode_locks_rejoin(q, rejoin_waiters, rejoin_eval_locks, survivor);
     in->state_clear(CInode::STATE_REJOINING);
+    // the size decision is not journaled: a rank that comes back has lost it
+    if (ack->has_dist_tree_large && in->is_dir())
+      in->set_dist_tree_large(ack->dist_tree_large.count(in->vino()));
     dout(10) << " got inode locks " << *in << dendl;
   }
 
@@ -9134,6 +9283,28 @@ int MDCache::path_traverse(const MDRequestRef& mdr, MDSContextFactory& cf,
 	discover = true;
       }
 
+      /* The auth replicated this dirfrag for read load, and the client
+       * sent a read here, as the replies told it to.  A replica only
+       * holds the dentries this rank discovered for itself, such as those
+       * on the way to its own subtrees, so forwarding every other lookup
+       * to the auth would only add a hop to the reads the replication was
+       * meant to take off it.  Once a dentry has been read here
+       * mds_bal_replica_discover_reads times, get it from the auth
+       * instead, and answer this read and the next ones of it here (see
+       * replica_read_missed_before()).  Only on the first try.  For a
+       * dentry that does not exist, the auth (after fetching the dirfrag
+       * if needed) replies with a null dentry, which this replica keeps
+       * and answers ENOENT from on the retry; a dentry being purged comes
+       * back as an error, and the retry is forwarded.
+       */
+      if (forward && !want_auth && curdir->is_rep() &&
+	  mdr && mdr->client_request && mdr->retry == 0 &&
+	  replica_read_missed_before(curdir, path[depth])) {
+	dout(7) << "traverse: replicated " << *curdir
+		<< ", discovering instead of forwarding" << dendl;
+	discover = true;
+      }
+
       if (discover) {
         if (forimport && cur->is_quiesced()) {
           /* block discover for import */
@@ -11475,7 +11646,14 @@ void MDCache::encode_replica_inode(CInode *in, mds_rank_t to, bufferlist& bl,
   in->_encode_locks_state_for_replica(bl, mds->get_state() < MDSMap::STATE_ACTIVE);
 
   __u32 state = in->state;
+  // the decision of the auth on the size, see STATE_DISTTREELARGE
+  bool large = in->is_dist_tree_fragmented();
+  if (large)
+    state |= CInode::STATE_DISTTREELARGE;
+  else
+    state &= ~CInode::STATE_DISTTREELARGE;
   encode(state, bl);
+  in->dist_tree_sent_one(large);
 
   ENCODE_FINISH(bl);
 }
@@ -11581,6 +11759,7 @@ void MDCache::decode_replica_dentry(CDentry *&dn, bufferlist::const_iterator& p,
 
 void MDCache::decode_replica_inode(CInode *&in, bufferlist::const_iterator& p, CDentry *dn, MDSContext::vec& finished)
 {
+  bool dist_tree_updated = false;
   DECODE_START(2, p);
   inodeno_t ino;
   snapid_t last;
@@ -11589,6 +11768,7 @@ void MDCache::decode_replica_inode(CInode *&in, bufferlist::const_iterator& p, C
   decode(last, p);
   decode(nonce, p);
   in = get_inode(ino, last);
+  const bool added = !in;
   if (!in) {
     in = new CInode(this, false, 2, last);
     in->set_replica_nonce(nonce);
@@ -11608,6 +11788,8 @@ void MDCache::decode_replica_inode(CInode *&in, bufferlist::const_iterator& p, C
     in->set_replica_nonce(nonce);
     in->_decode_base(p);
     in->_decode_locks_state_for_replica(p, false);
+    if (in->is_dir() && !in->is_auth())
+      in->force_open_dirfrags_to_leaves();
     dout(10) << __func__ << " had " << *in << dendl;
   }
 
@@ -11619,6 +11801,12 @@ void MDCache::decode_replica_inode(CInode *&in, bufferlist::const_iterator& p, C
   if (struct_v >= 2) {
     __u32 s;
     decode(s, p);
+    if (!in->is_auth()) {
+      bool large = s & CInode::STATE_DISTTREELARGE;
+      dist_tree_updated = !added &&
+	large != in->is_dist_tree_large();
+      in->set_dist_tree_large(large);
+    }
     s &= CInode::MASK_STATE_REPLICATED;
     if (s & CInode::STATE_RANDEPHEMERALPIN) {
       dout(10) << "replica inode is random ephemeral pinned" << dendl;
@@ -11627,6 +11815,9 @@ void MDCache::decode_replica_inode(CInode *&in, bufferlist::const_iterator& p, C
   }
 
   DECODE_FINISH(p); 
+
+  if (dist_tree_updated)
+    in->maybe_export_pin(true);
 }
 
  
@@ -11680,17 +11871,9 @@ int MDCache::send_dir_updates(CDir *dir, bool bcast)
 
   set<mds_rank_t> who;
   if (bcast) {
-    set<mds_rank_t> mds_set;
-    mds->get_mds_map()->get_active_mds_set(mds_set);
-
-    set<mds_rank_t> replica_set;
-    for (const auto &p : dir->get_replicas()) {
-      replica_set.insert(p.first);
-    }
-
-    std::set_difference(mds_set.begin(), mds_set.end(),
-                        replica_set.begin(), replica_set.end(),
-                        std::inserter(who, who.end()));
+    // every active rank: the ones without a replica discover one, and the
+    // ones that have one learn that it is now replicated for read load
+    mds->get_mds_map()->get_active_mds_set(who);
   } else {
     for (const auto &p : dir->get_replicas()) {
       who.insert(p.first);
@@ -12305,6 +12488,13 @@ void MDCache::merge_dir(CInode *diri, frag_t frag)
     return;
   }
 
+  // An open dirfrag that contains @frag is a leaf above it: there is
+  // nothing under @frag to merge.
+  if (dirs.empty()) {
+    dout(10) << " " << frag << " is below a leaf for " << *diri << dendl;
+    return;
+  }
+
   if (!can_fragment(diri, dirs))
     return;
 
@@ -12715,6 +12905,9 @@ void MDCache::dispatch_fragment_dir(const MDRequestRef& mdr, bool abort_if_freez
     pi.inode->version = diri->pre_dirty();
     predirty_journal_parents(mdr, &le->metablob, diri, 0, PREDIRTY_PRIMARY);
     journal_dirty_inode(mdr.get(), &le->metablob, diri);
+    // In MIX the replicas do not get the new tree, see scatter_eval()
+    if (diri->dirfragtreelock.get_state() == LOCK_MIX && diri->is_replicated())
+      diri->state_set(CInode::STATE_DFTUNSCATTERED);
   } else {
     mds->locker->mark_updated_scatterlock(&diri->dirfragtreelock);
     mdr->ls->dirty_dirfrag_dirfragtree.push_back(&diri->item_dirty_dirfrag_dirfragtree);
