@@ -230,11 +230,32 @@ class TestSizeMatcher(object):
 
     def test_compare_raise(self):
 
-        matcher = drive_selection.SizeMatcher('size', 'None')
-        disk_dict = Device(path='/dev/vdb', sys_api=dict(size='20.00 GB'))
-        with pytest.raises(Exception):
-            matcher.compare(disk_dict)
-            pytest.fail("Couldn't parse size")
+        with pytest.raises(_MatchInvalid, match="Couldn't parse None"):
+            drive_selection.SizeMatcher('size', 'None')
+
+    @pytest.mark.parametrize("test_input,low,high,exact", [
+        ("1.5T:2T", ('1.5', 'TB'), ('2', 'TB'), (None, None)),
+        ("1.5T:", ('1.5', 'TB'), (None, None), (None, None)),
+        (":2.5TB", (None, None), ('2.5', 'TB'), (None, None)),
+        ("10g:40g", ('10', 'GB'), ('40', 'GB'), (None, None)),
+        ("10g", (None, None), (None, None), ('10', 'GB')),
+        ("1.82 TB", (None, None), (None, None), ('1.82', 'TB')),
+    ])
+    def test_parse_decimal_and_lower_case(self, test_input, low, high, exact):
+        matcher = drive_selection.SizeMatcher('size', test_input)
+        assert (matcher.low, matcher.high, matcher.exact) == (low, high, exact)
+
+    @pytest.mark.parametrize("test_input", [
+        "wrong", "10G:40Gxyz", "10G:40G:", ":", "", "G", "10", "10G-40G",
+    ])
+    def test_parse_raises(self, test_input):
+        with pytest.raises(_MatchInvalid, match="Couldn't parse"):
+            drive_selection.SizeMatcher('size', test_input)
+
+    def test_compare_decimal_range(self):
+        matcher = drive_selection.SizeMatcher('size', '1.5T:2T')
+        assert matcher.compare(Device(path='/dev/sdb', sys_api=dict(size='1.82 TB')))
+        assert not matcher.compare(Device(path='/dev/sdc', sys_api=dict(size='3.64 TB')))
 
     @pytest.mark.parametrize("test_input,expected", [
         ("10G", ('10', 'GB')),
@@ -272,12 +293,12 @@ class TestSizeMatcher(object):
     ])
     def test_normalize_suffix(self, test_input, expected):
 
-        assert drive_selection.SizeMatcher('10G', 'size')._normalize_suffix(test_input) == expected
+        assert drive_selection.SizeMatcher._normalize_suffix(test_input) == expected
 
     def test_normalize_suffix_raises(self):
 
         with pytest.raises(_MatchInvalid):
-            drive_selection.SizeMatcher('10P', 'size')._normalize_suffix("P")
+            drive_selection.SizeMatcher._normalize_suffix("P")
             pytest.fail("Unit 'P' not supported")
 
 
@@ -555,7 +576,7 @@ class TestDriveSelection(object):
                 data_devices=DeviceSelection(size='wrong'),
             )
         inventory = _mk_inventory(_mk_device(rotational=True)*2)
-        m = 'Failed to validate OSD spec "foobar.data_devices": No filters applied'
+        m = 'Failed to validate OSD spec "foobar.data_devices": Couldn\'t parse wrong'
         with pytest.raises(DriveGroupValidationError, match=m):
             drive_selection.DriveSelection(spec, inventory)
 
