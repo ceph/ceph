@@ -146,6 +146,10 @@ public:
     return rule_exist;
   }
 
+  // BucketKeyEnabled is an SSE-KMS setting. Returns -EINVAL, and sets
+  // *message when non-null, when it is combined with any other algorithm.
+  int validate(std::string* message = nullptr) const;
+
   void encode(bufferlist& bl) const {
     ENCODE_START(1, 1, bl);
     encode(rule_exist, bl);
