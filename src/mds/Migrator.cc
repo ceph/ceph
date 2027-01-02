@@ -1877,6 +1877,10 @@ void Migrator::finish_export_inode(CInode *in, mds_rank_t peer,
   in->replica_nonce = CInode::EXPORT_NONCE;
   
   in->clear_dirty_rstat();
+  // dirty_old_rstats is not exported and only the auth projects it.  Drop
+  // it: if the inode is imported back, its old_inodes is replaced by the
+  // peer's copy, which no longer has the old inodes that the peer purged.
+  in->dirty_old_rstats.clear();
 
   // no more auth subtree? clear scatter dirty
   if (!in->has_subtree_root_dirfrag(mds->get_nodeid()))
@@ -3040,6 +3044,7 @@ void Migrator::import_reverse(CDir *dir)
 	if (in->is_dirty()) 
 	  in->mark_clean();
 	in->clear_dirty_rstat();
+	in->dirty_old_rstats.clear();
 	if (!in->has_subtree_root_dirfrag(mds->get_nodeid())) {
 	  in->clear_scatter_dirty();
 	  in->take_waiting(CInode::WAIT_ANY_MASK, fin->contexts);
