@@ -549,9 +549,25 @@ class CephadmServe:
         while self.mgr.scheduled_async_actions:
             (self.mgr.scheduled_async_actions.pop(0))()
 
+    def _stray_recheck_due(self) -> bool:
+        # A daemon first found stray may only be missing from a cache that
+        # lags the cluster (an agent report older than its deploy, a mgr
+        # restart that lost recently_altered_daemons): check it again once
+        # its host is refreshed, not after stray_daemon_check_interval.
+        last = self.mgr.last_stray_daemon_check
+        assert last is not None
+        return any(
+            self.mgr.cache.last_daemon_update.get(host, last) > last
+            for host in self.mgr.new_stray_daemon_hosts
+        )
+
     def _check_for_strays(self) -> None:
         cutoff = datetime_now() - datetime.timedelta(seconds=self.mgr.stray_daemon_check_interval)
-        if self.mgr.last_stray_daemon_check is not None and self.mgr.last_stray_daemon_check >= cutoff:
+        if (
+            self.mgr.last_stray_daemon_check is not None
+            and self.mgr.last_stray_daemon_check >= cutoff
+            and not self._stray_recheck_due()
+        ):
             return
         self.log.debug('_check_for_strays')
         for k in ['CEPHADM_STRAY_HOST',
@@ -571,6 +587,7 @@ class CephadmServe:
             host_detail = []     # type: List[str]
             host_num_daemons = 0
             daemon_detail = []  # type: List[str]
+            stray_daemons: Dict[str, str] = {}
             for item in ls:
                 host = item.get('hostname')
                 assert isinstance(host, str)
@@ -593,6 +610,7 @@ class CephadmServe:
                     if name not in managed:
                         daemon_detail.append(
                             'stray daemon %s on host %s not managed by cephadm' % (name, host))
+                        stray_daemons[name] = host
                 if missing_names:
                     host_detail.append(
                         'stray host %s has %d stray daemons: %s' % (
@@ -603,6 +621,11 @@ class CephadmServe:
             if self.mgr.warn_on_stray_daemons and daemon_detail:
                 self.mgr.set_health_warning(
                     'CEPHADM_STRAY_DAEMON', f'{len(daemon_detail)} stray daemon(s) not managed by cephadm', len(daemon_detail), daemon_detail)
+            self.mgr.new_stray_daemon_hosts = {
+                host for name, host in stray_daemons.items()
+                if name not in self.mgr.stray_daemons
+            }
+            self.mgr.stray_daemons = stray_daemons
             self.mgr.last_stray_daemon_check = datetime_now()
 
     def _resolve_rgw_smb_daemon_name(self, daemon_id: str) -> str:
