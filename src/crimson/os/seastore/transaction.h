@@ -649,6 +649,18 @@ public:
     touched_prefix.insert(laddr.get_object_prefix());
   }
 
+  void add_lognode_delta(lognode_delta_t &&delta) {
+    lognode_deltas.emplace_back(std::move(delta));
+  }
+
+  template <typename Predicate>
+  bool any_lognode_delta(Predicate&& pred) const {
+    return std::any_of(
+      lognode_deltas.begin(),
+      lognode_deltas.end(),
+      std::forward<Predicate>(pred));
+  }
+
   std::unordered_set<laddr_t> &get_touched_laddr_prefix() {
     return touched_prefix;
   }
@@ -886,6 +898,7 @@ private:
 
   std::map<laddr_t, lmapping_t> copied_lba_keys;
   update_copied_lba_key_func_t update_copied_lba_key;
+  lognode_deltas_t lognode_deltas;
 };
 using TransactionRef = Transaction::Ref;
 
