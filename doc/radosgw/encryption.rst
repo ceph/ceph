@@ -260,8 +260,9 @@ Depending on whether RGW runs as root, these quotas can be managed by adjusting:
 - ``/proc/sys/kernel/keys/root_maxkeys`` and ``/proc/sys/kernel/keys/root_maxbytes``
 - ``/proc/sys/kernel/keys/maxkeys`` and ``/proc/sys/kernel/keys/maxbytes``
 
-Exceeding a quota will disable the cache, fail the request with an
-internal error, and log a failure message.
+If the keyring can't store or read a secret, for example because a quota
+is exceeded, RGW disables the cache and logs a failure message. The request
+continues with the secret from the KMS.
 
 Three different Cache Time-to-Live (TTL) values can be set:
 
@@ -292,6 +293,8 @@ In addition the ``rgw`` collection has:
   event results in a transient error cache entry.
 - ``kms_error_permanent``: Permanent KMS fetch error counter. Each
   event results in a negative cache entry.
+- ``kms_error_secret_store``: Keyring error counter. Each event disables
+  the cache.
 
 .. _Linux Kernel Key Retention Service:  https://www.kernel.org/doc/html/latest/security/keys/core.html
 .. _Amazon SSE-C: https://docs.aws.amazon.com/AmazonS3/latest/dev/ServerSideEncryptionCustomerKeys.html

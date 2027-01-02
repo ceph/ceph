@@ -1191,15 +1191,7 @@ static int maybe_cache_kms_fetch(
     optional_yield y) {
   if (kms_cache == nullptr ||
       !dpp->get_cct()->_conf->rgw_crypt_s3_kms_cache_enabled) {
-    const auto ret = fetch(actual_key);
-    if (perfcounter) {
-      if (ret == -ENOENT) {
-        perfcounter->inc(l_rgw_kms_error_permanent);
-      } else if (ret < 0) {
-        perfcounter->inc(l_rgw_kms_error_transient);
-      }
-    }
-    return ret;
+    return kms::fetch_uncached(fetch, actual_key);
   }
   return kms_cache->do_cache(dpp, cache_prefix, key_id, fetch, actual_key, y);
 }

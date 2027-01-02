@@ -180,12 +180,12 @@ int KMSCache::do_cache(
       string_cat_reserve(key_prefix, key_prefix_kms, "_", key_id);
   std::shared_ptr<KMSCache::CacheValue> value =
       cache->lookup_or(cache_key, std::make_shared<KMSCache::CacheValue>());
+  bool fetched = false;  // true if this request fetched actual_key itself
   auto result = call_once(
       *value, y,
-      [&dpp, &fetch, &cache_key, &value, &key_prefix_kms, &key_id,
-       this]() -> KMSCache::CacheResult {
-        std::string secret;
-        const int ret = fetch(secret);
+      [&dpp, &fetch, &cache_key, &value, &key_prefix_kms, &key_id, &actual_key,
+       &fetched, this]() -> KMSCache::CacheResult {
+        const int ret = fetch_uncached(fetch, actual_key);
         ldpp_dout(dpp, 20) << "KMS Cache: " << cache_key
                            << " call_once fetched with ret " << ret << dendl;
 
@@ -197,7 +197,6 @@ int KMSCache::do_cache(
               cache_key, value,
               std::chrono::seconds(
                   dpp->get_cct()->_conf->rgw_crypt_s3_kms_cache_negative_ttl));
-          perfcounter->inc(l_rgw_kms_error_permanent);
           return tl::unexpected(ret);
         } else if (ret < 0) {  // treat other errors as transient
           ldpp_dout(dpp, 15)
@@ -208,9 +207,9 @@ int KMSCache::do_cache(
               std::chrono::seconds(
                   dpp->get_cct()
                       ->_conf->rgw_crypt_s3_kms_cache_transient_error_ttl));
-          perfcounter->inc(l_rgw_kms_error_transient);
           return tl::unexpected(ret);
         }
+        fetched = true;
 
         // This function might be in flight for the same key_id more than
         // once. The keyring key must, however, be unique to not refer
@@ -219,8 +218,7 @@ int KMSCache::do_cache(
         uuid.generate_random();
         const std::string keyring_key = string_cat_reserve(
             key_prefix, key_prefix_kms, "_", key_id, "_v", uuid.to_string());
-        auto keyring_secret = keyring->add(keyring_key, secret);
-        ceph::crypto::zeroize_for_security(secret.data(), secret.length());
+        auto keyring_secret = keyring->add(keyring_key, actual_key);
         if (!keyring_secret) {
           ldpp_dout(dpp, 5)
               << "KMS Cache: " << cache_key << " keyring add error ("
@@ -229,10 +227,18 @@ int KMSCache::do_cache(
           cache->remove_if(cache_key, value);
           disable_cache();
           perfcounter->inc(l_rgw_kms_error_secret_store);
-          return tl::unexpected(-ERR_INTERNAL_ERROR);
+          return SharedSecret{};
         }
         return std::move(keyring_secret.value());
       });
+
+  if (fetched) {
+    return 0;
+  }
+  if (result && !result.value()) {
+    // the keyring couldn't store the secret that this request waited for
+    return fetch_uncached(fetch, actual_key);
+  }
 
   ldpp_dout_fmt(
       dpp, 20, "KMS Cache: {} -> {}/{}", cache_key,
@@ -248,12 +254,24 @@ int KMSCache::do_cache(
       cache->remove_if(cache_key, value);
       disable_cache();
       perfcounter->inc(l_rgw_kms_error_secret_store);
-      return -ERR_INTERNAL_ERROR;
+      return fetch_uncached(fetch, actual_key);
     }
     return 0;
   } else {
     return result.error();
   }
+}
+
+int fetch_uncached(const KMSCache::FetchFn& fetch, std::string& actual_key) {
+  const auto ret = fetch(actual_key);
+  if (perfcounter) {
+    if (ret == -ENOENT) {
+      perfcounter->inc(l_rgw_kms_error_permanent);
+    } else if (ret < 0) {
+      perfcounter->inc(l_rgw_kms_error_transient);
+    }
+  }
+  return ret;
 }
 
 }  // namespace rgw::kms
