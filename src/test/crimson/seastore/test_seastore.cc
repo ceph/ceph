@@ -2331,6 +2331,60 @@ TEST_P(seastore_test_t, pglog_rm_discontinuous_keys)
   });
 }
 
+#include <optional>
+#include "common/JSONFormatter.h"
+#include "json_spirit/json_spirit.h"
+TEST_P(seastore_test_t, dump_fragmentation)
+{
+  run_async([this] {
+    auto check = [this](uint64_t count, uint64_t full,
+                        std::optional<double> avg) {
+      ceph::JSONFormatter f;
+      f.open_object_section("Store shards");
+      seastore->dump_fragmentation(&f).get();
+      f.close_section();
+
+      std::ostringstream out;
+      f.flush(out);
+      json_spirit::mValue root;
+      ASSERT_TRUE(json_spirit::read(out.str(), root)) << out.str();
+      const auto& stats = root.get_obj().at("fragmentation").get_obj();
+      EXPECT_EQ(stats.at("num_objects").get_uint64(), count);
+      EXPECT_EQ(stats.at("fully_contiguous_objects").get_uint64(), full);
+      const auto& pct = stats.at("avg_contiguity_pct");
+      if (avg) {
+        EXPECT_DOUBLE_EQ(pct.get_real(), *avg);
+      } else {
+        EXPECT_TRUE(pct.is_null());
+      }
+    };
+
+    auto& first = get_object(make_oid(0));
+    first.touch(*sharded_seastore);
+    check(0, 0, std::nullopt);
+
+    const auto* dev = seastore->get_primary_device();
+    const auto b = dev->get_block_size();
+    first.write(*sharded_seastore, 0, b, 'a');
+    if (dev->get_backend_type() != backend_type_t::RANDOM_BLOCK) {
+      check(0, 0, std::nullopt);
+      return;
+    }
+    check(1, 1, 100.0);
+
+    // A logical hole separates the runs even if the blocks are adjacent.
+    auto& sparse = get_object(make_oid(1));
+    sparse.write(*sharded_seastore, 0, b, 'b');
+    sparse.write(*sharded_seastore, 16 * b, b, 'c');
+    check(2, 1, 75.0);
+
+    remove_object(first);
+    check(1, 0, 50.0);
+    remove_object(sparse);
+    check(0, 0, std::nullopt);
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   seastore_test,
   seastore_test_t,

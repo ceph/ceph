@@ -206,6 +206,232 @@ TEST_P(allocator_test_t, test_random_alloc_verify)
   }
 }
 
+TEST_P(allocator_test_t, test_window_placement)
+{
+  constexpr extent_len_t b = 4096;
+  constexpr extent_len_t w = 8 * b;
+  constexpr rbm_abs_addr base = 7 * b;
+  init_alloc(b, 3 * w, base);
+
+  auto first = allocator->alloc_extents(b, 0, {w, 3 * b});
+  ASSERT_TRUE(first);
+  ASSERT_EQ(first->num_intervals(), 1u);
+  EXPECT_EQ(first->begin().get_start(), base + 3 * b);
+  EXPECT_EQ(first->size(), b);
+  EXPECT_EQ(allocator->get_available_size(), 3 * w - b);
+
+  // Only the actual write consumes space. Both gaps remain free.
+  EXPECT_TRUE(allocator->get_extent_state(base, 3 * b) ==
+              rbm_extent_state_t::FREE);
+  EXPECT_TRUE(allocator->get_extent_state(base + 4 * b, 4 * b) ==
+              rbm_extent_state_t::FREE);
+
+  auto second = allocator->alloc_extents(b, 0, {w, 0});
+  ASSERT_TRUE(second);
+  EXPECT_EQ(second->begin().get_start(), base + w);
+  EXPECT_EQ(allocator->get_available_size(), 3 * w - 2 * b);
+}
+
+TEST_P(allocator_test_t, test_window_exact_hint)
+{
+  constexpr extent_len_t b = 4096;
+  constexpr extent_len_t w = 8 * b;
+  init_alloc(b, 3 * w);
+
+  auto first = allocator->alloc_extents(b, 0, {w, 3 * b});
+  ASSERT_TRUE(first);
+  ASSERT_EQ(first->begin().get_start(), 3 * b);
+
+  // An exact hit fills the gap without moving the cursor back.
+  auto hit = allocator->alloc_extents(b, b);
+  ASSERT_TRUE(hit);
+  EXPECT_EQ(hit->begin().get_start(), b);
+
+  // The same address is busy now. Resume at the end of the first window.
+  auto busy = allocator->alloc_extents(b, b, {w, b});
+  ASSERT_TRUE(busy);
+  EXPECT_EQ(busy->begin().get_start(), w);
+
+  // A request without a physical hint can use a new window again.
+  auto next = allocator->alloc_extents(b, 0, {w, 2 * b});
+  ASSERT_TRUE(next);
+  EXPECT_EQ(next->begin().get_start(), w + 3 * b);
+  EXPECT_EQ(allocator->get_available_size(), 3 * w - 4 * b);
+}
+
+TEST_P(allocator_test_t, test_window_wrap_and_fallback)
+{
+  constexpr extent_len_t b = 4096;
+  constexpr extent_len_t w = 8 * b;
+  constexpr rbm_abs_addr base = 5 * b;
+  init_alloc(b, w, base);
+
+  auto last = allocator->alloc_extents(b, 0, {w, w - b});
+  ASSERT_TRUE(last);
+  EXPECT_EQ(last->begin().get_start(), base + w - b);
+
+  // The cursor reached the device end. Only a normal write fits now.
+  auto wrapped = allocator->alloc_extents(b, 0, {w, 2 * b});
+  ASSERT_TRUE(wrapped);
+  EXPECT_EQ(wrapped->begin().get_start(), base);
+  EXPECT_EQ(allocator->get_available_size(), w - 2 * b);
+}
+
+TEST_P(allocator_test_t, test_window_invalid)
+{
+  constexpr extent_len_t b = 4096;
+  constexpr extent_len_t w = 8 * b;
+  init_alloc(b, 4 * w);
+
+  constexpr alloc_window_t windows[] = {
+    {0, 0},
+    {w + 1, b},
+    {w, b + 1},
+    {w, w},
+    {w, w - b}
+  };
+
+  rbm_abs_addr expected = 0;
+  for (const auto& window : windows) {
+    SCOPED_TRACE(expected);
+    // The last request crosses the window boundary by one block.
+    auto result = allocator->alloc_extents(2 * b, 0, window);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->begin().get_start(), expected);
+    EXPECT_EQ(result->size(), 2 * b);
+    expected += 2 * b;
+  }
+  auto next = allocate(b);
+  ASSERT_TRUE(next);
+  EXPECT_EQ(next->begin().get_start(), expected);
+  EXPECT_EQ(allocator->get_available_size(), 4 * w - expected - b);
+}
+
+TEST_P(allocator_test_t, test_next_fit_shared_cursor)
+{
+  constexpr extent_len_t b = 4096;
+  init_alloc(b, 8 * b);
+
+  auto first = allocate(2 * b);
+  ASSERT_TRUE(first);
+  ASSERT_EQ(first->begin().get_start(), 0u);
+  free(0, b);
+
+  // The exact fit at block 0 lies behind the cursor.
+  auto second = allocates(b);
+  ASSERT_TRUE(second);
+  ASSERT_EQ(second->begin().get_start(), 2 * b);
+  free(2 * b, b);
+
+  // The cursor now lies inside a merged free extent.
+  auto third = allocate(b);
+  ASSERT_TRUE(third);
+  EXPECT_EQ(third->begin().get_start(), 3 * b);
+  EXPECT_EQ(allocator->get_available_size(), 6 * b);
+}
+
+TEST_P(allocator_test_t, test_next_fit_wrap_before_best_fit)
+{
+  constexpr extent_len_t b = 4096;
+  init_alloc(b, 12 * b);
+  auto first = allocate(11 * b);
+  ASSERT_TRUE(first);
+  ASSERT_EQ(first->begin().get_start(), 0u);
+  free(0, 4 * b);
+  free(5 * b, 2 * b);
+
+  // Free ranges in blocks are [0,4), [5,7), [11,12). With the cursor
+  // at 11, wrap-around picks 0. Going straight to best-fit picks 5.
+  auto wrapped = allocates(2 * b);
+  ASSERT_TRUE(wrapped);
+  ASSERT_EQ(wrapped->num_intervals(), 1u);
+  EXPECT_EQ(wrapped->begin().get_start(), 0u);
+  EXPECT_EQ(wrapped->size(), 2 * b);
+}
+
+TEST_P(allocator_test_t, test_next_fit_best_fit_fallback)
+{
+  constexpr extent_len_t b = 4096;
+  // A four-block range precedes an exact three-block fit. Verify both
+  // sides of the eight-probe limit for both find_block overloads.
+  for (bool single : {true, false}) {
+    SCOPED_TRACE(single);
+    for (unsigned gaps : {7u, 8u}) {
+      SCOPED_TRACE(gaps);
+      const rbm_abs_addr larger = 2 * gaps * b;
+      const rbm_abs_addr exact = larger + 5 * b;
+      init_alloc(b, exact + 3 * b);
+      for (unsigned i = 0; i < gaps; ++i) {
+        allocator->mark_extent_used((2 * i + 1) * b, b);
+      }
+      allocator->mark_extent_used(larger + 4 * b, b);
+
+      auto result = single ? allocate(3 * b) : allocates(3 * b);
+      ASSERT_TRUE(result);
+      ASSERT_EQ(result->num_intervals(), 1u);
+      EXPECT_EQ(result->begin().get_start(), gaps == 7 ? larger : exact);
+      EXPECT_EQ(result->size(), 3 * b);
+      close();
+    }
+  }
+}
+
+TEST_P(allocator_test_t, test_next_fit_split_at_hint)
+{
+  constexpr extent_len_t b = 4096;
+  init_alloc(b, 7 * b);
+  allocator->mark_extent_used(0, b);
+  allocator->mark_extent_used(2 * b, 2 * b);
+  allocator->mark_extent_used(6 * b, b);
+
+  // Only [1, 2) and [4, 6) are free. The request cannot fit at block 1.
+  // Allocate [4, 6) first, then wrap around to [1, 2).
+  auto split = allocator->alloc_extents(3 * b, b);
+  ASSERT_TRUE(split);
+  ASSERT_EQ(split->num_intervals(), 2u);
+  EXPECT_TRUE(split->contains(b, b));
+  EXPECT_TRUE(split->contains(4 * b, 2 * b));
+  ASSERT_EQ(allocator->get_available_size(), 0u);
+
+  // The last fragment starts at the original hint by coincidence.
+  // A stale cursor would select block 6 instead of block 2.
+  free(2 * b, b);
+  free(6 * b, b);
+  auto next = allocates(b);
+  ASSERT_TRUE(next);
+  ASSERT_EQ(next->num_intervals(), 1u);
+  EXPECT_EQ(next->begin().get_start(), 2 * b);
+}
+
+TEST(object_data_test, test_hint_round_trip)
+{
+  object_data_le_t stored{};
+  auto data = stored.get();
+  EXPECT_EQ(data.get_expected_len_blocks(), 0u);
+  data.set_expected_len_blocks(1024);
+  EXPECT_TRUE(data.must_update());
+  EXPECT_EQ(stored.get().get_expected_len_blocks(), 0u);
+
+  stored.update(data);
+  auto reloaded = stored.get();
+  EXPECT_TRUE(reloaded.is_null());
+  EXPECT_EQ(reloaded.get_expected_len_blocks(), 1024u);
+  EXPECT_EQ(reloaded.get_reserved_data_len(), 0u);
+
+  reloaded.update_len(laddr_t::UNIT_SIZE);
+  stored.update(reloaded);
+  EXPECT_EQ(stored.get().get_reserved_data_len(), laddr_t::UNIT_SIZE);
+  EXPECT_EQ(stored.get().get_expected_len_blocks(), 1024u);
+
+  auto head = stored.get();
+  head.clear();
+  stored.update(head);
+  EXPECT_TRUE(stored.get().is_null());
+  EXPECT_EQ(stored.get().get_reserved_data_len(), 0u);
+  EXPECT_EQ(stored.get().get_expected_len_blocks(), 1024u);
+}
+
+
 INSTANTIATE_TEST_SUITE_P(
   allocator_test,
   allocator_test_t,
