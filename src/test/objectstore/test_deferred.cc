@@ -179,7 +179,7 @@ void mount_check_L()
   // now there should be no L entries
   BlueStore* bs = dynamic_cast<BlueStore*>(store.get());
   ceph_assert(bs);
-  KeyValueDB* db = bs->get_kv();
+  KeyValueDB* db = bs->get_db();
   KeyValueDB::Iterator it = db->get_iterator("L");
   it->seek_to_first();
   if (it->valid()) {
@@ -405,7 +405,7 @@ bool has_deferred_keys(ObjectStore* store)
 {
   BlueStore* bs = dynamic_cast<BlueStore*>(store);
   ceph_assert(bs);
-  KeyValueDB::Iterator it = bs->get_kv()->get_iterator("L");
+  KeyValueDB::Iterator it = bs->get_db()->get_iterator("L");
   it->seek_to_first();
   return it->valid();
 }
