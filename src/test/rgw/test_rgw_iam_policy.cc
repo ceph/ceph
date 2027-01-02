@@ -682,6 +682,55 @@ TEST_F(PolicyTest, Eval6) {
             Effect::Allow);
 }
 
+TEST_F(PolicyTest, EvalDenyNotPrincipal) {
+  const std::string text = R"(
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": "*",
+    "Action": "s3:GetObject",
+    "Resource": "arn:aws:s3:::mybucket/*"
+  }, {
+    "Effect": "Deny",
+    "NotPrincipal": {"AWS": ["arn:aws:iam:::user/A"]},
+    "Action": "s3:GetObject",
+    "Resource": "arn:aws:s3:::mybucket/*"
+  }]
+}
+)";
+  auto p = Policy(cct.get(), &arbitrary_tenant, text, true);
+  ASSERT_EQ(p.statements.size(), 2U);
+  EXPECT_TRUE(p.statements[1].princ.empty());
+  EXPECT_EQ(p.statements[1].noprinc.size(), 1U);
+
+  Environment e;
+  boost::optional<Principal> principal;
+  ARN arn(Partition::aws, Service::s3,
+          "", arbitrary_tenant, "mybucket/myobject");
+
+  auto listed = PrincipalIdentity(Principal::user("", "A"));
+  EXPECT_EQ(p.eval(e, listed, s3GetObject, arn, principal),
+            Effect::Allow);
+  ASSERT_TRUE(principal);
+  EXPECT_TRUE(principal->is_wildcard());
+
+  auto user = PrincipalIdentity(Principal::user("", "B"));
+  EXPECT_EQ(p.eval(e, user, s3GetObject, arn, principal),
+            Effect::Deny);
+
+  auto role = PrincipalIdentity(Principal::role("", "R"));
+  EXPECT_EQ(p.eval(e, role, s3GetObject, arn, principal),
+            Effect::Deny);
+
+  // a statement with neither Principal nor NotPrincipal matches no identity
+  auto unnamed = Policy(cct.get(), &arbitrary_tenant, example1, true);
+  ARN bucket(Partition::aws, Service::s3,
+             "", arbitrary_tenant, "example_bucket");
+  EXPECT_EQ(unnamed.eval(e, user, s3ListBucket, bucket, principal),
+            Effect::Pass);
+}
+
 TEST_F(PolicyTest, Parse7) {
   boost::optional<Policy> p;
 
