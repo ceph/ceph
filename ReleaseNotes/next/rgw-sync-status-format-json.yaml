@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin sync status` honors `--format=json` and the other
+          formatter options with a structured summary that matches the default
+          plain-text output, instead of always printing human-readable text.
