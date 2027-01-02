@@ -1536,6 +1536,85 @@ TEST(LibCephFS, StripeUnitGran) {
   ceph_shutdown(cmount);
 }
 
+TEST(LibCephFS, RenameWithUserChange) {
+  constexpr uid_t nobody_uid = 65534;
+  constexpr gid_t nobody_gid = 65534;
+
+  auto suffix = fmt::format("{}", getpid());
+  auto base = fmt::format("/rename_user_change_{}", suffix);
+  auto src = fmt::format("{}/src", base);
+  auto dst = fmt::format("{}/dst", base);
+  auto child = fmt::format("{}/child", src);
+  auto renamed = fmt::format("{}/renamed", src);
+  auto owned_child = fmt::format("{}/owned_child", src);
+  auto moved_child = fmt::format("{}/moved_child", dst);
+  auto moved_owned_child = fmt::format("{}/moved_owned_child", dst);
+
+  // Admin client prepares directories and ownership.
+  UserPerm *rootcred = ceph_userperm_new(0, 0, 0, NULL);
+  ASSERT_NE(rootcred, nullptr);
+
+  struct ceph_mount_info *admin;
+  ASSERT_EQ(ceph_create(&admin, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(admin, NULL), 0);
+  ASSERT_EQ(ceph_conf_parse_env(admin, NULL), 0);
+  ASSERT_EQ(ceph_conf_set(admin, "client_permissions", "false"), 0);
+  ASSERT_EQ(ceph_init(admin), 0);
+  ASSERT_EQ(ceph_mount_perms_set(admin, rootcred), 0);
+  ceph_userperm_destroy(rootcred);
+  ASSERT_EQ(do_ceph_mount(admin, "/"), 0);
+
+  ASSERT_EQ(ceph_mkdir(admin, base.c_str(), 0777), 0);
+  ASSERT_EQ(ceph_mkdir(admin, src.c_str(), 0777), 0);
+  ASSERT_EQ(ceph_mkdir(admin, dst.c_str(), 0777), 0);
+  ASSERT_EQ(ceph_chown(admin, src.c_str(), nobody_uid, nobody_gid), 0);
+  ASSERT_EQ(ceph_chmod(admin, src.c_str(), 01777), 0);
+
+  // Root-owned child: nobody can use the sticky source parent, but cannot
+  // write this directory inode.
+  ASSERT_EQ(ceph_mkdir(admin, child.c_str(), 0755), 0);
+
+  // nobody-owned child: cross-parent rename should be allowed.
+  ASSERT_EQ(ceph_mkdir(admin, owned_child.c_str(), 0755), 0);
+  ASSERT_EQ(ceph_chown(admin, owned_child.c_str(), nobody_uid, nobody_gid), 0);
+
+  // Client whose LibCephFS operations run with nobody's credentials.
+  UserPerm *usercred =
+    ceph_userperm_new(nobody_uid, nobody_gid, 0, NULL);
+  ASSERT_NE(usercred, nullptr);
+
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(ceph_create(&cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_parse_env(cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_set(cmount, "client_permissions", "true"), 0);
+  ASSERT_EQ(ceph_init(cmount), 0);
+  ASSERT_EQ(ceph_mount_perms_set(cmount, usercred), 0);
+  ceph_userperm_destroy(usercred);
+  ASSERT_EQ(do_ceph_mount(cmount, "/"), 0);
+
+  // Same-parent rename: should still work.
+  ASSERT_EQ(ceph_rename(cmount, child.c_str(), renamed.c_str()), 0);
+
+  // Cross-parent rename of a directory nobody cannot write: regression case.
+  ASSERT_EQ(ceph_rename(cmount, renamed.c_str(), moved_child.c_str()), -EACCES);
+
+  // Cross-parent rename of a directory nobody owns and can write: succeeds.
+  ASSERT_EQ(ceph_rename(cmount, owned_child.c_str(),
+                        moved_owned_child.c_str()), 0);
+
+  ceph_shutdown(cmount);
+
+  // Remove test data using the admin client.
+  ASSERT_EQ(ceph_rmdir(admin, renamed.c_str()), 0);
+  ASSERT_EQ(ceph_rmdir(admin, moved_owned_child.c_str()), 0);
+  ASSERT_EQ(ceph_rmdir(admin, src.c_str()), 0);
+  ASSERT_EQ(ceph_rmdir(admin, dst.c_str()), 0);
+  ASSERT_EQ(ceph_rmdir(admin, base.c_str()), 0);
+  ceph_shutdown(admin);
+}
+
+
 TEST(LibCephFS, Rename) {
   struct ceph_mount_info *cmount;
   ASSERT_EQ(ceph_create(&cmount, NULL), 0);
