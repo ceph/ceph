@@ -4062,6 +4062,10 @@ void Locker::_do_snap_update(CInode *in, snapid_t snap, int dirty, snapid_t foll
     dout(7) << " xattrs v" << i->xattr_version << " -> " << m->head.xattr_version
             << " len " << m->xattrbl.length() << dendl;
     decode_new_xattrs(i, px, m);
+    // the cap flush that follows finds xattr_version already projected and
+    // takes no wrlock, so take it here: wrlock for duration of journal
+    if (!oi && in->is_head())
+      wrlock_force(&in->xattrlock, mut);
   }
 
   {
