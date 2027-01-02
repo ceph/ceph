@@ -112,16 +112,28 @@ class TestFragmentation(CephFSTestCase):
             timeout=30
         )
 
-        ino = self.mount_a.path_to_ino("top/splitdir")
-        ino = "0x{:x}".format(ino)
+        inono = self.mount_a.path_to_ino("top/splitdir")
+        ino = "0x{:x}".format(inono)
         frags = self.get_dir_ino("/top/splitdir", rank=1)['dirfrags']
         self.assertEqual(len(frags), 2)
         self.assertEqual(frags[0]['dirfrag'], ino+".0*")
         self.assertEqual(frags[1]['dirfrag'], ino+".1*")
-        self.assertEqual(
-            sum([len(f['dentries']) for f in frags]),
-            split_size + 1
-        )
+        # The dentries the split stored in the new fragments 0* and 1*.
+        stored = [self.fs.list_dirfrag(inono, frag=f)
+                  for f in (0x01000000, 0x01800000)]
+        log.info(f"stored dentries: {stored}")
+        self.assertEqual(sum([len(keys) for keys in stored]), split_size + 1)
+        if killpoint is None:
+            self.assertEqual(
+                sum([len(f['dentries']) for f in frags]),
+                split_size + 1
+            )
+        else:
+            # The rank that took over loads only the dentries that are
+            # still in the journal: when the split was already committed
+            # before the kill, nothing fetches the new fragments again.
+            log.info("dentries in cache: %d",
+                     sum([len(f['dentries']) for f in frags]))
 
         self.assertEqual(self.get_merges(rank=1), 0)
 
@@ -309,6 +321,12 @@ class TestFragmentation(CephFSTestCase):
             mds_bal_split_bits=split_bits,
             mds_bal_fragment_size_max=(split_size * 100)
         )
+        # vstart.sh sets mds_debug_subtrees, which starts a log segment for
+        # every event, and every new segment advances the stray directories
+        # (MDCache::advance_stray()): the empty stray directories split below
+        # would be merged back within seconds, before they are counted.
+        self.config_set('mds', 'mds_debug_subtrees', False)
+        self.addCleanup(self.config_rm, 'mds', 'mds_debug_subtrees')
 
         # manually split/merge
         self.assertEqual(_count_fragmented(), 0)

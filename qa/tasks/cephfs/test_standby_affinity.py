@@ -61,9 +61,19 @@ class TestStandbyAffinity(CephFSTestCase):
         self.mds_cluster.mds_restart(vanilla_standby)
         self.fs.wait_for_daemons()
 
-        # Trigger the Failover
+        # wait_for_daemons() does not wait for the standbys. If the preferred one
+        # is not in the map yet, another one is promoted, and it is not replaced
+        # later when it runs on the host of the preferred one (host anti-affinity).
+        def preferred_is_registered():
+            info = self.fs.status().get_mds(preferred_standby)
+            return info is not None and info['join_fscid'] == self.fs.id
+        self.wait_until_true(preferred_is_registered, timeout=60)
+
+        # Trigger the Failover. Name the MDS instead of the rank: the Monitor may
+        # have replaced it with the preferred standby already, and "mds fail 0"
+        # would fail the preferred one.
         log.info("Evicting active rank 0 to evaluate promotion standby affinity...")
-        self.mds_cluster.mon_manager.raw_cluster_cmd("mds", "fail", "0")
+        self.run_ceph_cmd("mds", "fail", active_mds)
 
         # The Monitor evaluates both standbys. Because preferred_standby has
         # a matching mds_join_fs configuration, it receives Score SCORE_PREF_MATCH (6)

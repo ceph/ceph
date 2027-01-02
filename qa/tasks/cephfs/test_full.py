@@ -27,6 +27,15 @@ class FullnessTestCase(CephFSTestCase):
     def setUp(self):
         CephFSTestCase.setUp(self)
 
+        if isinstance(self.mount_a, FuseMount):
+            # An idle client asks for a new OSD map after two ticks of its
+            # Objecter. Turn that off: the tests need a client that learns
+            # about a new map, such as one with the full flag, only from
+            # its own operations.
+            self.config_set('client', 'objecter_tick_interval', '3600')
+            self.mount_a.umount_wait()
+            self.mount_a.mount_wait()
+
         mds_status = self.fs.rank_asok(["status"])
 
         # Capture the initial OSD map epoch for later use

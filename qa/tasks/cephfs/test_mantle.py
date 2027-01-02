@@ -3,6 +3,7 @@ from io import StringIO
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 import json
 import logging
+import signal
 
 log = logging.getLogger(__name__)
 failure = "using old balancer; mantle failed for balancer="
@@ -11,6 +12,9 @@ success = "mantle balancer version changed: "
 class TestMantle(CephFSTestCase):
     def start_mantle(self):
         self.wait_for_health_clear(timeout=30)
+        # the balancer runs only with balance_automate set, which is off
+        # by default; mantle is a balancer policy
+        self.fs.set_var('balance_automate', 'true')
         self.fs.set_max_mds(2)
         self.wait_until_equal(lambda: len(self.fs.get_active_names()), 2, 30,
                               reject_fn=lambda v: v > 2 or v < 1)
@@ -31,7 +35,8 @@ class TestMantle(CephFSTestCase):
         self.start_mantle()
         expect = " : (2) No such file or directory"
 
-        ret = self.get_ceph_cmd_result('fs', 'set', self.fs.name, 'balancer')
+        ret = self.get_ceph_cmd_result('fs', 'set', self.fs.name, 'balancer',
+                                       check_status=False)
         assert(ret == 22) # EINVAL
 
         self.get_ceph_cmd_result('fs', 'set', self.fs.name, 'balancer', " ")
@@ -93,19 +98,27 @@ class TestMantle(CephFSTestCase):
         self.start_mantle()
         expect = " : (110) Connection timed out"
 
-        # kill the OSDs so that the balancer pull from RADOS times out
+        # stop the OSDs so that the balancer pull from RADOS times out;
+        # marking them down and out is not enough: the running daemons
+        # mark themselves up again and the PG keeps its acting set, so
+        # the read gets an answer at once
         osd_map = json.loads(self.get_ceph_cmd_stdout('osd', 'dump', '--format=json-pretty'))
-        for i in range(0, len(osd_map['osds'])):
-          self.get_ceph_cmd_result('osd', 'down', str(i))
-          self.get_ceph_cmd_result('osd', 'out', str(i))
+        stopped = []
+        try:
+            for osd in osd_map['osds']:
+                self.fs.mon_manager.signal_osd(osd['osd'], signal.SIGSTOP)
+                stopped.append(osd['osd'])
 
-        # trigger a pull from RADOS
-        self.get_ceph_cmd_result('fs', 'set', self.fs.name, 'balancer', "valid.lua")
+            # trigger a pull from RADOS
+            self.get_ceph_cmd_result('fs', 'set', self.fs.name, 'balancer', "valid.lua")
 
-        # make the timeout a little longer since dead OSDs spam ceph -w
-        with self.assert_cluster_log(failure + "valid.lua" + expect, timeout=30):
-            log.info("run a balancer that should timeout")
-
-        # cleanup
-        for i in range(0, len(osd_map['osds'])):
-          self.get_ceph_cmd_result('osd', 'in', str(i))
+            # make the timeout a little longer since dead OSDs spam ceph -w
+            with self.assert_cluster_log(failure + "valid.lua" + expect, timeout=30):
+                log.info("run a balancer that should timeout")
+        finally:
+            # resume the OSDs even when the test fails, else the teardown
+            # and every later test hang without an active PG
+            for osd in stopped:
+                self.fs.mon_manager.signal_osd(osd, signal.SIGCONT)
+            self.fs.mon_manager.wait_for_all_osds_up(timeout=300)
+            self.fs.mon_manager.wait_for_clean(timeout=300)

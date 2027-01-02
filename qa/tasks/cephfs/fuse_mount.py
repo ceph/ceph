@@ -338,8 +338,11 @@ class FuseMountBase(CephFSMountBase):
             else:
                 log.info('Failed to unmount ceph-fuse on {name}, aborting...'.format(name=self.client_remote.name))
 
+                # lsof can hang on the mount that is about to be aborted: do not
+                # let it use up the time and skip the abort below
                 self.client_remote.run(
-                    args=['sudo', run.Raw('PATH=/usr/sbin:$PATH'), 'lsof',
+                    args=['sudo', run.Raw('PATH=/usr/sbin:$PATH'),
+                    'timeout', '-k', '5', '30', 'lsof',
                     run.Raw(';'), 'ps', 'auxf'],
                     timeout=UMOUNT_TIMEOUT, omit_sudo=False)
 
