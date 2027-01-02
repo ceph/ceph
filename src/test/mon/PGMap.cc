@@ -13,12 +13,14 @@
  */
 
 #include "mon/PGMap.h"
+#include "osd/OSDMap.h"
 
 #include <iomanip>  // for std::fixed, std::setprecision
 
 #include "gtest/gtest.h"
 
 #include "common/TextTable.h"
+#include "common/JSONFormatter.h"
 #include "include/stringify.h"
 
 using namespace std;
@@ -51,6 +53,20 @@ namespace {
     else
       ss << std::fixed << std::setprecision(2) << a;
     return ss.str();
+  }
+
+  string dump_digest(const PGMapDigest& digest, const OSDMap* osdmap) {
+    JSONFormatter f(false);
+    f.open_object_section("digest");
+    digest.dump(&f, osdmap);
+    f.close_section();
+    ostringstream ss;
+    f.flush(ss);
+    return ss.str();
+  }
+
+  string osd_stat_entry(int osd, uint64_t seq) {
+    return "{\"osd\":" + stringify(osd) + ",\"seq\":" + stringify(seq) + "}";
   }
 }
 
@@ -168,4 +184,49 @@ TEST(pgmap, dump_object_stat_sum_2)
   ASSERT_EQ(stringify(byte_u_t(0)), tbl.get(0, col++));
   ASSERT_EQ(percentify(0), tbl.get(0, col++));
   ASSERT_EQ(stringify(byte_u_t(avail/pool.size)), tbl.get(0, col++));
+}
+
+TEST(pgmap, dump_digest_osd_stat_no_osdmap)
+{
+  PGMapDigest digest;
+  digest.osd_last_seq = {5, 6, 7};
+
+  string out = dump_digest(digest, nullptr);
+  EXPECT_NE(out.find(osd_stat_entry(0, 5)), string::npos);
+  EXPECT_NE(out.find(osd_stat_entry(1, 6)), string::npos);
+  EXPECT_NE(out.find(osd_stat_entry(2, 7)), string::npos);
+}
+
+TEST(pgmap, dump_digest_osd_stat_skip_nonexistent_osds)
+{
+  PGMapDigest digest;
+  digest.osd_last_seq = {5, 6, 7, 8, 9};
+  OSDMap osdmap;
+  osdmap.set_max_osd(5);
+  osdmap.set_state(0, CEPH_OSD_EXISTS);
+  osdmap.set_state(2, CEPH_OSD_EXISTS);
+  osdmap.set_state(4, CEPH_OSD_EXISTS);
+
+  string out = dump_digest(digest, &osdmap);
+  EXPECT_NE(out.find(osd_stat_entry(0, 5)), string::npos);
+  EXPECT_EQ(out.find(osd_stat_entry(1, 6)), string::npos);
+  EXPECT_NE(out.find(osd_stat_entry(2, 7)), string::npos);
+  EXPECT_EQ(out.find(osd_stat_entry(3, 8)), string::npos);
+  EXPECT_NE(out.find(osd_stat_entry(4, 9)), string::npos);
+}
+
+TEST(pgmap, dump_digest_osd_stat_skip_trailing_nonexistent_osds)
+{
+  PGMapDigest digest;
+  digest.osd_last_seq = {5, 6, 7, 8};
+  OSDMap osdmap;
+  osdmap.set_max_osd(2);
+  osdmap.set_state(0, CEPH_OSD_EXISTS);
+  osdmap.set_state(1, CEPH_OSD_EXISTS);
+
+  string out = dump_digest(digest, &osdmap);
+  EXPECT_NE(out.find(osd_stat_entry(0, 5)), string::npos);
+  EXPECT_NE(out.find(osd_stat_entry(1, 6)), string::npos);
+  EXPECT_EQ(out.find(osd_stat_entry(2, 7)), string::npos);
+  EXPECT_EQ(out.find(osd_stat_entry(3, 8)), string::npos);
 }
