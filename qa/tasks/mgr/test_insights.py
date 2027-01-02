@@ -22,7 +22,10 @@ class TestInsights(MgrTestCase):
         self._clear_crashes()
 
     def _insights(self):
-        retstr = self.mgr_cluster.mon_manager.raw_cluster_cmd("insights")
+        # The report runs to tens of thousands of lines, and logging it takes
+        # long enough to use up the timeouts of the wait loops below.
+        retstr = self.mgr_cluster.mon_manager.raw_cluster_cmd("insights",
+                                                              quiet=True)
         return json.loads(retstr)
 
     def _add_crash(self, hours, make_invalid = False):
