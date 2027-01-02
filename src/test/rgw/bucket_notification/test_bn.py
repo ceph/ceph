@@ -3595,6 +3595,90 @@ def wait_for_shard_owner(topic_name, retries=30):
     return get_stats_persistent_topic(topic_name)['Topic Stats']['Shards']
 
 
+def get_topic_metadata(topic_name):
+    result = admin(['metadata', 'get', 'topic::'+topic_name], get_config_cluster())
+    assert result[1] == 0
+    return json.loads(result[0])
+
+
+def put_topic_metadata(topic_name, metadata):
+    with tempfile.NamedTemporaryFile(mode='w') as f:
+        json.dump(metadata, f)
+        f.flush()
+        result = admin(['metadata', 'put', 'topic::'+topic_name, '--infile', f.name],
+                       get_config_cluster())
+    assert result[1] == 0
+
+
+def wait_for_queued_entries(topic_name, entries, retries=30):
+    """ wait for the queues of a persistent topic to hold a number of entries """
+    for _ in range(retries):
+        if get_stats_persistent_topic(topic_name)['Topic Stats']['Entries'] == entries:
+            return
+        time.sleep(1)
+    assert get_stats_persistent_topic(topic_name)['Topic Stats']['Entries'] == entries
+
+
+@pytest.mark.basic_test
+def test_persistent_topic_zero_shards():
+    """ test uploads to a persistent topic that was stored with no queue shards """
+    conn = connection()
+    zonegroup = get_config_zonegroup()
+
+    # create bucket
+    bucket_name = gen_bucket_name()
+    bucket = conn.create_bucket(bucket_name)
+    topic_name = bucket_name + TOPIC_SUFFIX
+
+    # create persistent topic
+    # the endpoint is unreachable, so the notifications stay in the queue
+    endpoint_address = 'http://kaboom:9999'
+    endpoint_args = 'push-endpoint='+endpoint_address+'&persistent=true'
+    topic_conf = PSTopicS3(conn, topic_name, zonegroup, endpoint_args=endpoint_args)
+    topic_arn = topic_conf.set_config()
+    # create notification
+    notification_name = bucket_name + NOTIFICATION_SUFFIX
+    topic_conf_list = [{'Id': notification_name, 'TopicArn': topic_arn,
+                        'Events': []
+                        }]
+    s3_notification_conf = PSNotificationS3(conn, bucket_name, topic_conf_list)
+    _, status = s3_notification_conf.set_config()
+    assert status/100 == 2
+
+    # store the topic without num_shards, as a release without queue shards did,
+    # in a zone that has none of its queues
+    metadata = get_topic_metadata(topic_name)
+    dest = metadata['data']['dest']
+    del dest['num_shards']
+    topic_conf.set_attributes('persistent', 'false')
+    put_topic_metadata(topic_name, metadata)
+    assert get_topic(topic_name)['dest']['num_shards'] == 1
+    # the upload is answered and its notification is queued
+    key = bucket.new_key('foo')
+    key.set_contents_from_string('bar')
+    wait_for_queued_entries(topic_name, 1)
+
+    # store the topic with a shard count of 0, again with none of its queues
+    topic_conf.set_attributes('persistent', 'false')
+    dest['num_shards'] = 0
+    put_topic_metadata(topic_name, metadata)
+    assert get_topic(topic_name)['dest']['num_shards'] == 1
+    key.set_contents_from_string('bar')
+    wait_for_queued_entries(topic_name, 1)
+
+    # empty the endpoint, which removes the queues and stores a shard count of 0
+    topic_conf.set_attributes('push-endpoint', '')
+    assert get_topic(topic_name)['dest']['num_shards'] == 1
+    # the upload fails, the topic has no queue to hold its notification
+    pytest.raises(ClientError, key.set_contents_from_string, 'bar')
+
+    # cleanup
+    s3_notification_conf.del_config()
+    topic_conf.del_config()
+    key.delete()
+    conn.delete_bucket(bucket_name)
+
+
 @pytest.mark.http_test
 def test_persistent_topic_stats_shard_owner():
     """ test that topic stats report which gateway owns each queue shard """

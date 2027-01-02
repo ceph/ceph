@@ -328,6 +328,10 @@ struct rgw_pubsub_dest {
     if (struct_v >= 8) {
       // for struct_v < 8, num_shards defaults to 1 (single shard for pre-sharding persistent topics)
       decode(num_shards, bl);
+      if (num_shards == 0 && persistent) {
+        // a notification's queue is picked modulo this count
+        num_shards = 1;
+      }
     }
 
     DECODE_FINISH(bl);
