@@ -5,6 +5,8 @@
 
 #include <errno.h>
 
+#include <boost/algorithm/string/case_conv.hpp>
+
 #include "common/ceph_json.h"
 #include "common/Clock.h" // for ceph_clock_now()
 #include "include/timegm.h"
@@ -116,7 +118,9 @@ bool RGWPolicyEnv::match_policy_vars(
 		    ignore_prefix.size()) == 0) {
       continue;
     }
-    if (rgw::cksum::is_checksum_hdr(var)) {
+    /* form field names are case-insensitive; is_checksum_hdr() expects lower
+     * case */
+    if (rgw::cksum::is_checksum_hdr(boost::algorithm::to_lower_copy(var))) {
       continue;
     }
     if (policy_vars.count(var) == 0) {
