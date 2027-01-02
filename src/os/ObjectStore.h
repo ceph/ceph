@@ -260,6 +260,7 @@ public:
   }
 
   virtual void get_db_statistics(ceph::Formatter *f) { }
+  virtual void get_db_lsm_statistics(ceph::Formatter *f) { }
   virtual void generate_db_histogram(ceph::Formatter *f) { }
   virtual int flush_cache(std::ostream *os = NULL) { return -1; }
   virtual void dump_perf_counters(ceph::Formatter *f) {}

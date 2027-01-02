@@ -172,6 +172,9 @@ constexpr std::string_view usage[] = {
     "\t are specified with unit of blocksize. Supported commands:",
     "\t\t create <len>",
     "\t\t remove",
+    "\t\t removecreate <len>",
+    "\t\t assertnotexists",
+    "\t\t compact",
     "\t\t swap",
     "\t\t copy",
     "\t\t read <off> <len> [balanced]",
@@ -1420,6 +1423,12 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
       ioop = ceph::io_exerciser::CreateOp::generate(get_numeric_token());
     } else if (op == "remove" || op == "delete") {
       ioop = ceph::io_exerciser::RemoveOp::generate();
+    } else if (op == "removecreate") {
+      ioop = ceph::io_exerciser::RemoveCreateOp::generate(get_numeric_token());
+    } else if (op == "assertnotexists") {
+      ioop = ceph::io_exerciser::AssertNotExistsOp::generate();
+    } else if (op == "compact") {
+      ioop = ceph::io_exerciser::CompactOsdsOp::generate();
     } else if (op == "read") {
       uint64_t offset = get_numeric_token();
       uint64_t length = get_numeric_token();

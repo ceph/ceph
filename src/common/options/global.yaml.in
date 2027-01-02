@@ -3563,6 +3563,22 @@ options:
   see_also:
   - mon_max_pg_per_osd
   min: 1
+- name: osd_pg_log_single_delete
+  type: bool
+  level: advanced
+  desc: Remove trimmed PG log entry and dup keys with a RocksDB SingleDelete when the
+    OSD knows the key was written exactly once
+  long_desc: Experimental, for testing; leave it false in production. Only keys of
+    entries appended to the log while this OSD was running and written once are
+    eligible; entries loaded at startup or rewritten by peering are removed with a
+    regular delete. BlueStore honours the request when bluestore_omap_single_delete
+    is true; other object stores use a regular delete.
+  default: false
+  services:
+  - osd
+  see_also:
+  - bluestore_omap_single_delete
+  with_legacy: true
 - name: osd_pg_log_trim_max
   type: uint
   level: advanced
@@ -3946,6 +3962,28 @@ options:
   level: advanced
   default: false
   with_legacy: true
+- name: rocksdb_single_delete_check
+  type: bool
+  level: dev
+  desc: Check every RocksDB SingleDelete against the key's history before writing it
+  long_desc: Before a write batch that contains SingleDeletes is submitted, read the
+    newest versions of each single-deleted key still in the LSM and check the
+    SingleDelete contract (exactly one Put since the previous SingleDelete, no Delete
+    underneath).
+    Violations are logged and counted in the rocksdb perf counters. Expensive; for
+    testing only.
+  default: false
+  with_legacy: true
+  see_also:
+  - rocksdb_single_delete_check_abort
+- name: rocksdb_single_delete_check_abort
+  type: bool
+  level: dev
+  desc: Abort when rocksdb_single_delete_check finds a SingleDelete contract violation
+  default: false
+  with_legacy: true
+  see_also:
+  - rocksdb_single_delete_check
 - name: rocksdb_delete_range_threshold
   type: uint
   level: advanced
@@ -4063,6 +4101,18 @@ options:
   with_legacy: true
   see_also:
   - rocksdb_cf_compact_on_deletion
+- name: rocksdb_cf_compact_on_deletion_single_delete
+  type: bool
+  level: dev
+  desc: Count SingleDeletes as tombstones for rocksdb_cf_compact_on_deletion
+  long_desc: RocksDB's deletion collector counts Deletes only, so a file of
+    SingleDeletes (such as trimmed PG log keys with osd_pg_log_single_delete)
+    is never marked for compaction, and the single deletes and the values they
+    remove stay in the SST files longer.
+  default: false
+  see_also:
+  - rocksdb_cf_compact_on_deletion
+  - osd_pg_log_single_delete
 - name: osd_client_op_priority
   type: uint
   level: advanced
@@ -7647,6 +7697,17 @@ options:
   level: advanced
   desc: How long the BlueStore cleaner should sleep before re-checking utilization
   default: 5
+  with_legacy: true
+- name: bluestore_omap_single_delete
+  type: bool
+  level: advanced
+  desc: Honour the single-delete hint on omap key removals
+  long_desc: With osd_pg_log_single_delete, the OSD marks removals of PG log keys
+    that were written exactly once. BlueStore removes the marked keys with a RocksDB
+    SingleDelete when this is true, and with a regular delete when it is false.
+  default: true
+  see_also:
+  - osd_pg_log_single_delete
   with_legacy: true
 - name: bluestore_onode_segment_size
   type: size

@@ -3096,6 +3096,8 @@ will start to track new ops received afterwards.";
     f->close_section();
   } else if (prefix == "dump_objectstore_kv_stats") {
     store->get_db_statistics(f);
+  } else if (prefix == "dump_objectstore_lsm_stats") {
+    store->get_db_lsm_statistics(f);
   } else if (prefix == "dump_scrubs") {
     service.get_scrub_services().dump_scrubs(f);
   } else if (prefix == "calc_objectstore_db_histogram") {
@@ -4239,6 +4241,11 @@ void OSD::final_init()
   r = admin_socket->register_command("dump_objectstore_kv_stats",
 				     asok_hook,
 				     "print statistics of kvdb which used by bluestore");
+  ceph_assert(r == 0);
+
+  r = admin_socket->register_command("dump_objectstore_lsm_stats",
+                                     asok_hook,
+                                     "print the shape of the kvdb LSM tree and its compaction counters");
   ceph_assert(r == 0);
 
   r = admin_socket->register_command("dump_scrubs",

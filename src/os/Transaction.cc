@@ -432,6 +432,9 @@ void Transaction::dump(ceph::Formatter *f, uint64_t max_ops)
 	f->dump_string("op_name", "omap_rmkeys");
 	f->dump_stream("collection") << cid;
 	f->dump_stream("oid") << oid;
+        if (op->hint == Transaction::OMAP_RMKEYS_HINT_SINGLE_DELETE) {
+          f->dump_bool("single_delete", true);
+        }
 	f->open_array_section("attrs");
 	for (auto& k : keys) {
 	  f->dump_string("", k.c_str());

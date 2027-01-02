@@ -1,0 +1,34 @@
+# io_sequence SD sequences with injected EC read errors (--testrecovery).
+# The injected shard is one more failure on top of the thrasher's: with the
+# default k=2 m=1 profile an active PG can be down to k shards, and the read
+# then fails with EIO. k=2 m=2 (min_size 3) leaves k readable shards.
+# min_size is set here because use-pool-config would take the facet's, which
+# is meant for the facet's own profile. One pass takes seconds; runs gives the
+# thrasher time, and each run recreates the pool.
+overrides:
+  ceph:
+    log-ignorelist:
+      - Error\(s\) ignored for
+      # a recovery read of the injected shard on the primary
+      - missing primary copy of
+  thrashosds:
+    disable_objectstore_tool_tests: true
+tasks:
+  - rados:
+      use-pool-config: true
+      clients: [client.0]
+      ec_pool: true
+      erasure_code_use_overwrites: true
+      num_zones: 1
+      min_size: 3
+      runs: 20
+      erasure_code_profile:
+        name: sdrec22profile
+        plugin: isa
+        technique: reed_sol_van
+        k: 2
+        m: 2
+        crush-failure-domain: osd
+      io_sequence:
+        args: [--sequence, '20,23', --parallel, '1', --testrecovery]
+  - print: "**** done io_sequence sd recovery"

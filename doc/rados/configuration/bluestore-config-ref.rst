@@ -423,6 +423,53 @@ OSD and run the following command:
 .. confval:: bluestore_rocksdb_cf
 .. confval:: bluestore_rocksdb_cfs
 
+.. _bluestore-rocksdb-single-deletes:
+
+RocksDB Single Deletes
+======================
+
+When BlueStore removes a key from RocksDB, it normally writes a tombstone: a
+delete record that stays in the database until compaction has merged it with
+every older version of the key. Keys that are written and removed at a high
+rate leave many tombstones, which compaction must read and rewrite. The PG log
+is one example: it removes its oldest entries as new ones arrive.
+
+RocksDB can instead remove a key with a *single delete*, which compaction drops
+together with the key's one earlier write. A single delete is correct only for
+a key that was written exactly once since it was last removed. If the key was
+written more than once, an older value can reappear.
+
+The OSD can remove trimmed PG log entries with single deletes. This is
+experimental and off by default. To enable it on an OSD, run the following
+command:
+
+    .. prompt:: bash #
+
+       ceph config set osd.N osd_pg_log_single_delete true
+
+The OSD uses single deletes only for log entries that it appended while it was
+running and that it wrote exactly once. It removes all other entries, such as
+those loaded at startup or rewritten by peering, with a regular delete, so the
+option can be changed on a running OSD. BlueStore uses single deletes for these
+keys while :confval:`bluestore_omap_single_delete` is ``true``, which is the
+default. Other object stores use a regular delete.
+
+To see the shape of an OSD's RocksDB database, run the following command:
+
+    .. prompt:: bash #
+
+       ceph tell osd.N dump_objectstore_lsm_stats
+
+For each column family, the output shows the estimated number of keys, the
+number of entries and deletions in its SST files, the SST and memtable sizes,
+and the files on each level. It also shows RocksDB's compaction counters. On an
+OSD with many SST files the command reads the properties of every file, so it
+takes longer. The ``single_delete`` counter of ``ceph tell osd.N perf dump
+rocksdb`` counts the single deletes that the OSD has issued.
+
+.. confval:: osd_pg_log_single_delete
+.. confval:: bluestore_omap_single_delete
+
 Throttling
 ==========
 

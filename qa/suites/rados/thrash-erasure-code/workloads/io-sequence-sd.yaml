@@ -1,0 +1,12 @@
+# io_sequence sequences that delete and recreate one name and compact
+overrides:
+  thrashosds:
+    disable_objectstore_tool_tests: true
+tasks:
+  - rados:
+      use-pool-config: true
+      clients: [client.0]
+      erasure_code_use_overwrites: true
+      io_sequence:
+        args: [--sequence, '20,23', --parallel, '4']
+  - print: "**** done io_sequence sd"

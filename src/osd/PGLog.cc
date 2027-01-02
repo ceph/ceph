@@ -63,7 +63,9 @@ void PGLog::IndexedLog::trim(
   set<eversion_t> *trimmed,
   set<string>* trimmed_dups,
   eversion_t *write_from_dups,
-  bool migration_src)
+  bool migration_src,
+  set<eversion_t> *trimmed_single,
+  set<string> *trimmed_dups_single)
 {
   lgeneric_subdout(cct, osd, 10) << "IndexedLog::trim s=" << s
                                  << " migration_src=" << migration_src << dendl;
@@ -95,7 +97,9 @@ void PGLog::IndexedLog::trim(
     if (e.version > s)
       break;
     lgeneric_subdout(cct, osd, 20) << "trim " << e << dendl;
-    if (trimmed)
+    if (trimmed_single && e.sd_state == pg_log_sd_state_t::ONCE)
+      trimmed_single->emplace(e.version);
+    else if (trimmed)
       trimmed->emplace(e.version);
 
     unindex(e);         // remove from index,
@@ -107,6 +111,11 @@ void PGLog::IndexedLog::trim(
 	*write_from_dups = e.version;
       }
       dups.push_back(pg_log_dup_t(e));
+      // An entry this OSD did not append may have had its dup key before
+      // (merge_log tail extension), and extra reqids share the dup's key.
+      if (e.sd_state != pg_log_sd_state_t::UNSAFE && e.extra_reqids.empty()) {
+        dups.back().sd_state = pg_log_sd_state_t::FRESH;
+      }
       index(dups.back());
       uint32_t idx = 0;
       for (const auto& extra : e.extra_reqids) {
@@ -164,7 +173,9 @@ void PGLog::IndexedLog::trim(
        max_dups_to_trim--) {
     const auto& e = *dups.begin();
     lgeneric_subdout(cct, osd, 20) << "trim dup " << e << dendl;
-    if (trimmed_dups)
+    if (trimmed_dups_single && e.sd_state == pg_log_sd_state_t::ONCE)
+      trimmed_dups_single->insert(e.get_key_name());
+    else if (trimmed_dups)
       trimmed_dups->insert(e.get_key_name());
     unindex(e);
     dups.pop_front();
@@ -235,7 +246,10 @@ void PGLog::trim(
       ceph_assert(trim_to <= info.last_complete);
 
     dout(10) << "trim " << log << " to " << trim_to << dendl;
-    log.trim(cct, trim_to, &trimmed, &trimmed_dups, &write_from_dups, migration_src);
+    const bool single = cct->_conf->osd_pg_log_single_delete;
+    log.trim(cct, trim_to, &trimmed, &trimmed_dups, &write_from_dups, migration_src,
+             single ? &trimmed_single : nullptr,
+             single ? &trimmed_dups_single : nullptr);
     info.log_tail = log.tail;
     if (log.complete_to != log.log.end())
       dout(10) << " after trim complete_to " << log.complete_to->version << dendl;
@@ -708,7 +722,9 @@ void PGLog::write_log_and_missing(
 	     << ", dirty_from: " << dirty_from
 	     << ", writeout_from: " << writeout_from
 	     << ", trimmed: " << trimmed
+             << ", trimmed_single: " << trimmed_single
 	     << ", trimmed_dups: " << trimmed_dups
+             << ", trimmed_dups_single: " << trimmed_dups_single
 	     << ", clear_divergent_priors: " << clear_divergent_priors
 	     << dendl;
     _write_log_and_missing(
@@ -718,6 +734,8 @@ void PGLog::write_log_and_missing(
       writeout_from,
       std::move(trimmed),
       std::move(trimmed_dups),
+      std::move(trimmed_single),
+      std::move(trimmed_dups_single),
       missing,
       !touched_log,
       require_rollback,
@@ -769,6 +787,8 @@ void PGLog::write_log_and_missing(
     eversion_t::max(),
     eversion_t(),
     eversion_t(),
+    set<eversion_t>(),
+    set<string>(),
     set<eversion_t>(),
     set<string>(),
     missing,
@@ -921,6 +941,8 @@ void PGLog::_write_log_and_missing(
   eversion_t writeout_from,
   set<eversion_t> &&trimmed,
   set<string> &&trimmed_dups,
+  set<eversion_t> &&trimmed_single,
+  set<string> &&trimmed_dups_single,
   const pg_missing_tracker_t &missing,
   bool touch_log,
   bool require_rollback,
@@ -949,21 +971,52 @@ void PGLog::_write_log_and_missing(
     to_remove.emplace(std::move(key));
   }
   trimmed.clear();
+  set<string> to_remove_single;
+  to_remove_single.swap(trimmed_dups_single);
+  for (auto& t : trimmed_single) {
+    string key = t.get_key_name();
+    if (log_keys_debug) {
+      auto it = log_keys_debug->find(key);
+      ceph_assert(it != log_keys_debug->end());
+      log_keys_debug->erase(it);
+    }
+    to_remove_single.emplace(std::move(key));
+  }
+  trimmed_single.clear();
+
+  // A key removed by a range delete and written again has a regular delete
+  // in its history, so it must never be single-deleted.
+  std::vector<std::pair<string, string>> removed_ranges;
+  auto rmkeyrange = [&](const string& first, const string& last) {
+    t.omap_rmkeyrange(coll, log_oid, first, last);
+    removed_ranges.emplace_back(first, last);
+  };
+  auto in_removed_range = [&](const string& key) {
+    for (auto& [first, last] : removed_ranges) {
+      if (key >= first && key < last) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto note_write = [&](auto& entry, const string& key) {
+    if (entry.sd_state == pg_log_sd_state_t::FRESH && !in_removed_range(key)) {
+      entry.sd_state = pg_log_sd_state_t::ONCE;
+    } else {
+      entry.sd_state = pg_log_sd_state_t::UNSAFE;
+    }
+  };
 
   if (touch_log)
     t.touch(coll, log_oid);
   if (dirty_to != eversion_t()) {
-    t.omap_rmkeyrange(
-      coll, log_oid,
-      eversion_t().get_key_name(), dirty_to.get_key_name());
+    rmkeyrange(eversion_t().get_key_name(), dirty_to.get_key_name());
     clear_up_to(log_keys_debug, dirty_to.get_key_name());
   }
   if (dirty_to != eversion_t::max() && dirty_from != eversion_t::max()) {
     ldpp_dout(dpp, 10) << "write_log_and_missing, clearing from "
 		       << dirty_from << dendl;
-    t.omap_rmkeyrange(
-      coll, log_oid,
-      dirty_from.get_key_name(), eversion_t::max().get_key_name());
+    rmkeyrange(dirty_from.get_key_name(), eversion_t::max().get_key_name());
     clear_after(log_keys_debug, dirty_from.get_key_name());
   }
 
@@ -972,7 +1025,9 @@ void PGLog::_write_log_and_missing(
        ++p) {
     bufferlist bl(sizeof(*p) * 2);
     p->encode_with_checksum(bl);
-    (*km)[p->get_key_name()] = std::move(bl);
+    string key = p->get_key_name();
+    note_write(*p, key);
+    (*km)[std::move(key)] = std::move(bl);
   }
 
   for (auto p = log.log.rbegin();
@@ -982,7 +1037,9 @@ void PGLog::_write_log_and_missing(
        ++p) {
     bufferlist bl(sizeof(*p) * 2);
     p->encode_with_checksum(bl);
-    (*km)[p->get_key_name()] = std::move(bl);
+    string key = p->get_key_name();
+    note_write(*p, key);
+    (*km)[std::move(key)] = std::move(bl);
   }
 
   if (log_keys_debug) {
@@ -1003,9 +1060,7 @@ void PGLog::_write_log_and_missing(
     dirty_to_dup.version = dirty_to_dups;
     ldpp_dout(dpp, 10) << __func__ << " remove dups min=" << min.get_key_name()
 		       << " to dirty_to_dup=" << dirty_to_dup.get_key_name() << dendl;
-    t.omap_rmkeyrange(
-      coll, log_oid,
-      min.get_key_name(), dirty_to_dup.get_key_name());
+    rmkeyrange(min.get_key_name(), dirty_to_dup.get_key_name());
   }
   if (dirty_to_dups != eversion_t::max() && dirty_from_dups != eversion_t::max()) {
     pg_log_dup_t max, dirty_from_dup;
@@ -1014,19 +1069,19 @@ void PGLog::_write_log_and_missing(
     ldpp_dout(dpp, 10) << __func__ << " remove dups dirty_from_dup="
 		       << dirty_from_dup.get_key_name()
 		       << " to max=" << max.get_key_name() << dendl;
-    t.omap_rmkeyrange(
-      coll, log_oid,
-      dirty_from_dup.get_key_name(), max.get_key_name());
+    rmkeyrange(dirty_from_dup.get_key_name(), max.get_key_name());
   }
 
   ldpp_dout(dpp, 10) << __func__ << " going to encode log.dups.size()="
 		     << log.dups.size() << dendl;
-  for (const auto& entry : log.dups) {
+  for (auto& entry : log.dups) {
     if (entry.version > dirty_to_dups)
       break;
     bufferlist bl;
     encode(entry, bl);
-    (*km)[entry.get_key_name()] = std::move(bl);
+    string key = entry.get_key_name();
+    note_write(entry, key);
+    (*km)[std::move(key)] = std::move(bl);
   }
   ldpp_dout(dpp, 10) << __func__ << " 1st round encoded log.dups.size()="
 		     << log.dups.size() << dendl;
@@ -1038,7 +1093,9 @@ void PGLog::_write_log_and_missing(
        ++p) {
     bufferlist bl;
     encode(*p, bl);
-    (*km)[p->get_key_name()] = std::move(bl);
+    string key = p->get_key_name();
+    note_write(*p, key);
+    (*km)[std::move(key)] = std::move(bl);
   }
   ldpp_dout(dpp, 10) << __func__ << " 2st round encoded log.dups.size()="
 		     << log.dups.size() << dendl;
@@ -1073,8 +1130,24 @@ void PGLog::_write_log_and_missing(
       (*km)["rollback_info_trimmed_to"]);
   }
 
+  // A single delete in the same transaction as a regular delete or a put of
+  // the key is not safe.
+  for (auto i = to_remove_single.begin(); i != to_remove_single.end();) {
+    if (to_remove.count(*i) || km->count(*i) || in_removed_range(*i)) {
+      ldpp_dout(dpp, 20) << __func__ << " " << *i
+                         << " removed with a regular delete" << dendl;
+      to_remove.insert(*i);
+      i = to_remove_single.erase(i);
+    } else {
+      ++i;
+    }
+  }
   if (!to_remove.empty())
     t.omap_rmkeys(coll, log_oid, to_remove);
+  if (!to_remove_single.empty()) {
+    ldpp_dout(dpp, 20) << __func__ << " single delete " << to_remove_single << dendl;
+    t.omap_rmkeys_single(coll, log_oid, to_remove_single);
+  }
   ldpp_dout(dpp, 10) << "end of " << __func__ << dendl;
 }
 

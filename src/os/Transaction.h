@@ -162,6 +162,13 @@ public:
     COLL_HINT_EXPECTED_NUM_OBJECTS = 1,
   };
 
+  // OP_OMAP_RMKEYS hint: every key was set exactly once and never removed
+  // with a regular delete, so the store may use a cheaper single delete.
+  // Stores and versions that don't know the hint do a regular delete.
+  enum {
+    OMAP_RMKEYS_HINT_SINGLE_DELETE = 1,
+  };
+
   struct Op {
     ceph_le32 op;
     ceph_le32 cid;
@@ -171,7 +178,7 @@ public:
     ceph_le32 dest_cid;
     ceph_le32 dest_oid;               //OP_CLONE, OP_CLONERANGE
     ceph_le64 dest_off;               //OP_CLONERANGE
-    ceph_le32 hint;                   //OP_COLL_HINT,OP_SETALLOCHINT
+    ceph_le32 hint;                   //OP_COLL_HINT,OP_SETALLOCHINT,OP_OMAP_RMKEYS
     ceph_le64 expected_object_size;   //OP_SETALLOCHINT
     ceph_le64 expected_write_size;    //OP_SETALLOCHINT
     ceph_le32 split_bits;             //OP_SPLIT_COLLECTION2,OP_COLL_SET_BITS,
@@ -1233,6 +1240,23 @@ public:
     _op->op = OP_OMAP_RMKEYS;
     _op->cid = _get_coll_id(cid);
     _op->oid = _get_object_id(oid);
+    encode(keys, data_misaligned_bl);
+    data.ops = data.ops + 1;
+  }
+
+  /// Remove keys from oid omap that were each set exactly once (see
+  /// OMAP_RMKEYS_HINT_SINGLE_DELETE)
+  void omap_rmkeys_single(
+    const coll_t &cid,
+    const ghobject_t &oid,
+    const std::set<std::string> &keys
+    ) {
+    using ceph::encode;
+    Op* _op = _get_next_op();
+    _op->op = OP_OMAP_RMKEYS;
+    _op->cid = _get_coll_id(cid);
+    _op->oid = _get_object_id(oid);
+    _op->hint = OMAP_RMKEYS_HINT_SINGLE_DELETE;
     encode(keys, data_misaligned_bl);
     data.ops = data.ops + 1;
   }

@@ -1,0 +1,12 @@
+release-notes:
+  section:
+    osd:
+      notes:
+        - |
+          The new option `osd_pg_log_single_delete` removes trimmed PG log
+          keys with a RocksDB SingleDelete, which leaves no tombstone. It is
+          experimental and defaults to `false`.
+        - |
+          The new OSD admin socket command `dump_objectstore_lsm_stats` shows
+          the RocksDB key, deletion, SST and compaction counts of the OSD's
+          store.

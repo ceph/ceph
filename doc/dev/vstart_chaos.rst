@@ -68,6 +68,10 @@ Environment
    Where runs write their output. Default: ``$CEPH_BUILD/chaos-runs``.
 ``CHAOS_SNAPS``
    Where ``-b`` puts snapshots. Default: ``$CEPH_BUILD/chaos-bins``.
+``CHAOS_BLOCK_SIZE``
+   Bytes in each OSD's block file. Default: 4 GiB. In a RAM filesystem the
+   files can end up fully allocated: eight OSDs then take about 37 GB at the
+   default and 21 GB at 2 GiB.
 
 ``env.sh`` also sets ``PATH``, ``LD_LIBRARY_PATH``, ``PYTHONPATH``,
 ``CEPH_CONF`` and ``CEPH_KEYRING``. To use the cluster from another shell::
@@ -234,6 +238,12 @@ run_chaos.sh options
    10 and ``debug_ms`` to 1 on every daemon, and ``-D osd:bluestore=1/20``
    sets ``debug_bluestore`` on the OSDs only.
 
+.. option:: -o KEY=VALUE
+
+   A ``ceph.conf`` option for every daemon, set before the cluster is
+   created, so that options read only at startup or at ``mkfs`` apply. Can
+   be repeated. For example, ``-o osd_pg_log_single_delete=true``.
+
 .. option:: -x
 
    Stop the cluster after the run. Default: leave it running.
@@ -259,7 +269,8 @@ Arguments after ``--`` go to ``chaos.py`` and override those that
 
    Comma-separated ``action=weight`` pairs; leave an action out to disable
    it. The actions are ``mark_down``, ``out_in``, ``kill_restart``,
-   ``upmap_items``, ``rm_upmap``, ``repeer``, ``deep_scrub``, ``reweight``,
+   ``upmap_items``, ``rm_upmap``, ``repeer``, ``deep_scrub``, ``compact``
+   (an OSD's database), ``reweight``,
    ``primary_affinity``, ``pg_num`` and, with two zones, ``upmap_zone``,
    ``upmap_flip``, ``zone_partial`` (erasure coded only) and
    ``zone_failover``. ``out_in`` and ``reweight`` apply only where each zone
@@ -269,7 +280,29 @@ Arguments after ``--`` go to ``chaos.py`` and override those that
 .. option:: --workloads LIST
 
    Default: ``rados,ioseq,rbd,probe``. ``ioseqrec`` adds a
-   ``ceph_test_rados_io_sequence --testrecovery`` client.
+   ``ceph_test_rados_io_sequence --testrecovery`` client. ``chaos.py``
+   refuses unknown workload names. For RocksDB single deletes, ``radossd``
+   adds a ``ceph_test_rados`` client that deletes and recreates 16 objects
+   (also with ``remove_create``) and checks every object and the listing at
+   the end, ``ioseqsd`` runs io_sequence sequences 20 to 23, and
+   ``ioseqsdrec`` runs them with ``--testrecovery``.
+
+   ``ioseqrec`` and ``ioseqsdrec`` inject a read error on one shard. That
+   shard, plus as many failures as the pool tolerates, leaves too few shards
+   to read. So they need an erasure coded pool with m of 2 or more, and
+   chaos then takes one fewer OSD than its usual budget. ``chaos.py``
+   refuses them on other pools.
+
+.. option:: --quiesce-compact
+
+   At each quiesce, compact every OSD's database before the deep scrubs.
+   Run with ``-o bluestore_async_db_compaction=false`` to have each
+   compaction finish before the scrubs start.
+
+.. option:: --single-delete-check
+
+   At each quiesce, stop the run if an OSD's RocksDB single delete checker
+   (``rocksdb_single_delete_check``) counted a violation.
 
 .. option:: --read-policies LIST
 
