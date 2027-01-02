@@ -852,6 +852,16 @@
 }
 
 {
+  lttng fd tracker, lost when liblttng-ust-common is unloaded (needs --keep-debuginfo=yes)
+  Memcheck:Leak
+  match-leak-kinds: definite
+  fun:malloc
+  ...
+  fun:lttng_ust_common_ctor
+  ...
+}
+
+{
   mgr lttng fd tracker reachable
   Memcheck:Leak
   match-leak-kinds: reachable
