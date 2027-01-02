@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The `radosgw-admin orphans find`, `orphans finish`, and
+          `orphans list-jobs` subcommands, deprecated since Octopus, have been
+          removed. Use the `rgw-orphan-list` tool instead. Intermediate results
+          left by earlier runs of `orphans find` are stored in the zone's log
+          pool as `orphan.index` and `orphan.scan.*` objects; remove them with
+          `rados rm` if they are no longer needed.
