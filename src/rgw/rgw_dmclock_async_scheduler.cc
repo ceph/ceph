@@ -50,6 +50,11 @@ int AsyncScheduler::schedule_request_impl(const client_id& client,
     async_request(client, params, time, cost, yield[ec]);
 
     if (ec){
+      // request_complete() runs for this request too, so count it until then
+      ++outstanding_requests;
+      if (auto c = counters(client_id::count)) {
+        c->inc(throttle_counters::l_outstanding);
+      }
       if (ec == boost::system::errc::resource_unavailable_try_again)
         return -EAGAIN;
       else
