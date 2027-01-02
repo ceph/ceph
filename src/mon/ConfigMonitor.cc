@@ -178,6 +178,51 @@ bool ConfigMonitor::preprocess_query(MonOpRequestRef op)
   return false;
 }
 
+void ConfigMonitor::format_entity_config(
+  const std::map<std::string, std::string, std::less<>>& config,
+  const std::unordered_map<std::string, ConfigMap::ValueSource>& src,
+  ceph::Formatter *f,
+  ceph::buffer::list *odata)
+{
+  TextTable tbl;
+  if (!f) {
+    tbl.define_column("WHO", TextTable::LEFT, TextTable::LEFT);
+    tbl.define_column("MASK", TextTable::LEFT, TextTable::LEFT);
+    tbl.define_column("LEVEL", TextTable::LEFT, TextTable::LEFT);
+    tbl.define_column("OPTION", TextTable::LEFT, TextTable::LEFT);
+    tbl.define_column("VALUE", TextTable::LEFT, TextTable::LEFT);
+    tbl.define_column("RO", TextTable::LEFT, TextTable::LEFT);
+  } else {
+    f->open_object_section("config");
+  }
+  for (const auto& [opt_name, opt_val] : config) {
+    const auto& s = src.at(opt_name);
+    if (!f) {
+      tbl << s.section;
+      tbl << s.option->mask.to_str();
+      tbl << Option::level_to_str(s.option->opt->level);
+      tbl << opt_name;
+      tbl << opt_val;
+      tbl << (s.option->opt->can_update_at_runtime() ? "" : "*");
+      tbl << TextTable::endrow;
+    } else {
+      f->open_object_section(opt_name.c_str());
+      f->dump_string("value", opt_val);
+      f->dump_string("section", s.section);
+      f->dump_object("mask", s.option->mask);
+      f->dump_bool("can_update_at_runtime",
+                   s.option->opt->can_update_at_runtime());
+      f->close_section();
+    }
+  }
+  if (!f) {
+    odata->append(stringify(tbl));
+  } else {
+    f->close_section();
+    f->flush(*odata);
+  }
+}
+
 bool ConfigMonitor::preprocess_command(MonOpRequestRef op)
 {
   auto m = op->get_req<MMonCommand>();
@@ -370,47 +415,7 @@ bool ConfigMonitor::preprocess_command(MonOpRequestRef op)
       odata.append("\n");
     } else {
       // dump all (non-default) values for this entity
-      TextTable tbl;
-      if (!f) {
-	tbl.define_column("WHO", TextTable::LEFT, TextTable::LEFT);
-	tbl.define_column("MASK", TextTable::LEFT, TextTable::LEFT);
-	tbl.define_column("LEVEL", TextTable::LEFT, TextTable::LEFT);
-	tbl.define_column("OPTION", TextTable::LEFT, TextTable::LEFT);
-	tbl.define_column("VALUE", TextTable::LEFT, TextTable::LEFT);
-	tbl.define_column("RO", TextTable::LEFT, TextTable::LEFT);
-      } else {
-	f->open_object_section("config");
-      }
-      auto p = config.begin();
-      auto q = src.begin();
-      for (; p != config.end(); ++p, ++q) {
-	if (name.size() && p->first != name) {
-	  continue;
-	}
-	if (!f) {
-	  tbl << q->second.section;
-	  tbl << q->second.option->mask.to_str();
-	  tbl << Option::level_to_str(q->second.option->opt->level);
-	  tbl << p->first;
-	  tbl << p->second;
-	  tbl << (q->second.option->opt->can_update_at_runtime() ? "" : "*");
-	  tbl << TextTable::endrow;
-	} else {
-	  f->open_object_section(p->first.c_str());
-	  f->dump_string("value", p->second);
-	  f->dump_string("section", q->second.section);
-	  f->dump_object("mask", q->second.option->mask);
-	  f->dump_bool("can_update_at_runtime",
-		       q->second.option->opt->can_update_at_runtime());
-	  f->close_section();
-	}
-      }
-      if (!f) {
-	odata.append(stringify(tbl));
-      } else {
-	f->close_section();
-	f->flush(odata);
-      }
+      format_entity_config(config, src, f.get(), &odata);
     }
   } else if (prefix == "config log") {
     int64_t num = 10;
