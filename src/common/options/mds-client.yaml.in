@@ -5,7 +5,7 @@ options:
 - name: client_cache_size
   type: size
   level: basic
-  desc: soft maximum number of directory entries in client cache
+  desc: Soft maximum number of directory entries in client cache
   fmt_desc: Set the number of inodes that the client keeps in the metadata cache.
   default: 16_K
   services:
@@ -14,7 +14,7 @@ options:
 - name: client_cache_mid
   type: float
   level: advanced
-  desc: mid-point of client cache LRU
+  desc: Mid-point of client cache LRU
   fmt_desc: Set client cache midpoint. The midpoint splits the least recently used
     lists into a hot and warm list.
   default: 0.75
@@ -33,7 +33,7 @@ options:
 - name: client_mount_timeout
   type: secs
   level: advanced
-  desc: timeout for mounting CephFS (seconds)
+  desc: Seconds to wait for a CephFS mount to complete
   fmt_desc: Set the timeout in seconds for CephFS mounts.
   default: 5_min
   services:
@@ -41,7 +41,7 @@ options:
 - name: client_tick_interval
   type: secs
   level: dev
-  desc: seconds between client upkeep ticks
+  desc: Seconds between client upkeep ticks
   fmt_desc: Set the interval in seconds between capability renewal and other upkeep iterations.
   default: 1
   services:
@@ -171,7 +171,7 @@ options:
 - name: client_quota_df
   type: bool
   level: advanced
-  desc: show quota usage for statfs (df)
+  desc: Show quota usage for statfs (df)
   fmt_desc: Report root directory quota for the ``statfs`` operation.
   default: true
   services:
@@ -415,7 +415,7 @@ options:
 - name: fuse_big_writes
   type: bool
   level: advanced
-  desc: big_writes is deprecated in libfuse 3.0.0
+  desc: Big_writes is deprecated in libfuse 3.0.0
   default: true
   services:
   - mds_client
@@ -501,7 +501,7 @@ options:
 - name: client_die_on_failed_dentry_invalidate
   type: bool
   level: advanced
-  desc: kill the client when no dentry invalidation options are available
+  desc: Kill the client when no dentry invalidation options are available
   long_desc: The CephFS client requires a mechanism to invalidate dentries in the
     caller (e.g. the kernel for ceph-fuse) when capabilities must be recalled. If
     the client cannot do this then the MDS cache cannot shrink which can cause the

@@ -5,7 +5,7 @@ options:
 - name: cephfs_mirror_max_concurrent_directory_syncs
   type: uint
   level: advanced
-  desc: maximum number of concurrent snapshot synchronization crawler threads
+  desc: Maximum number of concurrent snapshot synchronization crawler threads
   long_desc: Maximum number of directory snapshots that can be crawled concurrently
     by cephfs-mirror daemon. Controls the number of synchronization crawler threads.
     Note that the crawler threads also do entry operations like directory creations,
@@ -17,7 +17,7 @@ options:
 - name: cephfs_mirror_max_datasync_threads
   type: uint
   level: advanced
-  desc: maximum number of concurrent snapshot data synchronization threads
+  desc: Maximum number of concurrent snapshot data synchronization threads
   long_desc: Specifies the maximum number of worker threads in the CephFS mirror
     data synchronization thread pool. These threads process file synchronization tasks
     produced by crawler threads for mirrored directory snapshots.
@@ -28,7 +28,7 @@ options:
 - name: cephfs_mirror_distribute_datasync_threads
   type: bool
   level: advanced
-  desc: distribute data synchronization threads evenly across multiple snapshots
+  desc: Distribute data synchronization threads evenly across multiple snapshots
   long_desc: Controls how datasync worker threads are scheduled when multiple snapshots are
     queued for synchronization. When enabled, worker threads are distributed fairly across
     active snapshots, preventing a single large snapshot from monopolizing all available
@@ -43,7 +43,7 @@ options:
 - name: cephfs_mirror_datasync_files_per_batch
   type: uint
   level: advanced
-  desc: maximum number of files processed by datasync threads per scheduling cycle before yielding
+  desc: Maximum number of files processed by datasync threads per scheduling cycle before yielding
   long_desc: Defines the maximum number of files a data synchronization thread will process for a
     specific snapshot before yielding the thread to re-check scheduling logic. This is applicable
     only when cephfs_mirror_distribute_datasync_threads is enabled. This batch size determines the
@@ -57,7 +57,7 @@ options:
 - name: cephfs_mirror_blockdiff_min_file_size
   type: size
   level: advanced
-  desc: minimum file size threshold in bytes above which block-level diff is used during CephFS mirroring
+  desc: Minimum file size threshold in bytes above which block-level diff is used during CephFS mirroring
   long_desc: Defines the minimum file size, in bytes, required for CephFS mirroring to use block-level
     delta synchronization instead of performing a full file copy. When a file's size is greater than
     this threshold, the mirroring engine attempts to synchronize only the modified block extents between
@@ -69,7 +69,7 @@ options:
 - name: cephfs_mirror_action_update_interval
   type: secs
   level: advanced
-  desc: interval for driving asynchronous mirror actions
+  desc: Interval for driving asynchronous mirror actions
   long_desc: Interval in seconds to process pending mirror update actions.
   default: 2
   services:
@@ -78,7 +78,7 @@ options:
 - name: cephfs_mirror_restart_mirror_on_blocklist_interval
   type: secs
   level: advanced
-  desc: interval to restart blocklisted instances
+  desc: Interval to restart blocklisted instances
   long_desc: Interval in seconds to restart blocklisted mirror instances. Setting
     to zero (0) disables restarting blocklisted instances.
   default: 30
@@ -88,7 +88,7 @@ options:
 - name: cephfs_mirror_max_snapshot_sync_per_cycle
   type: uint
   level: advanced
-  desc: number of snapshots to mirror in one cycle
+  desc: Number of snapshots to mirror in one cycle
   long_desc: Maximum number of snapshots to mirror when a directory is picked up for
     mirroring by worker threads.
   default: 3
@@ -98,7 +98,7 @@ options:
 - name: cephfs_mirror_directory_scan_interval
   type: uint
   level: advanced
-  desc: interval to scan directories to mirror snapshots
+  desc: Interval to scan directories to mirror snapshots
   long_desc: Interval in seconds to scan configured directories for snapshot mirroring.
   default: 10
   services:
@@ -107,7 +107,7 @@ options:
 - name: cephfs_mirror_tick_interval
   type: secs
   level: advanced
-  desc: interval for the per-peer mirroring tick thread
+  desc: Interval for the per-peer mirroring tick thread
   long_desc: Interval in seconds for the per-peer tick thread that runs periodic
     mirroring work. The value is re-read each iteration so configuration changes
     take effect without restarting the daemon.
@@ -118,8 +118,8 @@ options:
 - name: cephfs_mirror_checkpoint_keep_count
   type: uint
   level: advanced
-  desc: completed mirroring checkpoints to retain per directory
-  long_desc: when more than this many COMPLETE checkpoints exist under a mirrored
+  desc: Completed mirroring checkpoints to retain per directory
+  long_desc: When more than this many COMPLETE checkpoints exist under a mirrored
     directory, initialize_checkpoints() removes the oldest ones (by snapshot id),
     keeping only the newest. That path runs lazily from the tick thread when a
     directory is acquired or a checkpoint is added (not on every tick), so the
@@ -133,7 +133,7 @@ options:
 - name: cephfs_mirror_max_consecutive_failures_per_directory
   type: uint
   level: advanced
-  desc: consecutive failed directory synchronization attempts before marking a directory
+  desc: Consecutive failed directory synchronization attempts before marking a directory
     as "failed"
   long_desc: Number of consecutive snapshot synchronization failures to mark a directory
     as "failed". Failed directories are retried for synchronization less frequently.
@@ -144,7 +144,7 @@ options:
 - name: cephfs_mirror_retry_failed_directories_interval
   type: uint
   level: advanced
-  desc: failed directory retry interval for synchronization
+  desc: Failed directory retry interval for synchronization
   long_desc: Interval in seconds to retry synchronization for failed directories.
   default: 60
   services:
@@ -153,7 +153,7 @@ options:
 - name: cephfs_mirror_restart_mirror_on_failure_interval
   type: secs
   level: advanced
-  desc: interval to restart failed mirror instances
+  desc: Interval to restart failed mirror instances
   long_desc: Interval in seconds to restart failed mirror instances. Setting to zero
     (0) disables restarting failed mirror instances.
   default: 20
@@ -163,7 +163,7 @@ options:
 - name: cephfs_mirror_mount_timeout
   type: secs
   level: advanced
-  desc: timeout for mounting primary/secondary Ceph file system
+  desc: Timeout for mounting primary/secondary Ceph file system
   long_desc: Timeout in seconds for mounting primary or secondary (remote) Ceph file system
     by the cephfs-mirror daemon. Setting this to a higher value could result in the mirror
     daemon getting stalled when mounting a file system if the cluster is not reachable. This
