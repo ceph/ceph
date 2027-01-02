@@ -8,7 +8,7 @@
 
 Ceph is software that redundantly stores data across multiple servers. Clients
 access data via the network. In a cluster set up as recommended, the loss of
-one disk or one server loses nothing.
+one disk or one server causes no data loss.
 
 What the Words Mean
 ===================
@@ -42,25 +42,25 @@ Ceph offers three ways of storing data, all on the same object store,
    * - Interface
      - What it gives you
      - Typical use
-   * - :term:`CephFS<Ceph File System>`
+   * - :term:`Ceph File System (CephFS)<Ceph File System>`
      - A shared file system that behaves like a local Linux file system
-       (POSIX-compatible)
+       (POSIX-compliant)
      - Home directories, shared project data, NFS and SMB exports
-   * - :term:`RBD`
+   * - :term:`RADOS Block Device (RBD)<RBD>`
      - Block devices (virtual disks)
      - Disks for virtual machines and containers
-   * - :term:`RGW<Ceph Object Gateway>`
-     - An object store with S3-compatible and Swift-compatible APIs
+   * - :term:`Ceph Object Gateway (RGW)<Ceph Object Gateway>`
+     - An object store with S3- and Swift-compatible APIs
      - Backups, media, data lakes, cloud-native applications
 
 What Runs the Cluster
 =====================
 
 A cluster is run by :term:`Monitors <Ceph Monitor>`, :term:`Managers <Ceph
-Manager>`, and :term:`OSDs <Ceph OSD>`, plus :term:`Metadata Servers <Ceph
-Metadata Server>` for CephFS and :term:`Object Gateways <Ceph Object Gateway>`
-for object storage. See :ref:`ceph-cluster-components` for what each one does
-and how many you need.
+Manager>`, and :term:`OSDs <Ceph OSD>`. It also runs :term:`Metadata Servers
+<Ceph Metadata Server>` when CephFS is used, and :term:`Object Gateways
+<Ceph Object Gateway>` when object storage is used. See
+:ref:`ceph-cluster-components` for what each one does and how many you need.
 
 Pools and Placement Groups
 ==========================
