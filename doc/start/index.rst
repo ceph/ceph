@@ -29,7 +29,8 @@ pages hold the numbers you need while you plan.
    get-involved
    documenting-ceph
 
-.. rubric:: Learn
+Learn
+=====
 
 Read these before you install anything.
 
@@ -39,7 +40,8 @@ Read these before you install anything.
 - :ref:`Architecture <architecture>`: how Ceph stores data, places it with
   :term:`CRUSH`, and recovers from failures.
 
-.. rubric:: Set Up
+Set Up
+======
 
 - :ref:`Deploying a Single-Host Test Cluster <quick-start-cephadm>`: a working
   cluster on one machine, for learning and testing.
@@ -48,7 +50,8 @@ Read these before you install anything.
 - :ref:`Storing Objects with the Ceph Object Gateway <quick-rgw>`: a first S3
   bucket on the new cluster.
 
-.. rubric:: Look Up
+Look Up
+========
 
 - :ref:`Hardware Recommendations <hardware-recommendations>`: how to choose
   CPUs, memory, storage devices, and networks for a cluster.
@@ -69,7 +72,8 @@ Read these before you install anything.
 - :doc:`Glossary </glossary>`: definitions of the terms used throughout this
   documentation.
 
-.. rubric:: Next Steps
+Next Steps
+==========
 
 - Deploy a production cluster. See :ref:`cephadm_deploying_new_cluster`, or
   :ref:`install-overview` for the other installation methods, including Rook
@@ -80,7 +84,8 @@ Read these before you install anything.
   :ref:`Ceph Object Gateway <object-gateway>`, or
   :ref:`Ceph CSI <ceph-csi>` for Kubernetes.
 
-.. rubric:: Additional Resources
+Additional Resources
+====================
 
 - :ref:`Ceph Community Channels <get-involved>`: mailing lists, chat channels, and
   events.
