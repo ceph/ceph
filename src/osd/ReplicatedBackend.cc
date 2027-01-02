@@ -1403,7 +1403,7 @@ void ReplicatedBackend::do_repop(OpRequestRef op)
 
   // flag set to true during async recovery
   bool async = false;
-  pg_missing_tracker_t pmissing = get_parent()->get_local_missing();
+  const pg_missing_tracker_t &pmissing = get_parent()->get_local_missing();
   if (pmissing.is_missing(soid)) {
     async = true;
     dout(30) << __func__ << " is_missing " << pmissing.is_missing(soid) << dendl;
