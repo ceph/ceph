@@ -3138,6 +3138,30 @@ TEST(BufferList, ZeroSizedPtrRebuild) {
   EXPECT_TRUE(bl.is_contiguous());
 }
 
+// Zero-length bptrs at an aligned address next to a buffer that is already
+// aligned and sized need no copy, but must still be dropped
+TEST(BufferList, ZeroSizedAlignedPtrRebuild) {
+  for (bool empty_first : {true, false}) {
+    bufferlist empty;
+    empty.reserve(CEPH_PAGE_SIZE);
+    bufferptr full(buffer::create_aligned(4096, 4096));
+    full.zero();
+    bufferlist bl;
+    if (empty_first) {
+      bl.append(empty);
+      bl.append(full);
+    } else {
+      bl.append(full);
+      bl.append(empty);
+    }
+    ASSERT_EQ(2, bl.get_num_buffers());
+    ASSERT_EQ(4096, bl.length());
+    bl.rebuild_aligned_size_and_memory(4096, 32, 1);
+    EXPECT_TRUE(bl.is_contiguous()) << "empty_first " << empty_first;
+    EXPECT_EQ(4096, bl.length());
+  }
+}
+
 /*
  * Local Variables:
  * compile-command: "cd .. ; make unittest_bufferlist && 

@@ -175,6 +175,37 @@ TEST(ErasureCodeTest, encode_misaligned_non_contiguous)
   }
 }
 
+// A shard read can return a zero-length bufferptr at an aligned address
+// ahead of a chunk that is already aligned and sized (tracker 76466)
+TEST(ErasureCodeTest, encode_zero_length_ptr_before_aligned_chunk)
+{
+  int k = 2;
+  int m = 1;
+  unsigned chunk_size = ErasureCode::SIMD_ALIGN * 128;
+  ErasureCodeTest erasure_code(k, m, chunk_size);
+
+  shard_id_set want_to_encode;
+  want_to_encode.insert_range(shard_id_t(0), erasure_code.get_chunk_count());
+  bufferlist in;
+  {
+    bufferlist empty;
+    empty.reserve(CEPH_PAGE_SIZE);
+    in.append(empty);
+  }
+  for (int i = 0; i < k; i++) {
+    bufferptr ptr(buffer::create_aligned(chunk_size, ErasureCode::SIMD_ALIGN));
+    ptr.zero();
+    in.append(ptr);
+  }
+  ASSERT_EQ(k + 1, (int)in.get_num_buffers());
+  ASSERT_EQ(k * chunk_size, in.length());
+  shard_id_map<bufferlist> encoded(k + m);
+  ASSERT_EQ(0, erasure_code.encode(want_to_encode, in, &encoded));
+  for (shard_id_t i; i < erasure_code.get_chunk_count(); ++i) {
+    ASSERT_TRUE(encoded[i].is_contiguous());
+  }
+}
+
 // A profile records a zone type only when it is given: the Monitor resolves
 // the default, and a rule over zones needs the zone type it is given.
 TEST(ErasureCodeTest, zone_failure_domain_comes_from_the_caller)
