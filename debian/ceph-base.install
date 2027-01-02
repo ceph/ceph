@@ -7,6 +7,7 @@ usr/bin/crushtool
 usr/bin/monmaptool
 usr/bin/osdmaptool
 usr/bin/ceph-kvstore-tool
+usr/bin/ceph-tso
 usr/libexec/ceph/ceph_common.sh
 usr/libexec/ceph/block-device-health
 usr/lib/ceph/erasure-code/*

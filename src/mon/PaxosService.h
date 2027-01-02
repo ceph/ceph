@@ -291,6 +291,13 @@ public:
    * @{
    */
   /**
+   * Whether this service should commit its initial version (version 1) when
+   * last_committed == 0. Override to gate on quorum mon features during
+   * rolling upgrades so mixed-version quorums stay scrub/sync compatible.
+   */
+  virtual bool should_create_initial() const { return true; }
+
+  /**
    * Create the initial state for your system.
    *
    * In some of ours the state is actually set up elsewhere so this does
