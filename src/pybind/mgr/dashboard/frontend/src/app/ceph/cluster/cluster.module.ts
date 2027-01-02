@@ -70,6 +70,7 @@ import { HostsComponent } from './hosts/hosts.component';
 import { InventoryDevicesComponent } from './inventory/inventory-devices/inventory-devices.component';
 import { InventoryComponent } from './inventory/inventory.component';
 import { LogsComponent } from './logs/logs.component';
+import { CentralizedLogComponent } from './logs/centralized-log/centralized-log.component';
 import { MgrModulesModule } from './mgr-modules/mgr-modules.module';
 import { MonitorComponent } from './monitor/monitor.component';
 import { OsdCreationPreviewModalComponent } from './osd/osd-creation-preview-modal/osd-creation-preview-modal.component';
@@ -158,7 +159,8 @@ import { TextInputListComponent } from '~/app/shared/components/text-input-list/
     LayerModule,
     AccordionModule,
     MenuButtonModule,
-    ContextMenuModule
+    ContextMenuModule,
+    CentralizedLogComponent
   ],
   declarations: [
     MonitorComponent,
