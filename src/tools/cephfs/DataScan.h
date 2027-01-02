@@ -258,6 +258,7 @@ protected:
   fs_cluster_id_t fscid;
 
   std::string get_progress_operation_name(std::string_view op_name) const;
+  void enable_progress_tracker(ProgressTracker& tracker) const;
 
   // IoCtx for data pool (where we scrape file backtraces from)
   librados::IoCtx data_io;
@@ -309,8 +310,11 @@ protected:
   bool force_init;
   // Only scan inodes without this scrub tag
   std::string filter_tag;
-  // Interval to update progress
-  ProgressTracker::duration progress_update_interval;
+  // Interval to update progress (console and ceph -s); set via --progress_update_interval
+  ProgressTracker::duration progress_update_interval =
+      std::chrono::duration_cast<ProgressTracker::duration>(
+          std::chrono::seconds(5));
+  bool progress_update_interval_set = false;
 
   /**
      * @param r set to error on valid key with invalid value
