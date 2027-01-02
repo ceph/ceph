@@ -1166,7 +1166,7 @@ int BlueFS::mount()
     _check_vselector_LNF();
   }
 
-  conf_wal_envelope_mode = cct->_conf.get_val<bool>("bluefs_wal_envelope_mode");
+  conf_wal_envelope_mode = _get_wal_envelope_mode_at_mount();
   log.uses_envelope_mode = conf_wal_envelope_mode;
   // init freelist
   for (auto& p : nodes.file_map) {
@@ -1317,6 +1317,40 @@ void BlueFS::get_devices(set<string> *ls)
       bdev[i]->get_devices(ls);
     }
   }
+}
+
+bool BlueFS::_get_wal_envelope_mode_at_mount()
+{
+  constexpr std::string_view opt = "bluefs_wal_envelope_mode";
+  bool conf_value = cct->_conf.get_val<bool>(opt);
+  if (!cct->_conf->no_mon_config) {
+    return conf_value;
+  }
+  for (int level = CONF_MON; level < CONF_FINAL; ++level) {
+    if (cct->_conf->get_value(opt, level).second) {
+      return conf_value;
+    }
+  }
+  // Offline tools such as ceph-bluestore-tool and ceph-objectstore-tool
+  // do not load the monitor's config database, so they cannot see an
+  // operator's "ceph config set osd bluefs_wal_envelope_mode false".
+  // When nothing else sets the option either, its compiled-in default
+  // says nothing about what the operator wants.  Keep the encoding the
+  // store already uses instead of silently switching new WAL files (and
+  // the superblock version) back to envelope mode.
+  bool store_uses_envelope = false;
+  for (auto& [ino, file] : nodes.file_map) {
+    if (file->envelope_mode()) {
+      store_uses_envelope = true;
+      break;
+    }
+  }
+  if (store_uses_envelope != conf_value) {
+    dout(1) << __func__ << " " << opt << " is not set and the monitor config"
+            << " was not loaded, keeping the store's WAL encoding ("
+            << (store_uses_envelope ? "envelope" : "plain") << ")" << dendl;
+  }
+  return store_uses_envelope;
 }
 
 int BlueFS::fsck()
