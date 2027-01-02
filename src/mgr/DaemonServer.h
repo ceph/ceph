@@ -248,6 +248,7 @@ private:
   Context *tick_event;
   void tick();
   void maybe_adjust_stats_period();
+  void drop_tuned_stats_period();
   void schedule_tick_locked(double delay_sec);
   std::atomic<bool> shutting_down = false;
 
@@ -402,6 +403,11 @@ public:
   bool was_changed_by_user(int64_t current_period) const {
     return changed_stats_period != current_period;
   }
+
+  int64_t get_baseline_period() const { return baseline_period; }
+
+  // true while our own override of mgr_stats_period is in place
+  bool is_tuned() const { return changed_stats_period != baseline_period; }
   
   bool should_check_now(utime_t now, double tick_period) {
     if (now - last_period_check > tick_period * 5) {
