@@ -374,12 +374,6 @@ bool ReplicatedBackend::ec_can_decode(
   return false;
 }
 
-shard_id_map<bufferlist> ReplicatedBackend::ec_encode_acting_set(
-    const bufferlist &in_bl) const {
-  ceph_abort_msg("encode is not used by replica pool");
-  return {0};
-}
-
 shard_id_map<bufferlist> ReplicatedBackend::ec_decode_acting_set(
     const shard_id_map<bufferlist> &shard_map, int chunk_size) const {
   ceph_abort_msg("decode is not used by replica pool");

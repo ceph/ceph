@@ -362,7 +362,7 @@ struct object_evaluation_t {
   // the actual data digest, but the OI's recorded data_digest differs.
   // The OI is fixed in-place via missing_digest (no object push needed),
   // and the object is not counted as inconsistent.
-  // Matches classic ScrubBackend::m_current_obj.fix_digest.
+  // Matches classic object_scrub_data_t::fix_digest (scrub_backend.h).
   bool fix_digest{false};
 };
 object_evaluation_t evaluate_object(
@@ -402,9 +402,15 @@ object_evaluation_t evaluate_object(
     return (shard_info.errors & ~digest_errors) != 0;
   };
 
-  // Match classic scrub_backend::select_auth_object(): choose authoritative
-  // shard among error-free candidates by highest object_info version, then by
-  // digest richness as a tie-breaker.
+  // Choose the authoritative shard among the error-free candidates by
+  // highest object_info version, then by digest richness as a tie-breaker.
+  // This mirrors the selection formerly performed by classic's
+  // ScrubBackend::select_auth_object().
+  // Note: the classic scrub backend has since moved to selecting the
+  // authoritative shard by voting (for each of the object's attributes,
+  // the value held by most of the candidate shards wins), and no longer
+  // disqualifies shards that can be read but are not self-consistent.
+  // The two implementations might now select different shards.
   shard_evaluation_t* preferred_auth = nullptr;
   for (auto& cand : shards) {
     if (has_auth_blocking_errors(cand.shard_info) ||
@@ -438,8 +444,10 @@ object_evaluation_t evaluate_object(
   // Get actual size from authoritative shard
   ret.size = auth_eval.shard_info.size;
 
-  // Match classic behavior: only an error-free shard is eligible as
-  // authoritative source. If no such shard exists, comparisons are skipped.
+  // Only an error-free shard is eligible as authoritative source. If no
+  // such shard exists, comparisons are skipped.
+  // (That was the classic behavior, too, prior to its vote-based selection.
+  // Classic would now fall back to the least damaged of the readable shards.)
   bool use_auth = !has_auth_blocking_errors(auth_eval.shard_info);
   // For head objects, if auth_eval doesn't have a snapset but another shard does,
   // we must still re-evaluate to pick the correct authority.
@@ -463,7 +471,8 @@ object_evaluation_t evaluate_object(
         actual_auth->object_info->size > policy.max_object_size) {
       iow.set_size_too_large();
     }
-    // Classic selects auth only from error-free candidates.
+    // The auth is only selected from the error-free candidates (see the
+    // note above re the current classic behavior).
     if (!has_auth_blocking_errors(actual_auth->shard_info)) {
       actual_auth->shard_info.selected_oi = true;
     }
@@ -503,7 +512,7 @@ object_evaluation_t evaluate_object(
     // Compare all other shards against the authoritative one.
     // Track digest_match: true iff all shards agree on the actual data digest
     // (no DATA_DIGEST_MISMATCH in any cross-shard comparison).
-    // Matches classic auth_selection_t::digest_match (scrub_backend.cc).
+    // Matches classic object_scrub_data_t::digest_match (scrub_backend.h).
     bool digest_match = true;
     std::for_each(
       shards.begin(), shards.end(),

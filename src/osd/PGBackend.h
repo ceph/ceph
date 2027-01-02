@@ -456,8 +456,6 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      return false; // Only EC can have be ec optimized!
    }
    virtual bool ec_can_decode(const shard_id_set &available_shards) const = 0;
-   virtual shard_id_map<bufferlist> ec_encode_acting_set(
-       const bufferlist &in_bl) const = 0;
    virtual shard_id_map<bufferlist> ec_decode_acting_set(
        const shard_id_map<bufferlist> &shard_map, int chunk_size) const = 0;
    virtual ECUtil::stripe_info_t ec_get_sinfo() const = 0;

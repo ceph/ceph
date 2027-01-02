@@ -258,6 +258,7 @@ def task(ctx, config):
           - 'candidate had a stat error'
           - 'candidate had a read error'
           - 'deep-scrub 0 missing, 1 inconsistent objects'
+          - '[0-9]+ missing, [0-9]+ inconsistent objects, [0-9]+ unrecoverable objects'
           - 'deep-scrub 0 missing, 4 inconsistent objects'
           - 'deep-scrub [0-9]+ errors'
           - '!= omap_digest'

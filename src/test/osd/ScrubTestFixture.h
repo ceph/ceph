@@ -101,10 +101,6 @@ class MockPgScrubBeListener : public Scrub::PgScrubBeListener {
     return backend->ec_can_decode(available_shards);
   }
 
-  shard_id_map<bufferlist> ec_encode_acting_set(const bufferlist& bl) const override {
-    return backend->ec_encode_acting_set(bl);
-  }
-
   shard_id_map<bufferlist> ec_decode_acting_set(
       const shard_id_map<bufferlist>& shard_map,
       int chunk_size) const override {
