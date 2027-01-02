@@ -2342,7 +2342,10 @@ std::unique_ptr<Writer> POSIXDriver::get_atomic_writer(const DoutPrefixProvider 
 				  uint64_t olh_epoch,
 				  const std::string& unique_tag)
 {
-
+  if (_head_obj->get_bucket()->get_info().versioning_enabled() &&
+      !_head_obj->have_instance()) {
+    _head_obj->gen_rand_obj_instance_name();
+  }
   return std::make_unique<POSIXAtomicWriter>(dpp, y, _head_obj, this, owner, ptail_placement_rule, olh_epoch, unique_tag);
 }
 
@@ -3341,6 +3344,10 @@ int POSIXObject::copy_object(const ACLOwner& owner,
     ldpp_dout(dpp, 10) << "destination If-Match/If-None-Match not supported on the POSIX driver" << dendl;
     return -ERR_NOT_IMPLEMENTED;
   }
+  if (db->get_info().versioning_enabled() &&
+      !dest_object->have_instance()) {
+    dest_object->gen_rand_obj_instance_name();
+  }
   bool has_instance = !get_key().instance.empty();
 
   // Source must exist, and we need to know if it's a shadow obj
@@ -4289,6 +4296,8 @@ int POSIXMultipartUpload::list_parts(const DoutPrefixProvider *dpp, CephContext 
     return ret;
   }
 
+  driver->get_bucket_cache()->invalidate_bucket(dpp, shadow->get_name());
+
   rgw::sal::Bucket::ListParams params;
   rgw::sal::Bucket::ListResults results;
 
@@ -4356,6 +4365,10 @@ int POSIXMultipartUpload::complete(const DoutPrefixProvider *dpp,
             const char *if_match,
             const char *if_nomatch)
 {
+  if (bucket->get_info().versioning_enabled() &&
+      !target_obj->have_instance()) {
+    target_obj->gen_rand_obj_instance_name();
+  }
   char final_etag[CEPH_CRYPTO_MD5_DIGESTSIZE];
   MD5 hash;
   // Allow use of MD5 digest in FIPS mode for non-cryptographic purposes
