@@ -12482,6 +12482,60 @@ TEST_F(TestLibRBD, ZeroOverlapFlatten) {
   ASSERT_EQ(0, clone_image.flatten());
 }
 
+TEST_F(TestLibRBD, ZeroOverlapFlattenWithSnapshot) {
+  REQUIRE_FEATURE(RBD_FEATURE_LAYERING | RBD_FEATURE_DEEP_FLATTEN);
+
+  librados::IoCtx ioctx;
+  ASSERT_EQ(0, _rados.ioctx_create(m_pool_name.c_str(), ioctx));
+
+  librbd::RBD rbd;
+  std::string parent_name = get_temp_image_name();
+  uint64_t size = 2 << 20;
+  int order = 0;
+  ASSERT_EQ(0, create_image_pp(rbd, ioctx, parent_name.c_str(), size, &order));
+
+  librbd::Image parent_image;
+  ASSERT_EQ(0, rbd.open(ioctx, parent_image, parent_name.c_str(), NULL));
+
+  bufferlist bl;
+  bl.append(std::string(4096, '1'));
+  ASSERT_EQ((ssize_t)bl.length(), parent_image.write(0, bl.length(), bl));
+
+  ASSERT_EQ(0, parent_image.snap_create("snap"));
+  ASSERT_EQ(0, parent_image.snap_protect("snap"));
+
+  uint64_t features;
+  ASSERT_EQ(0, parent_image.features(&features));
+
+  std::string clone_name = get_temp_image_name();
+  ASSERT_EQ(0, rbd.clone(ioctx, parent_name.c_str(), "snap", ioctx,
+                         clone_name.c_str(), features, &order));
+
+  librbd::Image clone_image;
+  ASSERT_EQ(0, rbd.open(ioctx, clone_image, clone_name.c_str(), NULL));
+  ASSERT_EQ(0, clone_image.snap_create("clone_snap"));
+  ASSERT_EQ(0, clone_image.resize(0));
+  ASSERT_EQ(0, clone_image.flatten());
+
+  librbd::linked_image_spec_t parent_spec;
+  librbd::snap_spec_t parent_snap_spec;
+  ASSERT_EQ(-ENOENT, clone_image.get_parent(&parent_spec, &parent_snap_spec));
+
+  // the clone's snapshot must remain usable without the parent
+  ASSERT_EQ(0, parent_image.snap_unprotect("snap"));
+  ASSERT_EQ(0, parent_image.snap_remove("snap"));
+
+  librbd::Image clone_snap_image;
+  ASSERT_EQ(0, rbd.open(ioctx, clone_snap_image, clone_name.c_str(),
+                        "clone_snap"));
+  ASSERT_EQ(-ENOENT, clone_snap_image.get_parent(&parent_spec,
+                                                 &parent_snap_spec));
+  bufferlist read_bl;
+  ASSERT_EQ((ssize_t)bl.length(),
+            clone_snap_image.read(0, bl.length(), read_bl));
+  ASSERT_TRUE(bl.contents_equal(read_bl));
+}
+
 TEST_F(TestLibRBD, PoolMetadata)
 {
   REQUIRE_FORMAT_V2();

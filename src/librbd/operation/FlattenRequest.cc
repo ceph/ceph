@@ -219,8 +219,11 @@ void FlattenRequest<I>::detach_parent() {
 
   // stop early if the parent went away - it just means
   // another flatten finished first, so this one is useless.
+  // Look at the parent spec rather than image_ctx.parent: the parent image
+  // isn't opened when the overlap is zero, but it is still referenced by the
+  // header and possibly by snapshots.
   image_ctx.image_lock.lock_shared();
-  if (!image_ctx.parent) {
+  if (image_ctx.parent_md.spec.pool_id == -1) {
     ldout(cct, 5) << "image already flattened" << dendl;
     image_ctx.image_lock.unlock_shared();
     image_ctx.owner_lock.unlock_shared();
