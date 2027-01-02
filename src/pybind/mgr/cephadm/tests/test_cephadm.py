@@ -3066,10 +3066,20 @@ class TestCephadm(object):
                     assert retval.result_str().startswith('Daemons for Ceph cluster')
                     assert host['status'] == 'maintenance'
                 else:
-                    with pytest.raises(OrchestratorError, match='unsafe to stop'):
+                    suggested = '--yes-i-really-mean-it' if force else '--force'
+                    with pytest.raises(OrchestratorError, match='unsafe to stop') as err:
                         cephadm_module.enter_host_maintenance('host1', force=force)
+                    assert f'bypassed with the {suggested} flag' in str(err.value)
                     remote.assert_not_called()
                     assert not host['status']
+
+    def test_maintenance_enter_yes_i_really_mean_it_requires_force(self, cephadm_module):
+        with maintenance_host(cephadm_module, daemons=('crash.host1',)):
+            with pytest.raises(OrchestratorError, match=r'--yes-i-really-mean-it requires --force') as err:
+                cephadm_module.enter_host_maintenance(
+                    'host1', force=False, yes_i_really_mean_it=True)
+            assert err.value.errno == errno.EINVAL
+            assert 'Use: --force --yes-i-really-mean-it' in str(err.value)
 
     def test_maintenance_noout_failure_keeps_daemons_running(self, cephadm_module):
         with maintenance_host(cephadm_module) as (host, remote, mon):
