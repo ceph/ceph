@@ -96,6 +96,9 @@ def valid_addr(addr: str) -> Tuple[bool, str]:
         elif ']:' in addr:
             return False, 'Port must be numeric'
 
+    if not addr:
+        return False, "Missing host"
+
     # catch partial address like 10.8 which would be valid IPaddress schemes
     # but are classed as invalid here since they're not usable
     if dots and addr[0].isdigit() and dots != 3:
