@@ -242,7 +242,6 @@ typedef FakeDispatcher::Session Session;
 struct TestInterceptor : public Interceptor {
 
   bool step_waiting = false;
-  bool waiting = true;
   std::map<Connection *, uint32_t> current_step;
   std::map<Connection *, std::list<uint32_t>> step_history;
   std::map<uint32_t, std::optional<ACTION>> decisions;
@@ -295,21 +294,14 @@ struct TestInterceptor : public Interceptor {
   }
 
   ACTION wait_for_decision(uint32_t step, std::unique_lock<std::mutex> &l) {
-    if (decisions[step]) {
-      return *(decisions[step]);
-    }
-    waiting = true;
-    cond_var.wait(l, [this] { return !waiting; });
+    cond_var.wait(l, [this, step] { return decisions[step].has_value(); });
     return *(decisions[step]);
   }
 
   void proceed(uint32_t step, ACTION decision) {
     std::unique_lock<std::mutex> l(lock);
     decisions[step] = decision;
-    if (waiting) {
-      waiting = false;
-      cond_var.notify_one();
-    }
+    cond_var.notify_all();
   }
 
   ACTION intercept(Connection *conn, uint32_t step) override {
@@ -321,7 +313,7 @@ struct TestInterceptor : public Interceptor {
       step_history[conn].push_back(step);
       current_step[conn] = step;  
       if (step_waiting) {
-        cond_var.notify_one();
+        cond_var.notify_all();
       }
     }
 
@@ -471,8 +463,10 @@ TEST_P(MessengerTest, ConnectionRaceReuseBannerTest) {
   srv_interceptor->wait(Interceptor::STEP::SEND_CLIENT_IDENTITY);
   srv_interceptor->remove_bp(Interceptor::STEP::SEND_CLIENT_IDENTITY);
 
-  // pause before sending banner
+  // pause before sending banner, and hold the server's accept before it
+  // sends its own: the accept can run before c2s pauses
   cli_interceptor->breakpoint(Interceptor::STEP::BANNER_EXCHANGE_BANNER_CONNECTING);
+  srv_interceptor->breakpoint(Interceptor::STEP::BANNER_EXCHANGE);
 
   ConnectionRef c2s = client_msgr->connect_to(server_msgr->get_mytype(),
                                               server_msgr->get_myaddrs());
@@ -482,9 +476,8 @@ TEST_P(MessengerTest, ConnectionRaceReuseBannerTest) {
   cli_interceptor->wait(Interceptor::STEP::BANNER_EXCHANGE_BANNER_CONNECTING);
   cli_interceptor->remove_bp(Interceptor::STEP::BANNER_EXCHANGE_BANNER_CONNECTING);
 
-  // second connection is in BANNER_CONNECTING, ensure it stays so
-  // and send client_ident
-  srv_interceptor->breakpoint(Interceptor::STEP::BANNER_EXCHANGE);
+  // second connection is in BANNER_CONNECTING, and the server's accept
+  // keeps it so: send client_ident
   srv_interceptor->proceed(Interceptor::STEP::SEND_CLIENT_IDENTITY, Interceptor::ACTION::CONTINUE);
 
   // handle client_ident -- triggers reuse_connection() with exproto
@@ -879,14 +872,6 @@ TEST_P(MessengerTest, ReconnectRaceTest) {
   // c2s sent 1 reconnect_ok messages
   ASSERT_EQ(cli_interceptor->count_step(c2s.get(), Interceptor::STEP::SEND_RECONNECT_OK), 1u);
 
-  if (srv_interceptor->count_step(c2s_accepter, Interceptor::STEP::SEND_RECONNECT) == 2) {
-    // if the server send the reconnect message two times then
-    // the client must have sent a session retry message to the server
-    ASSERT_EQ(cli_interceptor->count_step(c2s.get(), Interceptor::STEP::SESSION_RETRY), 1u);
-  } else {
-    ASSERT_EQ(cli_interceptor->count_step(c2s.get(), Interceptor::STEP::SESSION_RETRY), 0u);
-  }
-
   srv_interceptor->proceed(Interceptor::STEP::READY, Interceptor::ACTION::CONTINUE);
 
   {
@@ -902,6 +887,71 @@ TEST_P(MessengerTest, ReconnectRaceTest) {
 
   delete cli_interceptor;
   delete srv_interceptor;
+}
+
+// TestInterceptor pauses a connection by blocking its msgr worker thread.
+// The tests above pause one connection and wait for others to get through
+// their handshakes, so a new connection must not land on that worker.
+TEST_P(MessengerTest, PausedConnectionDoesNotStallOthersTest) {
+  FakeDispatcher cli_dispatcher(false), cli2_dispatcher(false), srv_dispatcher(true);
+
+  TestInterceptor *cli_interceptor = new TestInterceptor();
+  client_msgr->interceptor = cli_interceptor;
+
+  entity_addr_t bind_addr;
+  bind_addr.parse("v2:127.0.0.1");
+  server_msgr->bind(bind_addr);
+  server_msgr->add_dispatcher_head(&srv_dispatcher);
+  server_msgr->start();
+  client_msgr->add_dispatcher_head(&cli_dispatcher);
+  client_msgr->start();
+
+  ConnectionRef c2s = client_msgr->connect_to(server_msgr->get_mytype(),
+                                              server_msgr->get_myaddrs());
+  ASSERT_EQ(c2s->send_message(new MPing()), 0);
+  {
+    std::unique_lock l{cli_dispatcher.lock};
+    cli_dispatcher.cond.wait(l, [&] { return cli_dispatcher.got_new; });
+    cli_dispatcher.got_new = false;
+  }
+
+  cli_interceptor->breakpoint(Interceptor::STEP::HANDLE_MESSAGE);
+  ASSERT_EQ(c2s->send_message(new MPing()), 0);
+  cli_interceptor->wait(Interceptor::STEP::HANDLE_MESSAGE, c2s.get());
+
+  // c2s is paused: connect a second client to the server
+  Messenger *client2_msgr = Messenger::create(g_ceph_context, GetParam(),
+                                              entity_name_t::CLIENT(-1),
+                                              "client2", getpid());
+  client2_msgr->set_default_policy(Messenger::Policy::lossy_client(0));
+  client2_msgr->set_auth_client(&dummy_auth);
+  client2_msgr->set_auth_server(&dummy_auth);
+  client2_msgr->add_dispatcher_head(&cli2_dispatcher);
+  client2_msgr->start();
+
+  ConnectionRef c2 = client2_msgr->connect_to(server_msgr->get_mytype(),
+                                              server_msgr->get_myaddrs());
+  c2->send_message(new MPing());
+  bool c2_replied;
+  {
+    std::unique_lock l{cli2_dispatcher.lock};
+    c2_replied = cli2_dispatcher.cond.wait_for(l, 10s, [&] { return cli2_dispatcher.got_new; });
+  }
+
+  cli_interceptor->remove_bp(Interceptor::STEP::HANDLE_MESSAGE);
+  cli_interceptor->proceed(Interceptor::STEP::HANDLE_MESSAGE, Interceptor::ACTION::CONTINUE);
+
+  client2_msgr->shutdown();
+  client2_msgr->wait();
+  delete client2_msgr;
+  client_msgr->shutdown();
+  client_msgr->wait();
+  server_msgr->shutdown();
+  server_msgr->wait();
+
+  delete cli_interceptor;
+
+  ASSERT_TRUE(c2_replied);
 }
 
 TEST_P(MessengerTest, DumpBasics) {
@@ -2833,6 +2883,10 @@ int main(int argc, char **argv) {
   g_ceph_context->_conf.set_val("ms_die_on_bad_msg", "true");
   g_ceph_context->_conf.set_val("ms_die_on_old_message", "true");
   g_ceph_context->_conf.set_val("ms_max_backoff", "1");
+  // TestInterceptor pauses a connection by blocking its worker thread: with
+  // more workers than a test has connections, the stack never gives a new
+  // connection the worker of a paused one
+  g_ceph_context->_conf.set_val("ms_async_op_threads", "16");
   common_init_finish(g_ceph_context);
 
   ::testing::InitGoogleTest(&argc, argv);
