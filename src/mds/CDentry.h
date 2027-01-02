@@ -113,6 +113,8 @@ public:
   static const int STATE_EVALUATINGSTRAY = (1<<4);
   static const int STATE_PURGINGPINNED =  (1<<5);
   static const int STATE_BOTTOMLRU =    (1<<6);
+  // a client got a lease on this dentry while it was null
+  static const int STATE_NULLLEASED =   (1<<7);
   // stray dentry needs notification of releasing reference
   static const int STATE_STRAY =	STATE_NOTIFYREF;
   static const int MASK_STATE_IMPORT_KEPT = STATE_BOTTOMLRU;
@@ -186,6 +188,7 @@ public:
   }
   void push_projected_linkage();
   void push_projected_linkage(inodeno_t ino, char d_type) {
+    state_clear(STATE_NULLLEASED);
     linkage_t *p = _project_linkage();
     p->remote_ino = ino;
     p->remote_d_type = d_type;

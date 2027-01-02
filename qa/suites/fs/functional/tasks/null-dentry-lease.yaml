@@ -1,0 +1,14 @@
+# test_cut_off_holder cuts a client off the network until the MDS marks
+# its session stale.
+overrides:
+  ceph:
+    log-ignorelist:
+      - evicting unresponsive client
+      - MDS_CLIENT_LATE_RELEASE
+      - t responding to mclientcaps
+      - MDS_CLIENTS_LAGGY
+tasks:
+  - cephfs_test_runner:
+      fail_on_skip: false
+      modules:
+        - tasks.cephfs.test_null_dentry_lease

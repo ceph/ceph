@@ -2427,6 +2427,7 @@ private:
   Finisher nonblocking_read_finisher;
 
   ceph::coarse_mono_time last_cap_renew;
+  uint64_t last_cap_gen = 0;  // the newest cap_gen of any session
 
   CommandHook m_command_hook;
 
