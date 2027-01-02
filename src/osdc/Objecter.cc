@@ -5364,7 +5364,7 @@ uint32_t Objecter::list_nobjects_seek(NListContext *list_context,
   pg_t actual = osdmap->raw_pg_to_pg(pg_t(pos, list_context->pool_id));
   list_context->current_pg = actual.ps();
   list_context->at_end_of_pool = false;
-  return pos;
+  return list_context->current_pg;
 }
 
 uint32_t Objecter::list_nobjects_seek(NListContext *list_context,

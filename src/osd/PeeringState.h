@@ -1139,6 +1139,7 @@ public:
     typedef boost::mpl::list<
       boost::statechart::custom_reaction< PoolMigrationDone >,
       boost::statechart::custom_reaction< DeferPoolMigration >,
+      boost::statechart::custom_reaction< DoPoolMigration >,
       boost::statechart::custom_reaction< PoolMigrationStoppedUnfound >,
       boost::statechart::custom_reaction< PoolMigrationStoppedTooFull>,
       boost::statechart::custom_reaction< PoolMigrationStoppedRevoked >,
@@ -1149,6 +1150,9 @@ public:
     void suspend_migration();
     boost::statechart::result react(const PoolMigrationDone& evt);
     boost::statechart::result react(const DeferPoolMigration& evt);
+    boost::statechart::result react(const DoPoolMigration& evt) {
+      return discard_event();
+    }
     boost::statechart::result react(const PoolMigrationStoppedUnfound& evt);
     boost::statechart::result react(const PoolMigrationStoppedTooFull& evt);
     boost::statechart::result react(const PoolMigrationStoppedRevoked& evt);
@@ -1176,9 +1180,13 @@ public:
 
   struct WaitLocalPoolMigrationReserved : boost::statechart::state< WaitLocalPoolMigrationReserved, Active >, NamedState {
     typedef boost::mpl::list<
+      boost::statechart::custom_reaction< DoPoolMigration >,
       boost::statechart::transition< LocalPoolMigrationReserved, MigratingSource >
       > reactions;
     explicit WaitLocalPoolMigrationReserved(my_context ctx);
+    boost::statechart::result react(const DoPoolMigration& evt) {
+      return discard_event();
+    }
     void exit();
   };
 
@@ -1214,6 +1222,7 @@ public:
   struct NotBackfilling : boost::statechart::state< NotBackfilling, Active>, NamedState {
     typedef boost::mpl::list<
       boost::statechart::custom_reaction< QueryUnfound >,
+      boost::statechart::custom_reaction< DoPoolMigration >,
       boost::statechart::transition< RequestBackfill, WaitLocalBackfillReserved>,
       boost::statechart::custom_reaction< RemoteBackfillReserved >,
       boost::statechart::custom_reaction< RemoteReservationRejectedTooFull >
@@ -1221,6 +1230,9 @@ public:
     explicit NotBackfilling(my_context ctx);
     void exit();
     boost::statechart::result react(const QueryUnfound& q);
+    boost::statechart::result react(const DoPoolMigration& evt) {
+      return discard_event();
+    }
     boost::statechart::result react(const RemoteBackfillReserved& evt);
     boost::statechart::result react(const RemoteReservationRejectedTooFull& evt);
   };
