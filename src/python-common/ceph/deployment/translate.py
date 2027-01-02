@@ -6,6 +6,7 @@ except ImportError:
     pass
 
 from ceph.deployment.drive_selection.selector import DriveSelection  # noqa: F401
+from ceph.deployment.inventory import Devices
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +55,21 @@ class to_ceph_volume(object):
 
         return lvcount
 
-    def run(self):
-        # type: () -> List[str]
+    def _batch_sizes(self, devices: Dict[str, List[str]]) -> List[int]:
+        # Explicit paths retain their class in the spec and their usage in inventory.
+        per_device = int(self.spec.osds_per_device or 1)
+        disks = self.selection.disks
+        if isinstance(disks, Devices):
+            disks = disks.devices
+        slots = {}
+        for disk in disks:
+            if disk.ceph_device_lvm or disk.available is False:
+                used = sum(lv.get('type') == 'block' for lv in disk.lvs or [])
+                slots[disk.path] = max(0, per_device - used) if used else 0
+        return [sum(slots.get(path, per_device) for path in paths)
+                for paths in devices.values()]
+
+    def run(self, batch_sizes: Optional[List[int]] = None) -> List[str]:
         """ Generate ceph-volume commands based on the DriveGroup filters """
 
         db_devices = [x.path for x in self.selection.db_devices()]
@@ -137,6 +151,11 @@ class to_ceph_volume(object):
 
                 cmds.append(cmd)
 
+        claims = self.osd_id_claims or []
+        if claims and self.spec.method != 'raw' and len(cmds) > 1 and batch_sizes is None:
+            batch_sizes = self._batch_sizes(devices)
+
+        remaining = len(claims)
         for i in range(len(cmds)):
             if self.spec.osd_type:
                 osd_type_str = getattr(self.spec.osd_type, 'value', self.spec.osd_type)
@@ -155,16 +174,15 @@ class to_ceph_volume(object):
             if self.spec.data_allocate_fraction:
                 cmds[i] += " --data-allocate-fraction {}".format(self.spec.data_allocate_fraction)
 
-            if self.osd_id_claims:
-                if self.spec.method == 'raw':
-                    # raw prepare expects --osd-id (singular) for each device
-                    if i < len(self.osd_id_claims):
-                        cmds[i] += " --osd-id {}".format(self.osd_id_claims[i])
-                else:
-                    # lvm batch expects --osd-ids (plural) with all ids
-                    cmds[i] += " --osd-ids {}".format(" ".join(self.osd_id_claims))
-
-            if self.spec.method != 'raw':
+            if self.spec.method == 'raw':
+                if i < len(claims):
+                    cmds[i] += " --osd-id {}".format(claims[i])
+            else:
+                # lvm batch pops IDs from the end, including within each batch.
+                start = max(0, remaining - batch_sizes[i]) if batch_sizes is not None else 0
+                if start < remaining:
+                    cmds[i] += " --osd-ids {}".format(" ".join(claims[start:remaining]))
+                remaining = start
                 cmds[i] += " --yes"
                 cmds[i] += " --no-systemd"
 

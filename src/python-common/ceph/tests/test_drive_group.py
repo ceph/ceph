@@ -417,6 +417,30 @@ def test_ceph_volume_command_12(test_input2):
     assert all(cmd in cmds for cmd in expected_cmds), f'Expected {expected_cmds} got {cmds}'
 
 
+@pytest.mark.parametrize('per_device, claims, expected', [
+    (1, ['17', '23'], [['23'], ['17']]),
+    (1, ['17'], [['17'], []]),
+    (2, ['17', '23', '29'], [['23', '29'], ['17']]),
+])
+def test_lvm_replacement_ids_by_class(per_device, claims, expected):
+    spec = DriveGroupSpec.from_json({
+        'service_type': 'osd', 'service_id': 'replace', 'method': 'lvm',
+        'placement': {'hosts': ['host1']},
+        'osds_per_device': per_device,
+        'data_devices': {'paths': [
+            {'path': '/dev/sda', 'crush_device_class': 'hdd'},
+            {'path': '/dev/sdb', 'crush_device_class': 'ssd'},
+        ]},
+    })
+    drive = drive_selection.DriveSelection(spec, spec.data_devices.paths)
+    cmds = translate.to_ceph_volume(drive, claims).run()
+    assert [cmd.split(' --yes')[0].partition(' --osd-ids ')[2].split()
+            for cmd in cmds] == expected
+    assert translate.to_ceph_volume(drive, claims, preview=True).run() == [
+        cmd + ' --report --format json' for cmd in cmds
+    ]
+
+
 @pytest.mark.parametrize("test_input3",
 [
     (
