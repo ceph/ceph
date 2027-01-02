@@ -255,6 +255,10 @@ WebTokenEngine::get_from_jwt(const DoutPrefixProvider* dpp, const std::string& t
     if (decoded.has_issuer()) {
       iss = decoded.get_issuer();
     }
+    if (iss.empty()) {
+      ldpp_dout(dpp, 5) << "No issuer in token" << dendl;
+      throw std::system_error(EACCES, std::system_category());
+    }
 
     set<string> aud;
     if (decoded.has_audience()) {
@@ -330,7 +334,7 @@ WebTokenEngine::get_cert_url(const string& iss, const DoutPrefixProvider *dpp, o
   string openidc_wellknown_url = iss;
   bufferlist openidc_resp;
 
-  if (openidc_wellknown_url.back() == '/') {
+  if (openidc_wellknown_url.ends_with('/')) {
     openidc_wellknown_url.pop_back();
   }
   openidc_wellknown_url.append("/.well-known/openid-configuration");
