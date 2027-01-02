@@ -16,7 +16,7 @@ export class JsErrorHandler implements ErrorHandler {
     const url = window.location.href;
     const message = error && error.message;
     const stack = error && error.stack;
-    loggingService.jsError(url, message, stack).subscribe();
+    loggingService.jsError(url, message, stack).subscribe({ error: () => undefined });
     if (error.rejection instanceof DashboardError) {
       setTimeout(
         () =>
