@@ -105,6 +105,7 @@ function run() {
     CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
     CEPH_ARGS+="--mon-host=$CEPH_MON "
     CEPH_ARGS+="--osd-skip-data-digest=false "
+    CEPH_ARGS+="--rados_replica_read_policy=default "
     # Crimson requires msgr2
     CEPH_ARGS+="--ms-bind-msgr2=true --ms-bind-msgr1=false "
     # Critical: Mark pools as crimson-compatible by default

@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rados:
+      notes:
+        - |
+          The default value for ``rados_replica_read_policy`` is changed to
+          ``balance`` for new clusters. Existing clusters retain the previous
+          default, which is the value ``default``.
