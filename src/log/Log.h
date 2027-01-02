@@ -20,6 +20,7 @@
 #include "common/likely.h"
 
 #include "log/Entry.h"
+#include "log/TrackedLock.h"
 
 #include <unistd.h>
 
@@ -111,17 +112,12 @@ private:
 
   const SubsystemMap *m_subs;
 
-  std::mutex m_queue_mutex;
-  std::mutex m_flush_mutex;
+  // Lock with TrackedLock. is_inside_log_lock() reads the holders
+  // lock-free from the fatal signal handler.
+  TrackedMutex m_queue_mutex;
+  TrackedMutex m_flush_mutex;
   std::condition_variable m_cond_loggers;
   std::condition_variable m_cond_flusher;
-
-  // read lock-free by is_inside_log_lock() from the fatal signal handler;
-  // relaxed, they are only compared against pthread_self()
-  static_assert(std::atomic<pthread_t>::is_always_lock_free,
-                "is_inside_log_lock() reads these from a signal handler");
-  std::atomic<pthread_t> m_queue_mutex_holder;
-  std::atomic<pthread_t> m_flush_mutex_holder;
 
   RecentThreadNames m_recent_thread_names; // protected by m_flush_mutex
   EntryVector m_new;    ///< new entries
