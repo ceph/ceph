@@ -1387,6 +1387,52 @@ TEST_F(BlueFS_wal, wal_v2_truncate)
   fs.umount();
 }
 
+// RocksDB issues RangeSync() (-> flush_range()) on WAL when wal_bytes_per_sync
+// is set. It may arrive after append_try_flush() already flushed the buffer.
+TEST_F(BlueFS_wal, wal_v2_flush_range_empty_buffer)
+{
+  SKIP_IF_NO_LIBAIO();
+  ConfSaver conf(g_ceph_context->_conf);
+  conf.SetVal("bluefs_min_flush_size", "65536");
+  conf.SetVal("bluefs_wal_envelope_mode", "true");
+  conf.ApplyChanges();
+
+  Create(1048576 * 256, 1048576 * 128, 1048576 * 64);
+  ASSERT_EQ(0, fs.mount());
+  ASSERT_EQ(0, fs.mkdir("db.wal"));
+  BlueFS::FileWriter *writer;
+  ASSERT_EQ(0, fs.open_for_write("db.wal", "wal1.log", &writer, false));
+  ASSERT_NE(nullptr, writer);
+
+  std::string content;
+  auto append = [&](size_t len, char c) {
+    std::string s(len, c);
+    fs.append_try_flush(writer, s.data(), s.size());
+    content += s;
+  };
+  append(70000, 'a');                      // exceeds bluefs_min_flush_size
+  ASSERT_EQ(0u, writer->get_buffer_length());
+  fs.flush_range(writer, 0, 65536);        // within already-flushed range, no-op
+  fs.flush_range(writer, 0, 100000);       // beyond content_size but empty buffer, no-op
+  append(1000, 'b');
+  fs.fsync(writer);
+  fs.close_writer(writer);
+  fs.umount();
+
+  ASSERT_EQ(0, fs.mount());
+  uint64_t size = 0;
+  ASSERT_EQ(0, fs.stat("db.wal", "wal1.log", &size, nullptr));
+  EXPECT_EQ(content.size(), size);
+  BlueFS::FileReader *reader;
+  ASSERT_EQ(0, fs.open_for_read("db.wal", "wal1.log", &reader));
+  bufferlist bl;
+  int64_t r = fs.read(reader, 0, content.size() + 4096, &bl, nullptr);
+  delete reader;
+  fs.umount();
+  ASSERT_EQ((int64_t)content.size(), r);
+  ASSERT_EQ(content, bl.to_str());
+}
+
 TEST_F(BlueFS_wal, wal_v2_simulate_crash)
 {
   SKIP_IF_NO_LIBAIO();

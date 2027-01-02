@@ -4083,8 +4083,11 @@ void BlueFS::flush_range(FileWriter *h, uint64_t offset, uint64_t length)/*_WF*/
   _maybe_check_vselector_LNF();
   std::unique_lock hl(h->lock);
   if (h->file->envelope_mode()) {
-    // For envelope files disregard offset and length and just flush current envelope.
-    _flush_envelope_F(h);
+    // For envelope files disregard partial range and flush current envelope
+    // only if the requested logical range extends past already-flushed content.
+    if (offset + length > h->file->fnode.content_size) {
+      _flush_envelope_F(h);
+    }
   } else {
     _flush_range_F(h, offset + length);
   }
@@ -4094,6 +4097,12 @@ int BlueFS::_flush_envelope_F(FileWriter *h)
 {
   ceph_assert(ceph_mutex_is_locked(h->lock));
   ceph_assert(h->file->envelope_mode());
+  if (h->get_buffer_length() == 0) {
+    dout(10) << __func__ << " " << h << " no data to flush on "
+             << h->file->fnode << dendl;
+    return 0;
+  }
+  ceph_assert(h->get_buffer_length() >= File::envelope_t::head_size());
   uint64_t content_length = h->get_buffer_length() - File::envelope_t::head_size();
   h->append((char*)&h->file->stamp.v[0], File::envelope_t::tail_size());
   uint64_t offset = h->get_pos();
@@ -4101,6 +4110,7 @@ int BlueFS::_flush_envelope_F(FileWriter *h)
   h->file->fnode.content_size += content_length;
   ceph_le64 flush_length_le(content_length);
   h->envelope_head_filler.copy_in(File::envelope_t::head_size(), (char*)&flush_length_le);
+  h->envelope_head_filler = bufferlist::contiguous_filler();
   uint64_t length = File::envelope_t::head_size() + content_length + File::envelope_t::tail_size();
   return _flush_range_F(h, offset + length);
 }
