@@ -96,7 +96,12 @@ void RGWProcess::RGWWQ::_process(RGWRequest *req, ThreadPool::TPHandle &) {
 }
 bool rate_limit(rgw::sal::Driver* driver, req_state* s) {
   // we dont want to limit health check or system or admin requests
-  if ((s->op_type ==  RGW_OP_GET_HEALTH_CHECK) || s->system_request)
+  // a CORS preflight is granted without comparing its signature (see
+  // rgw::auth::s3::LocalEngine::authenticate), so the user its key names is
+  // unverified and the request must not count against that user's limits
+  if ((s->op_type == RGW_OP_GET_HEALTH_CHECK) ||
+      (s->op_type == RGW_OP_OPTIONS_CORS) ||
+      s->system_request)
     return false;
   std::string userfind;
   RGWRateLimitInfo global_user;
