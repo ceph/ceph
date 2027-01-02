@@ -70,8 +70,8 @@ int DNSResolver::get_state(CephContext *cct, res_state *ps)
 {
   lock.lock();
   if (!states.empty()) {
-    res_state s = states.front();
-    states.pop_front();
+    res_state s = states.back();
+    states.pop_back();
     lock.unlock();
     *ps = s;
     return 0;

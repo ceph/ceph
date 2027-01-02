@@ -32,13 +32,13 @@
 #undef dout_prefix
 #define dout_prefix _prefix(_dout)
 
-using std::list;
 using std::make_pair;
 using std::ostream;
 using std::pair;
 using std::set;
 using std::string;
 using std::stringstream;
+using std::vector;
 
 using ceph::Formatter;
 
@@ -56,7 +56,7 @@ void OpHistoryServiceThread::break_thread() {
 
 void* OpHistoryServiceThread::entry() {
   int sleep_time = 1000;
-  list<pair<utime_t, TrackedOpRef>> internal_queue;
+  vector<pair<utime_t, TrackedOpRef>> internal_queue;
   while (1) {
     queue_spinlock.lock();
     if (_break_thread) {
@@ -74,11 +74,11 @@ void* OpHistoryServiceThread::entry() {
       sleep_time = 1000;
     }
 
-    while (!internal_queue.empty()) {
-      pair<utime_t, TrackedOpRef> op = internal_queue.front();
+    for (auto& next : internal_queue) {
+      auto op = std::move(next);
       _ophistory->_insert_delayed(op.first, op.second);
-      internal_queue.pop_front();
     }
+    internal_queue.clear();
   }
   return nullptr;
 }
