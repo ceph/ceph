@@ -1804,9 +1804,11 @@ public:
 	    if (debug_verify_stored_missing) {
 	      auto miter = missing.get_items().find(i->soid);
 	      if (i->is_delete()) {
-		ceph_assert(miter == missing.get_items().end() ||
-		       (miter->second.need == i->version &&
-			miter->second.have == eversion_t()));
+                // older versions recovered a delete in two transactions,
+                // removing the object before clearing the entry. If stopped
+                // in between, 'have' may still be the removed version
+                ceph_assert(miter == missing.get_items().end() ||
+                            miter->second.need == i->version);
 	      } else {
 		ceph_assert(miter != missing.get_items().end());
 		if (ec_optimizations_enabled) {
