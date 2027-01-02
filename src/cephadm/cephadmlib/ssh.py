@@ -45,7 +45,8 @@ def authorize_ssh_key(ssh_pub_key: str, ssh_user: str) -> bool:
         return False
 
     logger.info(f'Adding key to {ssh_user}@localhost authorized_keys...')
-    if ssh_pub_key is None or ssh_pub_key.isspace():
+    # ''.isspace() is False, so test for an empty key explicitly
+    if ssh_pub_key is None or not ssh_pub_key.strip():
         raise Error('Trying to authorize an empty ssh key')
 
     ssh_pub_key = ssh_pub_key.strip()
@@ -81,26 +82,24 @@ def revoke_ssh_key(key: str, ssh_user: str) -> None:
     """Revoke the public key authorization for the ssh user"""
     ssh_uid, ssh_gid, ssh_dir = get_ssh_vars(ssh_user)
     auth_keys_file = '%s/authorized_keys' % ssh_dir
-    deleted = False
+    lines = []
     if os.path.exists(auth_keys_file):
         with open(auth_keys_file, 'r') as f:
             lines = f.readlines()
-        _, filename = tempfile.mkstemp()
-        with open(filename, 'w') as f:
-            os.fchown(f.fileno(), ssh_uid, ssh_gid)
-            os.fchmod(
-                f.fileno(), DEFAULT_MODE
-            )  # secure access to the keys file
-            for line in lines:
-                if line.strip() == key.strip():
-                    deleted = True
-                else:
-                    f.write(line)
-
-    if deleted:
-        shutil.move(filename, auth_keys_file)
-    else:
+    remaining = [line for line in lines if line.strip() != key.strip()]
+    if len(remaining) == len(lines):
         logger.warning('Cannot find the ssh key to be deleted')
+        return
+
+    # only create the temporary file once we know the key is present, so a
+    # revoke of an unknown key doesn't leave an orphaned file (and an open
+    # fd) behind
+    fd, filename = tempfile.mkstemp()
+    with os.fdopen(fd, 'w') as f:
+        os.fchown(f.fileno(), ssh_uid, ssh_gid)
+        os.fchmod(f.fileno(), DEFAULT_MODE)  # secure access to the keys file
+        f.writelines(remaining)
+    shutil.move(filename, auth_keys_file)
 
 
 def check_ssh_connectivity(ctx: CephadmContext) -> None:
