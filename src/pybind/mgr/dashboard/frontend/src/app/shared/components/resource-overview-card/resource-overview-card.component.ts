@@ -1,4 +1,5 @@
 import { Component, Input, OnChanges, ChangeDetectionStrategy } from '@angular/core';
+import { GridService } from 'carbon-components-angular';
 
 export type OverviewValue = string | number | boolean | null | undefined;
 
@@ -34,6 +35,8 @@ export interface OverviewField {
   templateUrl: './resource-overview-card.component.html',
   styleUrls: ['./resource-overview-card.component.scss'],
   changeDetection: ChangeDetectionStrategy.Eager,
+  // Carbon's GridService is shared, so keep this card's css grid mode from leaking into other pages.
+  providers: [GridService],
   standalone: false
 })
 export class OverviewComponent implements OnChanges {
