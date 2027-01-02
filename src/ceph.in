@@ -197,12 +197,16 @@ def monids():
     return [m['name'] for m in d['mons']]
 
 
-def mdsids():
+def fs_dump():
     ret, outbuf, outs = json_command(cluster_handle, prefix='fs dump',
                                      argdict={'format': 'json'})
     if ret:
         raise RuntimeError('Can\'t contact mon for mds list')
-    d = json.loads(outbuf.decode('utf-8'))
+    return json.loads(outbuf.decode('utf-8'))
+
+
+def mdsids():
+    d = fs_dump()
     l = []
     for info in d['standbys']:
         l.append(info['name'])
@@ -210,6 +214,33 @@ def mdsids():
         for info in fs['mdsmap']['info'].values():
             l.append(info['name'])
     return l
+
+
+def mds_role_or_gid_exists(spec):
+    """
+      besides a daemon name, libcephfs resolves an mds target given as
+      <fs_name>:<rank>, <fscid>:<rank>, a rank of the default file system,
+      or a daemon's gid (see Client::resolve_mds()). return true if spec is
+      one of those and names a rank or daemon in the current fsmap.
+    """
+    d = fs_dump()
+    fs_part, colon, rank = spec.partition(':')
+    if not colon:
+        rank = spec
+    if rank.isdigit():
+        for fs in d['filesystems']:
+            if colon:
+                match = fs_part in (fs['mdsmap']['fs_name'], str(fs['id']))
+            else:
+                match = fs['id'] == d.get('default_fscid')
+            if match and int(rank) in fs['mdsmap']['in']:
+                return True
+    if not colon and spec.isdigit():
+        infos = list(d['standbys'])
+        for fs in d['filesystems']:
+            infos.extend(fs['mdsmap']['info'].values())
+        return int(spec) in [info['gid'] for info in infos]
+    return False
 
 
 def mgrids():
@@ -255,6 +286,8 @@ def validate_target(target):
             return False
 
         if service_id in exist_ids or len(exist_ids) > 0 and service_id == '*':
+            return True
+        elif service_name == 'mds' and mds_role_or_gid_exists(service_id):
             return True
         else:
             print('WARN: the service id you provided does not exist. service id should '
