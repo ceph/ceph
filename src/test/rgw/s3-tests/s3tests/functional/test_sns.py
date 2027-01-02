@@ -1,5 +1,6 @@
 import json
 import pytest
+import xml.etree.ElementTree as ET
 from botocore.exceptions import ClientError
 from . import (
     configfile,
@@ -123,6 +124,144 @@ def test_account_user_policy_list_topics(iam_root):
     iam_root.attach_user_policy(UserName=user_name, PolicyArn='arn:aws:iam::aws:policy/AmazonSNSReadOnlyAccess')
 
     sns.list_topics()
+
+def create_topic_with_attributes(sns):
+    # no notification is ever sent to the endpoint
+    attributes = {'push-endpoint': 'http://localhost:10900',
+                  'OpaqueData': 'opaque-data'}
+    return sns.create_topic(Name=get_new_topic_name(), Attributes=attributes)['TopicArn']
+
+def create_account_user_sns(iam_root, policy):
+    user_name = make_iam_name('User')
+    user = iam_root.create_user(UserName=user_name, Path=get_iam_path_prefix())['User']
+    key = iam_root.create_access_key(UserName=user_name)['AccessKey']
+    iam_root.put_user_policy(UserName=user_name, PolicyName='Policy',
+                             PolicyDocument=json.dumps(policy))
+    sns = get_iam_root_client(service_name='sns',
+                              aws_access_key_id=key['AccessKeyId'],
+                              aws_secret_access_key=key['SecretAccessKey'])
+    return user['Arn'], sns
+
+def list_topic_members(sns):
+    """the elements of each member of a ListTopics response by TopicArn: boto3
+    returns the TopicArn of each member alone"""
+    bodies = []
+    def keep_body(http_response, **kwargs):
+        bodies.append(http_response.content)
+    sns.meta.events.register('after-call.sns.ListTopics', keep_body)
+    try:
+        sns.list_topics()
+    finally:
+        sns.meta.events.unregister('after-call.sns.ListTopics', keep_body)
+    members = {}
+    for element in ET.fromstring(bodies[0]).iter():
+        if element.tag.split('}')[-1] == 'member':
+            fields = {e.tag.split('}')[-1]: e for e in element}
+            members[fields['TopicArn'].text] = fields
+    return members
+
+def assert_listed_with_attributes(members, arn):
+    assert set(members[arn]) > {'TopicArn'}
+    assert members[arn]['OpaqueData'].text == 'opaque-data'
+    endpoint = members[arn]['EndPoint'].find('{*}EndpointAddress')
+    assert endpoint.text == 'http://localhost:10900'
+
+def assert_listed_by_arn_alone(members, arn):
+    assert set(members[arn]) == {'TopicArn'}
+
+@pytest.mark.iam_account
+@pytest.mark.sns
+def test_account_user_list_topics_without_get_topic_attributes(iam_root, sns):
+    arn1 = create_topic_with_attributes(sns)
+    arn2 = create_topic_with_attributes(sns)
+
+    _, user_sns = create_account_user_sns(iam_root, {
+        'Version': '2012-10-17',
+        'Statement': [
+            {'Effect': 'Allow', 'Action': 'sns:ListTopics', 'Resource': '*'}]})
+
+    # every topic of the account is listed, by its TopicArn alone
+    members = list_topic_members(user_sns)
+    assert_listed_by_arn_alone(members, arn1)
+    assert_listed_by_arn_alone(members, arn2)
+    with pytest.raises(user_sns.exceptions.AuthorizationErrorException):
+        user_sns.get_topic_attributes(TopicArn=arn1)
+
+@pytest.mark.iam_account
+@pytest.mark.sns
+def test_account_user_list_topics_with_get_topic_attributes_on_one(iam_root, sns):
+    arn1 = create_topic_with_attributes(sns)
+    arn2 = create_topic_with_attributes(sns)
+
+    _, user_sns = create_account_user_sns(iam_root, {
+        'Version': '2012-10-17',
+        'Statement': [
+            {'Effect': 'Allow', 'Action': 'sns:ListTopics', 'Resource': '*'},
+            {'Effect': 'Allow', 'Action': 'sns:GetTopicAttributes', 'Resource': arn1}]})
+
+    # the attributes of a topic are listed where GetTopicAttributes gives them
+    members = list_topic_members(user_sns)
+    assert_listed_with_attributes(members, arn1)
+    assert_listed_by_arn_alone(members, arn2)
+    response = user_sns.get_topic_attributes(TopicArn=arn1)
+    assert response['Attributes']['OpaqueData'] == 'opaque-data'
+    with pytest.raises(user_sns.exceptions.AuthorizationErrorException):
+        user_sns.get_topic_attributes(TopicArn=arn2)
+
+@pytest.mark.iam_account
+@pytest.mark.sns
+def test_account_user_list_topics_with_get_topic_attributes_denied(iam_root, sns):
+    arn1 = create_topic_with_attributes(sns)
+    arn2 = create_topic_with_attributes(sns)
+
+    _, user_sns = create_account_user_sns(iam_root, {
+        'Version': '2012-10-17',
+        'Statement': [
+            {'Effect': 'Allow', 'Action': 'sns:*', 'Resource': '*'},
+            {'Effect': 'Deny', 'Action': 'sns:GetTopicAttributes', 'Resource': arn2}]})
+
+    members = list_topic_members(user_sns)
+    assert_listed_with_attributes(members, arn1)
+    assert_listed_by_arn_alone(members, arn2)
+    with pytest.raises(user_sns.exceptions.AuthorizationErrorException):
+        user_sns.get_topic_attributes(TopicArn=arn2)
+
+@pytest.mark.iam_account
+@pytest.mark.sns
+def test_account_user_list_topics_with_topic_policy_deny(iam_root, sns):
+    arn1 = create_topic_with_attributes(sns)
+    arn2 = create_topic_with_attributes(sns)
+
+    user_arn, user_sns = create_account_user_sns(iam_root, {
+        'Version': '2012-10-17',
+        'Statement': [
+            {'Effect': 'Allow', 'Action': 'sns:*', 'Resource': '*'}]})
+    policy = json.dumps({
+        'Version': '2012-10-17',
+        'Statement': [{
+            'Effect': 'Deny',
+            'Principal': {'AWS': user_arn},
+            'Action': 'sns:GetTopicAttributes',
+            'Resource': arn2
+            }]
+        })
+    sns.set_topic_attributes(TopicArn=arn2, AttributeName='Policy', AttributeValue=policy)
+
+    members = list_topic_members(user_sns)
+    assert_listed_with_attributes(members, arn1)
+    assert_listed_by_arn_alone(members, arn2)
+    with pytest.raises(user_sns.exceptions.AuthorizationErrorException):
+        user_sns.get_topic_attributes(TopicArn=arn2)
+
+@pytest.mark.iam_account
+@pytest.mark.sns
+def test_account_root_list_topics_with_attributes(sns):
+    arn1 = create_topic_with_attributes(sns)
+    arn2 = create_topic_with_attributes(sns)
+
+    members = list_topic_members(sns)
+    assert_listed_with_attributes(members, arn1)
+    assert_listed_with_attributes(members, arn2)
 
 @pytest.mark.iam_account
 @pytest.mark.sns
