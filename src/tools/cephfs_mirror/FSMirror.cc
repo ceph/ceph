@@ -41,6 +41,24 @@ namespace mirror {
 
 namespace {
 
+// Readahead of the local mount, in object periods of the default layout
+// (4M): up to MAX for a file, and down to MIN (the client's default) when
+// there are so many data sync threads that all of them reading ahead that
+// far would take more than the budget.
+const uint64_t LOCAL_MOUNT_OBJECT_PERIOD = 4 * 1024 * 1024;
+const uint64_t LOCAL_MOUNT_READAHEAD_MAX_PERIODS = 16;
+const uint64_t LOCAL_MOUNT_READAHEAD_MIN_PERIODS = 4;
+const uint64_t LOCAL_MOUNT_READAHEAD_BUDGET = 512 * 1024 * 1024;
+
+// The cache of the local mount (client_oc_size) drops the data that was
+// touched last, and does not know data that was read ahead and is still to
+// be copied from data that was copied already. If it is too small, what was
+// read ahead is dropped before it is used and is read from the OSDs again.
+// It has to hold this many times the readahead of all the data sync
+// threads. Twice is not enough when the writes to the remote are what
+// holds a sync back, with three times all the data is read once.
+const uint64_t LOCAL_MOUNT_CACHE_PER_READAHEAD = 3;
+
 const std::string SERVICE_DAEMON_DIR_COUNT_KEY("directory_count");
 const std::string SERVICE_DAEMON_PEER_INIT_FAILED_KEY("peer_init_failed");
 
@@ -203,6 +221,49 @@ void FSMirror::init(Context *on_finish) {
     on_finish->complete(r);
     return;
   }
+
+  // The files are read front to back through this mount, a few megabytes
+  // at a time, so how much of a file is in flight is up to the readahead.
+  // The client's default (4 object periods) is too little when the reads
+  // are slow. Every data sync thread has a file open and reads ahead in it,
+  // and the cache has to be large enough for all of them (see
+  // LOCAL_MOUNT_CACHE_PER_READAHEAD). These are set as defaults, configured
+  // values still win.
+  auto cct = reinterpret_cast<CephContext*>(m_cluster->cct());
+  uint64_t nr_threads = g_ceph_context->_conf.get_val<uint64_t>(
+    "cephfs_mirror_max_datasync_threads");
+  uint64_t periods = LOCAL_MOUNT_READAHEAD_MAX_PERIODS;
+  while (periods > LOCAL_MOUNT_READAHEAD_MIN_PERIODS &&
+         nr_threads * periods * LOCAL_MOUNT_OBJECT_PERIOD >
+         LOCAL_MOUNT_READAHEAD_BUDGET) {
+    periods /= 2;
+  }
+  cct->_conf.set_val_default("client_readahead_max_periods",
+                             stringify(periods));
+  // in bytes as well, a file can have a layout with larger objects
+  cct->_conf.set_val_default("client_readahead_max_bytes",
+                             stringify(periods * LOCAL_MOUNT_OBJECT_PERIOD));
+
+  // go by what is in effect, the readahead may be configured
+  uint64_t readahead = cct->_conf.get_val<int64_t>(
+    "client_readahead_max_periods") * LOCAL_MOUNT_OBJECT_PERIOD;
+  uint64_t max_bytes = cct->_conf.get_val<Option::size_t>(
+    "client_readahead_max_bytes");
+  if (max_bytes > 0 && (readahead == 0 || max_bytes < readahead)) {
+    readahead = max_bytes;
+  }
+  uint64_t cache_size =
+    LOCAL_MOUNT_CACHE_PER_READAHEAD * nr_threads * readahead;
+  if (cache_size > cct->_conf.get_val<Option::size_t>("client_oc_size")) {
+    cct->_conf.set_val_default("client_oc_size", stringify(cache_size));
+  }
+  dout(10) << ": local mount client_readahead_max_periods="
+           << cct->_conf.get_val<int64_t>("client_readahead_max_periods")
+           << ", client_readahead_max_bytes="
+           << cct->_conf.get_val<Option::size_t>("client_readahead_max_bytes")
+           << ", client_oc_size="
+           << cct->_conf.get_val<Option::size_t>("client_oc_size")
+           << ", data sync threads=" << nr_threads << dendl;
 
   r = mount(m_cluster, m_filesystem, true, &m_mount);
   if (r < 0) {

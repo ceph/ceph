@@ -327,7 +327,9 @@ private:
     }
     bool wait_for_sync();
 
-    int remote_mkdir(const std::string &epath, const struct ceph_statx &stx);
+    // *created tells if this call made the directory, it is empty then
+    int remote_mkdir(const std::string &epath, const struct ceph_statx &stx,
+                     bool *created = nullptr);
   protected:
     PeerReplayer& m_peer_replayer;
     // It's not used in RemoteSync but required to be accessed in datasync threads
@@ -835,9 +837,13 @@ private:
 
   int remote_file_op(std::shared_ptr<SyncMechanism>& syncm, const std::string &dir_root,
                      const std::string &epath, const struct ceph_statx &stx,
-                     bool sync_check, const FHandles &fh, bool need_data_sync, bool need_attr_sync);
-  int copy_to_remote(const std::string &dir_root, const std::string &epath, const struct ceph_statx &stx,
-                     const FHandles &fh, uint64_t num_blocks, struct cblock *b);
+                     bool sync_check, const FHandles &fh, bool need_data_sync, bool need_attr_sync,
+                     char *iobuf);
+  int sync_file_data(std::shared_ptr<SyncMechanism>& syncm, const std::string &dir_root,
+                     const std::string &epath, const struct ceph_statx &stx,
+                     bool sync_check, const FHandles &fh, bool sync_attrs, char *iobuf);
+  int copy_to_remote(const std::string &dir_root, const std::string &epath,
+                     int l_fd, int r_fd, char *iobuf, uint64_t num_blocks, struct cblock *b);
   int sync_perms(const std::string& path);
 
   // add syncm to syncm_q
