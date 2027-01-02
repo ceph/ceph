@@ -1184,6 +1184,8 @@ protected:
     InodeRef diri;
     std::string dname;
     std::string alternate_name;
+    // the last name was left unresolved, see skip_uncached_last
+    bool last_uncached = false;
 
     filepath getpath() const;
     void print(std::ostream& os) const;
@@ -1275,6 +1277,9 @@ protected:
     unsigned int mask = 0;
     bool is_rename = false;
     bool require_target = true;
+    // leave the last name unresolved when only the MDS could tell whether
+    // it exists (with require_target false)
+    bool skip_uncached_last = false;
   };
   int path_walk(InodeRef dirinode, const filepath& fp, struct walk_dentry_result* result, const UserPerm& perms, const PathWalk_ExtraOptions& extra_options, std::string trimmed_path=std::string());
   int path_walk(InodeRef dirinode, const filepath& fp, InodeRef *end, const UserPerm& perms, const PathWalk_ExtraOptions& extra_options);
@@ -2194,6 +2199,7 @@ private:
   void _closedir(dir_result_t *dirp);
 
   // other helpers
+  void _update_dirfragtree(Inode *in, const fragtree_t& tree);
   void _fragmap_remove_non_leaves(Inode *in);
   void _fragmap_remove_stopped_mds(Inode *in, mds_rank_t mds);
 
@@ -2211,7 +2217,8 @@ private:
   int _read_async(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
                   Context *onfinish);
 
-  bool _dentry_valid(const Dentry *dn);
+  bool _dentry_valid(const Dentry *dn, bool count = true);
+  bool _lookup_needs_mds(Inode *dir, Dentry *dn, const std::string& dname);
 
   // internal interface
   //   call these with client_lock held!

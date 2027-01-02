@@ -30,6 +30,41 @@ options:
   services:
   - mds_client
   with_legacy: true
+- name: client_create_skip_lookup
+  type: bool
+  level: advanced
+  desc: Send an open with O_CREAT to the MDS without looking the name up first
+  long_desc: When the client has neither a dentry lease nor the directory's
+    shared caps that tell whether the name exists, an open with O_CREAT sends
+    the create request straight away instead of a lookup followed by the
+    create; the MDS opens the file if it exists.  An existing regular file is
+    then used as it is; anything else is looked up and opened as before.  An
+    open with O_TRUNC, and any open of a client with delegations enabled,
+    always looks the name up first.  Set to false to always look the name up
+    first.
+  default: true
+  services:
+  - mds_client
+  flags:
+  - runtime
+- name: client_unlink_skip_lookup
+  type: bool
+  level: advanced
+  desc: Send an unlink to the MDS without looking the name up first
+  long_desc: When the client has neither a dentry lease nor the directory's
+    shared caps that tell whether the name exists, an unlink sends the unlink
+    request straight away instead of a lookup followed by the unlink; the MDS
+    fails it if the name does not exist or is a directory.  A sticky directory
+    is still looked up first when the permission check needs the owner of the
+    file, and so is any unlink of a client with delegations enabled.  Set to
+    false to always look the name up first.
+  default: true
+  services:
+  - mds_client
+  see_also:
+  - client_create_skip_lookup
+  flags:
+  - runtime
 - name: client_mount_timeout
   type: secs
   level: advanced
