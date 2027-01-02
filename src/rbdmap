@@ -47,6 +47,46 @@ create_cmd_params() {
 	echo -n "$CMDPARAMS"
 }
 
+# Print the device type an rbdmap entry asks for: the value of
+# --device-type (or -t) in its parameters, or krbd by default.
+get_device_type() {
+	local type=krbd
+	set -- $1
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		  --device-type|-t)
+			type="$2"
+			shift
+			;;
+		esac
+		shift
+	done
+	echo -n "$type"
+}
+
+# Print "<device> <pool>[/<namespace>]/<image>[@<snap>]" for every image
+# mapped with the given device type, as reported by "rbd device list".
+list_mapped() {
+	rbd device list --device-type "$1" --format json 2>/dev/null \
+	    | sed 's/},{/}\n{/g' \
+	    | sed -n 's/.*"pool":"\([^"]*\)","namespace":"\([^"]*\)","image":"\([^"]*\)","snap":"\([^"]*\)","device":"\([^"]*\)".*/\5 \1\/\2\/\3@\4/p' \
+	    | sed -e 's|//|/|' -e 's|@-\?$||'
+}
+
+# Print the device an image is mapped to, or nothing if it is not mapped.
+# Only krbd creates the /dev/rbd/<pool>/<image> symlinks (via udev); for
+# rbd-nbd and the other drivers ask "rbd device list" instead.
+mapped_device() {
+	local spec=$1
+	local type=$2
+
+	if [ "$type" = "krbd" ]; then
+		[ -b "/dev/rbd/${spec}" ] && readlink -f "/dev/rbd/${spec}"
+		return 0
+	fi
+	list_mapped "$type" | awk -v spec="$spec" '$2 == spec { print $1; exit }'
+}
+
 do_map() {
 	# Read /etc/rbdtab to create non-existant mapping
 	RET=0
@@ -63,13 +103,12 @@ do_map() {
 		esac
 
 		CMDPARAMS="$(create_cmd_params "${PARAMS}")"
+		DEVTYPE="$(get_device_type "${CMDPARAMS}")"
 		logger -p "daemon.debug" -t rbdmap "Mapping '${DEV}'"
 		newrbd=""
-		MAP_RV=""
+		MAP_RV="$(mapped_device "$DEV" "$DEVTYPE")"
 
-		if [ -b /dev/rbd/$DEV ]; then
-			MAP_RV="$(readlink -f /dev/rbd/$DEV)"
-		else
+		if [ -z "$MAP_RV" ]; then
 			MAP_RV="$(rbd device map $DEV $CMDPARAMS 2>&1)"
 			if [ $? -eq 0 ]; then
 			    newrbd="yes"
@@ -82,16 +121,26 @@ do_map() {
 		logger -p "daemon.debug" -t rbdmap "Mapped '${DEV}' to '${MAP_RV}'"
 
 		if [ "$newrbd" ]; then
+			## krbd images keep their /dev/rbd/<pool>/<image> name, which
+			## is what fstab entries refer to; other drivers only have the
+			## device node, looked up again because MAP_RV also holds
+			## whatever "rbd device map" wrote to stderr.
+			if [ "$DEVTYPE" = "krbd" ]; then
+				DEVPATH="/dev/rbd/${DEV}"
+			else
+				DEVPATH="$(mapped_device "$DEV" "$DEVTYPE")"
+			fi
+
 			## Mount new rbd
 			MNT_RV=""
-			mount --fake /dev/rbd/$DEV >>/dev/null 2>&1 \
-			&& MNT_RV=$(mount -vn /dev/rbd/$DEV 2>&1)
+			mount --fake "${DEVPATH}" >>/dev/null 2>&1 \
+			&& MNT_RV=$(mount -vn "${DEVPATH}" 2>&1)
 			[ -n "${MNT_RV}" ] && logger -p "daemon.debug" -t rbdmap "Mounted '${MAP_RV}' to '${MNT_RV}'"
 
 			## post-mapping
 			if [ -x "/etc/ceph/rbd.d/${DEV}" ]; then
 			    logger -p "daemon.debug" -t rbdmap "Running post-map hook '/etc/ceph/rbd.d/${DEV}'"
-			    /etc/ceph/rbd.d/${DEV} map "/dev/rbd/${DEV}"
+			    /etc/ceph/rbd.d/${DEV} map "${DEVPATH}"
 			fi
 		fi
 	done < $RBDMAPFILE
@@ -101,6 +150,7 @@ do_map() {
 
 unmount_unmap() {
 	local rbd_dev=$1
+	local dev_type=${2:-krbd}
 	local mnts=$(findmnt --mtab --source ${rbd_dev} --noheadings \
 							| awk '{print $1'})
 
@@ -115,7 +165,7 @@ unmount_unmap() {
 	    fi
 	done
 	## Un-mapping.
-	rbd device unmap $rbd_dev >>/dev/null 2>&1
+	rbd device unmap --device-type $dev_type $rbd_dev >>/dev/null 2>&1
 	if [ $? -ne 0 ]; then
 	    logger -p "daemon.warning" -t rbdmap "Failed to unmap '${mnt}'"
 	    return 1
@@ -145,15 +195,25 @@ do_unmap_all() {
 
 		done
 	fi
+
+	## rbd-nbd devices have no /dev/rbd symlinks, so take the image
+	## behind each of them from "rbd device list"
+	while read DEV SPEC; do
+		[ -n "$DEV" ] || continue
+		if [ -x "/etc/ceph/rbd.d/${SPEC}" ]; then
+			logger -p "daemon.debug" -t rbdmap "Running pre-unmap hook for '${DEV}': '/etc/ceph/rbd.d/${SPEC}'"
+			/etc/ceph/rbd.d/${SPEC} unmap "$DEV"
+		fi
+
+		unmount_unmap "$DEV" nbd || RET=$((${RET}+$?))
+	done <<< "$(list_mapped nbd)"
 	exit ${RET}
 }
 
 do_unmap() {
 	RET=0
-	## skip if nothing is mapped
-	ls /dev/rbd[0-9]* >/dev/null 2>&1 || exit ${RET}
 
-	# Read /etc/rbdtab to create non-existant mapping
+	# Read /etc/rbdtab to unmap the images listed there
 	while read DEV PARAMS; do
 		case "$DEV" in
 		  ""|\#*)
@@ -166,19 +226,22 @@ do_unmap() {
 			;;
 		esac
 
-		MAP_RV="$(readlink -f /dev/rbd/$DEV)"
-		if [ ! -b $MAP_RV ]; then
+		DEVTYPE="$(get_device_type "$(create_cmd_params "${PARAMS}")")"
+		MAP_RV="$(mapped_device "$DEV" "$DEVTYPE")"
+		if [ -z "$MAP_RV" ]; then
 			logger -p "daemon.debug" -t rbdmap "$DEV not mapped, skipping unmap"
 			continue
 		fi
+		DEVPATH="${MAP_RV}"
+		[ "$DEVTYPE" = "krbd" ] && DEVPATH="/dev/rbd/${DEV}"
 
 		## pre-unmapping
 		if [ -x "/etc/ceph/rbd.d/${DEV}" ]; then
 			logger -p "daemon.debug" -t rbdmap "Running pre-unmap hook '/etc/ceph/rbd.d/${DEV}'"
-			/etc/ceph/rbd.d/${DEV} unmap "/dev/rbd/${DEV}"
+			/etc/ceph/rbd.d/${DEV} unmap "${DEVPATH}"
 		fi
 
-		unmount_unmap "$MAP_RV" || RET=$((${RET}+$?))
+		unmount_unmap "$MAP_RV" "$DEVTYPE" || RET=$((${RET}+$?))
 
 	done < $RBDMAPFILE
 	exit ${RET}
