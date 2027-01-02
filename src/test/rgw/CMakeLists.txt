@@ -175,6 +175,11 @@ add_executable(unittest_rgw_bucket_metadata test_rgw_bucket_metadata.cc)
 add_ceph_unittest(unittest_rgw_bucket_metadata)
 target_link_libraries(unittest_rgw_bucket_metadata unit-main ${rgw_libs})
 
+# unittest_rgw_bucket_index_shard
+add_executable(unittest_rgw_bucket_index_shard test_rgw_bucket_index_shard.cc)
+add_ceph_unittest(unittest_rgw_bucket_index_shard)
+target_link_libraries(unittest_rgw_bucket_index_shard unit-main ${rgw_libs})
+
 # unittest_rgw_reshard_wait
 add_executable(unittest_rgw_reshard_wait test_rgw_reshard_wait.cc)
 add_ceph_unittest(unittest_rgw_reshard_wait)
