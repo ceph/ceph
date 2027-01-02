@@ -1760,6 +1760,11 @@ public:
   /// calls write_if_dirty(rctx.transaction) right after the dispatch
   bool dispatching_peering_event = false;
 
+  /// set if any map advanced since the last activate_map() had new
+  /// blocklist entries; ensures batched map advancement does not skip
+  /// blocklisted watcher cleanup
+  bool pending_new_blocklist_entries = false;
+
   pg_info_t info;                   ///< current pg info
   pg_info_t last_written_info;      ///< last written info
   PastIntervals past_intervals;     ///< information about prior pg mappings

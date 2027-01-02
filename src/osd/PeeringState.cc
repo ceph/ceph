@@ -602,6 +602,9 @@ void PeeringState::advance_map(
 	    << dendl;
 
   update_osdmap_ref(osdmap);
+  if (osdmap->check_new_blocklist_entries()) {
+    pending_new_blocklist_entries = true;
+  }
   pool.update(osdmap);
 
   AdvMap evt(
@@ -639,7 +642,11 @@ void PeeringState::activate_map(PeeringCtx &rctx)
   }
   write_if_dirty(rctx.transaction);
 
-  if (get_osdmap()->check_new_blocklist_entries()) {
+  const bool scan_blocklisted_watchers =
+      pending_new_blocklist_entries ||
+      get_osdmap()->check_new_blocklist_entries();
+  pending_new_blocklist_entries = false;
+  if (scan_blocklisted_watchers) {
     pl->check_blocklisted_watchers();
   }
 }
