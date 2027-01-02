@@ -927,7 +927,7 @@ PGBackend::write_iertr::future<> PGBackend::write(
   return seastar::now();
 }
 
-PGBackend::interruptible_future<> PGBackend::write_same(
+PGBackend::write_iertr::future<> PGBackend::write_same(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
@@ -942,12 +942,26 @@ PGBackend::interruptible_future<> PGBackend::write_same(
   if (op.writesame.data_length == 0 ||
       len % op.writesame.data_length != 0 ||
       op.writesame.data_length != osd_op.indata.length()) {
-    throw crimson::osd::invalid_argument();
+    return crimson::ct_error::invarg::make();
+  }
+  if (!is_offset_and_length_valid(op.writesame.offset, len)) {
+    return crimson::ct_error::file_too_large::make();
+  }
+  // Repeat the pattern into one buffer. Appending osd_op.indata again and
+  // again adds a buffer::ptr per repetition. A seastar packet holds at most
+  // 65535 buffers and frees them recursively, so a short pattern overflows
+  // the counter or the stack when the write is sent to the replicas.
+  ceph::bufferptr repeated{ceph::buffer::create_page_aligned(len)};
+  char* const data = repeated.c_str();
+  uint64_t filled = op.writesame.data_length;
+  osd_op.indata.begin().copy(filled, data);
+  while (filled < len) {
+    const uint64_t n = std::min(filled, len - filled);
+    memcpy(data + filled, data, n);
+    filled += n;
   }
   ceph::bufferlist repeated_indata;
-  for (uint64_t size = 0; size < len; size += op.writesame.data_length) {
-    repeated_indata.append(osd_op.indata);
-  }
+  repeated_indata.append(std::move(repeated));
   maybe_create_new_object(os, txn, delta_stats);
 
   // Compute data digest before the write consumes repeated_indata

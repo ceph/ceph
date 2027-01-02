@@ -213,6 +213,44 @@ TEST_P(LibRadosMisc, WriteSame) {
   ASSERT_EQ(0, rados_writesame(ioctx, "ws", buf, sizeof(buf), sizeof(buf), 0));
 }
 
+TEST_P(LibRadosMisc, WriteSameShortPattern) {
+  // If the OSD keeps a buffer for each repetition, 65500 of them overflow a
+  // 2 MB stack when they are freed recursively, and more than 65535 do not
+  // fit in a seastar packet.
+  const std::string first(4096, 'a');
+
+  for (const size_t repeat : {65500, 256 * 1024}) {
+    for (const std::string pattern : {"x", "xyz"}) {
+      SCOPED_TRACE(pattern + " x " + std::to_string(repeat));
+      std::string expected = first;
+      for (size_t i = 0; i < repeat; ++i) {
+	expected += pattern;
+      }
+      ASSERT_EQ(0, rados_write_full(ioctx, "wssp", first.data(), first.size()));
+      ASSERT_EQ(0, rados_writesame(ioctx, "wssp", pattern.data(),
+				   pattern.size(), pattern.size() * repeat,
+				   first.size()));
+      std::string got(expected.size() + 1, 0);
+      ASSERT_EQ((int)expected.size(),
+		rados_read(ioctx, "wssp", got.data(), got.size(), 0));
+      got.resize(expected.size());
+      ASSERT_TRUE(expected == got);
+    }
+  }
+}
+
+TEST_P(LibRadosMisc, WriteSameTooBig) {
+  const char buf[] = "abcd";
+  const uint64_t max = g_conf()->osd_max_object_size;
+
+  // like rados_write(), a write past the maximum object size is refused
+  ASSERT_EQ(-EFBIG, rados_write(ioctx, "wstb", buf, 4, max));
+  ASSERT_EQ(-EFBIG, rados_writesame(ioctx, "wstb", buf, 4, 8, max));
+  ASSERT_EQ(-EFBIG, rados_writesame(ioctx, "wstb", buf, 4, 8, max - 4));
+  ASSERT_EQ(-EFBIG, rados_writesame(ioctx, "wstb", buf, 4, max + 4, 0));
+  ASSERT_EQ(-ENOENT, rados_stat(ioctx, "wstb", nullptr, nullptr));
+}
+
 TEST_P(LibRadosMisc, CmpExt) {
   bufferlist cmp_bl, bad_cmp_bl, write_bl;
   char stored_str[] = "1234567891";
