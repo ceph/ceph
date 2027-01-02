@@ -283,20 +283,54 @@ With ``npm run compodoc -- <opts>`` you may
 Code linting and formatting
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-We use the following tools to lint and format the code in all our TS, SCSS and
-HTML files:
+Before you send a change, repair and check your code in
+``src/pybind/mgr/dashboard/frontend``:
 
-- `codelyzer <http://codelyzer.com/>`_
-- `html-linter <https://github.com/chinchiheather/html-linter>`_
-- `htmllint-cli <https://github.com/htmllint/htmllint-cli>`_
-- `Prettier <https://prettier.io/>`_
-- `ESLint <https://eslint.org/>`_
-- `stylelint <https://stylelint.io/>`_
+.. prompt:: bash $
 
-We added 2 npm scripts to help run these tools:
+   npm run fix
+   npm run lint
 
-- ``npm run lint``, will check frontend files against all linters
-- ``npm run fix``, will try to fix all the detected linting errors
+- ``npm run fix`` formats the code and repairs the problems that the tools can
+  repair automatically.
+- ``npm run lint`` checks all frontend files and shows the problems that are left.
+  Repair these yourself.
+
+``npm run lint`` runs the following tools. You can also run each of them alone:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 45 30
+
+   * - Tool
+     - What it checks
+     - Script
+   * - `ESLint <https://eslint.org/>`__
+     - Code rules for TypeScript and HTML
+     - ``npm run lint:eslint``
+   * - `Prettier <https://prettier.io/>`__
+     - Format of TypeScript, SCSS, HTML and Gherkin files
+     - ``npm run lint:prettier``
+   * - `stylelint <https://stylelint.io/>`__
+     - Rules for SCSS
+     - ``npm run lint:scss``
+   * - TypeScript compiler
+     - Types
+     - ``npm run lint:tsc``
+
+.. rubric:: Pre-commit hook
+
+The pre-commit hook runs these scripts for you each time you commit. Turn it on
+once for each clone:
+
+.. prompt:: bash $
+
+   npm ci
+   npm run prepare-husky
+
+- If the commit has TypeScript, SCSS or Gherkin files, the hook runs
+  ``npm run fix`` and then ``npm run lint``.
+- If it has only HTML files, the hook runs ``npm run lint:html``.
 
 Ceph Dashboard and Bootstrap
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -762,22 +796,24 @@ Example of a Generator
 Frontend Typescript Code Style Guide Recommendations
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Group the imports based on its source and separate them with a blank
-line.
-
-The source groups can be either from Angular, external or internal.
+Group the imports by source, with a blank line between the groups: Angular, other
+packages, and our own code. For our own code, start the path with ``~/app`` instead
+of going up several directories, as in ``../../../shared``.
 
 Example:
 
-.. code:: javascript
+.. code-block:: typescript
 
     import { Component } from '@angular/core';
     import { Router } from '@angular/router';
 
-    import { ToastrManager } from 'ngx-toastr';
+    import { Observable } from 'rxjs';
 
-    import { Credentials } from '../../../shared/models/credentials.model';
-    import { HostService } from './services/host.service';
+    import { HostService } from '~/app/shared/api/host.service';
+    import { Permissions } from '~/app/shared/models/permissions';
+
+In templates, use ``@if``, ``@for`` and ``@switch`` instead of ``*ngIf``,
+``*ngFor`` and ``*ngSwitch``. ESLint checks this.
 
 Frontend components
 ~~~~~~~~~~~~~~~~~~~
