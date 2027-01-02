@@ -1,0 +1,20 @@
+<cd-table
+  [data]="data"
+  [columns]="columns"
+  columnMode="flex"
+  identifier="id"
+  [forceIdentifier]="true"
+  [autoReload]="0"
+  [hasDetails]="true"
+  (fetchData)="refresh($event)"
+  (setExpandedRow)="setExpandedRow($event)"
+>
+  @if (expandedRow) {
+    <div
+      *cdTableDetail
+      class="cds--type-code-01 centralized-log__message"
+    >
+      {{ expandedRow.message }}
+    </div>
+  }
+</cd-table>
