@@ -300,6 +300,8 @@ struct error_code;
     const char *raw_c_str() const;
     unsigned raw_length() const;
     int raw_nref() const;
+    bool is_adoptable_local() const;
+    void invalidate_crc() const;
 
     void copy_out(unsigned o, unsigned l, char *dest) const;
 

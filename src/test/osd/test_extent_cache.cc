@@ -1040,3 +1040,34 @@ TEST(ECExtentCache, HoleErasedBeforeReadDoneSendReads)
   cl.complete_write(*op_g);
   cl.complete_write(*op_v);
 }
+
+TEST(ECExtentCache, take_result_leaves_op_empty)
+{
+  Client cl(4096, 2, 1, 1024 * 1024);
+  const auto *si = cl.get_stripe_info();
+  std::optional<shard_extent_map_t> taken;
+  auto cb = [&taken](ECExtentCache::OpRef &op) {
+    taken.emplace(op->take_result());
+    EXPECT_TRUE(op->get_result().empty());
+  };
+
+  auto op_w = cl.cache.prepare(
+    cl.oid, nullopt, iset_from_vector({{{0, 8192}}, {{0, 8192}}}, si),
+    0, 16384, false,
+    [&cl](ECExtentCache::OpRef &op) {
+      cl.cache_ready(op->get_hoid(), op->get_result());
+    });
+  cl.cache_execute(op_w);
+  cl.complete_write(op_w);
+
+  auto op_r = cl.cache.prepare(
+    cl.oid, iset_from_vector({{{0, 4096}}, {{0, 4096}}}, si),
+    iset_from_vector({{{0, 4096}}, {{0, 4096}}}, si),
+    16384, 16384, false, std::move(cb));
+  cl.cache_execute(op_r);
+  ASSERT_TRUE(taken.has_value());
+  ASSERT_FALSE(taken->empty());
+  EXPECT_TRUE(taken->contains_shard(shard_id_t(0)));
+  EXPECT_TRUE(taken->contains_shard(shard_id_t(1)));
+  cl.complete_write(op_r);
+}

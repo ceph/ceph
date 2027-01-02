@@ -605,12 +605,165 @@ future<> test_per_reactor_listen() {
   });
 }
 
+future<> test_large_fragmented_rw(bool is_fixed_cpu) {
+  logger().info("test_large_fragmented_rw()...");
+  // 1. Interleaved read_exactly(small) + read(large > 4096) + read_exactly(small)
+  //    plus a >65535-fragment write_flush (exercises O(1) deleter & no uint16_t cap)
+  //    and trickled small-chunk coalescing in bufferlist_consumer.
+  constexpr size_t SMALL_HDR = 32;
+  constexpr size_t LARGE_LEN = 128 * 1024 + 37;
+  constexpr size_t SMALL_TRL = 17;
+  constexpr size_t TRICKLE_CHUNKS = 64;
+  constexpr size_t TRICKLE_SZ = 64; // 4 KiB total in 64B trickled chunks
+  constexpr size_t MANY_FRAGS = 70000;
+  constexpr size_t FRAG_SZ = 2; // 140,000 bytes across 70,000 bufferptrs
+
+  return SocketFactory::dispatch_sockets(
+    is_fixed_cpu,
+    [](auto cs) {
+      // Client writes:
+      // (a) header + large payload + trailer in one write_flush
+      ceph::bufferlist frame;
+      frame.append(std::string(SMALL_HDR, 'H'));
+      std::string large_str(LARGE_LEN, '\0');
+      for (size_t i = 0; i < LARGE_LEN; ++i) {
+        large_str[i] = static_cast<char>((i * 31 + 7) & 0xff);
+      }
+      frame.append(large_str);
+      frame.append(std::string(SMALL_TRL, 'T'));
+      return cs->write_flush(std::move(frame)).then([cs] {
+        // (b) 70,000 distinct bufferptr fragments (> uint16_t max 65535)
+        ceph::bufferlist many;
+        for (size_t i = 0; i < MANY_FRAGS; ++i) {
+          char b[FRAG_SZ] = {
+            static_cast<char>(i & 0xff),
+            static_cast<char>((i >> 8) & 0xff)
+          };
+          many.push_back(ceph::buffer::copy(b, FRAG_SZ));
+        }
+        ceph_assert_always(many.get_num_buffers() == MANY_FRAGS);
+        return cs->write_flush(std::move(many));
+      }).then([cs] {
+        // (c) trickled 64B writes, sleeping briefly so batch_flushes dispatches
+        // individual small TCP segments to exercise bufferlist_consumer coalescing
+        return seastar::do_with(size_t{0}, [cs](size_t& idx) {
+          return seastar::do_until(
+            [&idx] { return idx == TRICKLE_CHUNKS; },
+            [cs, &idx] {
+              ceph::bufferlist chunk;
+              chunk.append(std::string(TRICKLE_SZ, static_cast<char>('a' + (idx % 26))));
+              ++idx;
+              return cs->write_flush(std::move(chunk)).then([] {
+                return seastar::sleep(100us);
+              });
+            });
+        });
+      }).then([cs] {
+        // (c2) empty write_flush + boundary sizes around 512B coalescing and 4KiB
+        return cs->write_flush(ceph::bufferlist{}).then([cs] {
+          ceph::bufferlist b;
+          for (size_t sz : {size_t{511}, size_t{512}, size_t{513},
+                            size_t{4095}, size_t{4096}, size_t{4097}}) {
+            b.append(std::string(sz, static_cast<char>('0' + (sz % 10))));
+          }
+          return cs->write_flush(std::move(b));
+        });
+      }).then([cs] {
+        // (d) partial payload then clean close (via dispatch_sockets -> cs->close(),
+        // which flushes _zc_bufs before SHUT_WR) to test mid-stream EOF in Socket::read()
+        ceph::bufferlist partial;
+        partial.append(std::string(1000, 'Z'));
+        return cs->write_flush(std::move(partial));
+      });
+    },
+    [](auto ss) {
+      // Server reads & verifies (a), (b), (c), (c2), (d)
+      return ss->read(0).then([ss](ceph::bufferlist empty_bl) {
+        ceph_assert_always(empty_bl.length() == 0);
+        return ss->read_exactly(0);
+      }).then([ss](auto empty_bp) {
+        ceph_assert_always(empty_bp.length() == 0);
+        return ss->read_exactly(SMALL_HDR);
+      }).then([ss](auto hdr) {
+        ceph_assert_always(hdr.length() == SMALL_HDR);
+        for (size_t i = 0; i < SMALL_HDR; ++i) {
+          ceph_assert_always(hdr[i] == 'H');
+        }
+        return ss->read(LARGE_LEN);
+      }).then([ss](ceph::bufferlist large) {
+        ceph_assert_always(large.length() == LARGE_LEN);
+        std::string got = large.to_str();
+        for (size_t i = 0; i < LARGE_LEN; ++i) {
+          ceph_assert_always(got[i] == static_cast<char>((i * 31 + 7) & 0xff));
+        }
+        return ss->read_exactly(SMALL_TRL);
+      }).then([ss](auto trl) {
+        ceph_assert_always(trl.length() == SMALL_TRL);
+        for (size_t i = 0; i < SMALL_TRL; ++i) {
+          ceph_assert_always(trl[i] == 'T');
+        }
+        return ss->read(MANY_FRAGS * FRAG_SZ);
+      }).then([ss](ceph::bufferlist many) {
+        ceph_assert_always(many.length() == MANY_FRAGS * FRAG_SZ);
+        std::string got = many.to_str();
+        for (size_t i = 0; i < MANY_FRAGS; ++i) {
+          ceph_assert_always(got[i * 2] == static_cast<char>(i & 0xff));
+          ceph_assert_always(got[i * 2 + 1] == static_cast<char>((i >> 8) & 0xff));
+        }
+        return ss->read(TRICKLE_CHUNKS * TRICKLE_SZ);
+      }).then([ss](ceph::bufferlist trickled) {
+        ceph_assert_always(trickled.length() == TRICKLE_CHUNKS * TRICKLE_SZ);
+        // Verify coalescing prevented 256 tiny ptr_nodes
+        ceph_assert_always(trickled.get_num_buffers() < TRICKLE_CHUNKS / 2);
+        std::string got = trickled.to_str();
+        for (size_t i = 0; i < TRICKLE_CHUNKS; ++i) {
+          char expected = static_cast<char>('a' + (i % 26));
+          for (size_t j = 0; j < TRICKLE_SZ; ++j) {
+            ceph_assert_always(got[i * TRICKLE_SZ + j] == expected);
+          }
+        }
+        // Verify boundary sizes (511, 512, 513, 4095, 4096, 4097) via Socket::read()
+        static constexpr size_t BOUNDARY_SIZES[] = {511, 512, 513, 4095, 4096, 4097};
+        return seastar::do_with(size_t{0}, [ss](size_t& idx) {
+          return seastar::do_until(
+            [&idx] { return idx == std::size(BOUNDARY_SIZES); },
+            [ss, &idx] {
+              const size_t sz = BOUNDARY_SIZES[idx++];
+              return ss->read(sz).then([sz](ceph::bufferlist bl) {
+                ceph_assert_always(bl.length() == sz);
+                const char expected = static_cast<char>('0' + (sz % 10));
+                std::string s = bl.to_str();
+                for (char c : s) {
+                  ceph_assert_always(c == expected);
+                }
+              });
+            });
+        });
+      }).then([ss] {
+        // Mid-stream EOF must throw read_eof cleanly
+        return ss->read(8192).then([](ceph::bufferlist) {
+          ceph_abort_msg("expected read_eof");
+        }).handle_exception_type([](const std::system_error& e) {
+          ceph_assert_always(e.code() == error::read_eof);
+        });
+      });
+    }
+  ).then([] {
+    logger().info("test_large_fragmented_rw() ok\n");
+  }).handle_exception([](auto eptr) {
+    logger().error("test_large_fragmented_rw() got unexpected exception {}", eptr);
+    ceph_abort();
+  });
+}
+
 future<> do_test_with_type(bool is_fixed_cpu) {
   return test_bind_same(is_fixed_cpu
   ).then([is_fixed_cpu] {
     return test_accept(is_fixed_cpu);
   }).then([is_fixed_cpu] {
     return test_read_write(is_fixed_cpu);
+  }).then([is_fixed_cpu] {
+    return test_large_fragmented_rw(is_fixed_cpu);
   }).then([is_fixed_cpu] {
     return test_unexpected_down(is_fixed_cpu);
   }).then([is_fixed_cpu] {

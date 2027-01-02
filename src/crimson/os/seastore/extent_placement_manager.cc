@@ -2,6 +2,8 @@
 // vim: ts=8 sw=2 sts=2 expandtab expandtab
 
 #include <chrono>
+#include <climits>
+#include <limits>
 #include <seastar/core/sleep.hh>
 
 #include "crimson/os/seastore/extent_placement_manager.h"
@@ -1348,41 +1350,31 @@ RandomBlockOolWriter::do_write(
     }
 
     // TODO : allocate a consecutive address based on a transaction
-    if (writes.size() != 0 &&
+    assert(bp.length() > 0);
+    const auto bp_len = bp.length();
+    if (!writes.empty() &&
+	writes.back().rbm == rbm &&
+	writes.back().merge_bl.get_num_buffers() < IOV_MAX &&
+	writes.back().get_mergeable_length() <=
+	  std::numeric_limits<extent_len_t>::max() - bp_len &&
 	writes.back().offset + writes.back().get_mergeable_length() == paddr) {
-      // We can write both the currrent extent and the previous one at once
-      // if the extents are located in a row
-      if (writes.back().mergeable_bps.size() == 0) {
-	 writes.back().mergeable_bps.push_back(writes.back().bp);
+      // Scatter-gather contiguous extents into a single writev without copying
+      if (writes.back().merge_bl.length() == 0) {
+	writes.back().merge_bl.append(std::move(writes.back().bp));
       }
-      writes.back().mergeable_bps.push_back(ex->get_bptr());
+      writes.back().merge_bl.append(std::move(bp));
     } else {
       // Write a single extent in the existing way
       write_info_t w_info;
       w_info.offset = paddr;
       w_info.rbm = rbm;
-      w_info.bp = bp;
-      writes.push_back(w_info);
+      w_info.bp = std::move(bp);
+      writes.push_back(std::move(w_info));
     }
     TRACE("current extent: {}~0x{:x},\
       maybe-merged current extent: {}~0x{:x}",
-      paddr, ex->get_length(), writes.back().offset, writes.back().bp.length());
-  }
-
-  for (auto &w : writes) {
-    if (w.mergeable_bps.size() > 0) {
-      extent_len_t len = 0;
-      for (auto &b : w.mergeable_bps) {
-	len += b.length();
-      }
-      w.bp = create_extent_ptr_rand(len);
-      extent_len_t cursor = 0;
-      for (auto &b : w.mergeable_bps) {
-	w.bp.copy_in(cursor, b.length(), b.c_str());
-	cursor += b.length();
-      }
-      w.mergeable_bps.clear();
-    }
+      paddr, bp_len, writes.back().offset,
+      writes.back().get_mergeable_length());
   }
 
   return trans_intr::make_interruptible(
@@ -1394,8 +1386,10 @@ RandomBlockOolWriter::do_write(
       trans_stats.num_records += writes.size();
       return alloc_write_ertr::parallel_for_each(writes,
         [](auto& info) {
-        return info.rbm->write(info.offset, std::move(info.bp)
-        ).handle_error(
+        auto fut = info.merge_bl.length() > 0
+          ? info.rbm->writev(info.offset, std::move(info.merge_bl))
+          : info.rbm->write(info.offset, std::move(info.bp));
+        return std::move(fut).handle_error(
           alloc_write_ertr::pass_further{},
           crimson::ct_error::assert_all(
             "Invalid error when writing record")

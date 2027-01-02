@@ -141,11 +141,11 @@ void ECUtil::stripe_info_t::ro_range_to_shards(
         buffer::list tmp;
         tmp.substr_of(*bl, bl_offset,
                       min(chunk_size, bl->length() - bl_offset));
-        shard_bl.append(tmp);
+        shard_bl.claim_append(tmp);
         bl_offset += k * chunk_size;
       }
-      shard_extent_map->insert_in_shard(shard, off, shard_bl, ro_offset,
-                                          ro_offset + ro_size);
+      shard_extent_map->insert_in_shard(shard, off, std::move(shard_bl),
+                                          ro_offset, ro_offset + ro_size);
     }
   }
 }
@@ -263,7 +263,7 @@ shard_extent_map_t shard_extent_map_t::intersect(
       for (auto [offset, len] : eset) {
         bufferlist bl;
         get_buffer(shard, offset, len, bl);
-        tmp.insert(offset, len, bl);
+        tmp.insert(offset, len, std::move(bl));
       }
       if (!tmp.empty()) {
         uint64_t range_start = tmp.get_start_off();
@@ -292,6 +292,9 @@ shard_extent_map_t shard_extent_map_t::intersect(
 }
 
 void shard_extent_map_t::insert(shard_extent_map_t const &other) {
+  if (this == &other || other.extent_maps.empty()) {
+    return;
+  }
   for (auto &&[shard, emap] : other.extent_maps) {
     if (!extent_maps.contains(shard)) {
       extent_maps.emplace(shard, emap);
@@ -300,18 +303,53 @@ void shard_extent_map_t::insert(shard_extent_map_t const &other) {
     }
   }
 
-  if (ro_start == invalid_offset || other.ro_start < ro_start) {
+  if (other.ro_start != invalid_offset &&
+      (ro_start == invalid_offset || other.ro_start < ro_start)) {
     ro_start = other.ro_start;
   }
-  if (ro_end == invalid_offset || other.ro_end > ro_end) {
+  if (other.ro_end != invalid_offset &&
+      (ro_end == invalid_offset || other.ro_end > ro_end)) {
     ro_end = other.ro_end;
   }
-  if (start_offset == invalid_offset || other.start_offset < start_offset) {
+  if (other.start_offset != invalid_offset &&
+      (start_offset == invalid_offset || other.start_offset < start_offset)) {
     start_offset = other.start_offset;
   }
-  if (end_offset == invalid_offset || other.end_offset > end_offset) {
+  if (other.end_offset != invalid_offset &&
+      (end_offset == invalid_offset || other.end_offset > end_offset)) {
     end_offset = other.end_offset;
   }
+}
+
+void shard_extent_map_t::insert(shard_extent_map_t &&other) {
+  if (this == &other || other.extent_maps.empty()) {
+    return;
+  }
+  for (auto &&[shard, emap] : other.extent_maps) {
+    if (!extent_maps.contains(shard)) {
+      extent_maps.emplace(shard, std::move(emap));
+    } else {
+      extent_maps[shard].insert(std::move(emap));
+    }
+  }
+
+  if (other.ro_start != invalid_offset &&
+      (ro_start == invalid_offset || other.ro_start < ro_start)) {
+    ro_start = other.ro_start;
+  }
+  if (other.ro_end != invalid_offset &&
+      (ro_end == invalid_offset || other.ro_end > ro_end)) {
+    ro_end = other.ro_end;
+  }
+  if (other.start_offset != invalid_offset &&
+      (start_offset == invalid_offset || other.start_offset < start_offset)) {
+    start_offset = other.start_offset;
+  }
+  if (other.end_offset != invalid_offset &&
+      (end_offset == invalid_offset || other.end_offset > end_offset)) {
+    end_offset = other.end_offset;
+  }
+  other.clear();
 }
 
 uint64_t shard_extent_map_t::size() {
@@ -351,7 +389,8 @@ void shard_extent_map_t::insert_in_shard(shard_id_t shard, uint64_t off,
     return;
   }
 
-  extent_maps[shard].insert(off, bl.length(), bl);
+  const uint64_t bl_len = bl.length();
+  extent_maps[shard].insert(off, bl_len, bl);
   raw_shard_id_t raw_shard = sinfo->get_raw_shard(shard);
 
   if (raw_shard >= sinfo->get_k()) {
@@ -360,17 +399,47 @@ void shard_extent_map_t::insert_in_shard(shard_id_t shard, uint64_t off,
 
   uint64_t new_start = calc_ro_offset(sinfo->get_raw_shard(shard), off);
   uint64_t new_end =
-      calc_ro_end(sinfo->get_raw_shard(shard), off + bl.length());
+      calc_ro_end(sinfo->get_raw_shard(shard), off + bl_len);
   if (empty()) {
     ro_start = new_start;
     ro_end = new_end;
     start_offset = off;
-    end_offset = off + bl.length();
+    end_offset = off + bl_len;
   } else {
     ro_start = min(ro_start, new_start);
     ro_end = max(ro_end, new_end);
     start_offset = min(start_offset, off);
-    end_offset = max(end_offset, off + bl.length());
+    end_offset = max(end_offset, off + bl_len);
+  }
+}
+
+void shard_extent_map_t::insert_in_shard(shard_id_t shard, uint64_t off,
+                                         buffer::list &&bl) {
+  if (bl.length() == 0) {
+    return;
+  }
+
+  const uint64_t bl_len = bl.length();
+  extent_maps[shard].insert(off, bl_len, std::move(bl));
+  raw_shard_id_t raw_shard = sinfo->get_raw_shard(shard);
+
+  if (raw_shard >= sinfo->get_k()) {
+    return;
+  }
+
+  uint64_t new_start = calc_ro_offset(sinfo->get_raw_shard(shard), off);
+  uint64_t new_end =
+      calc_ro_end(sinfo->get_raw_shard(shard), off + bl_len);
+  if (empty()) {
+    ro_start = new_start;
+    ro_end = new_end;
+    start_offset = off;
+    end_offset = off + bl_len;
+  } else {
+    ro_start = min(ro_start, new_start);
+    ro_end = max(ro_end, new_end);
+    start_offset = min(start_offset, off);
+    end_offset = max(end_offset, off + bl_len);
   }
 }
 
@@ -385,17 +454,40 @@ void shard_extent_map_t::insert_in_shard(shard_id_t shard, uint64_t off,
     return;
   }
 
-  extent_maps[shard].insert(off, bl.length(), bl);
+  const uint64_t bl_len = bl.length();
+  extent_maps[shard].insert(off, bl_len, bl);
   if (empty()) {
     ro_start = new_start;
     ro_end = new_end;
     start_offset = off;
-    end_offset = off + bl.length();
+    end_offset = off + bl_len;
   } else {
     ro_start = min(ro_start, new_start);
     ro_end = max(ro_end, new_end);
     start_offset = min(start_offset, off);
-    end_offset = max(end_offset, off + bl.length());
+    end_offset = max(end_offset, off + bl_len);
+  }
+}
+
+void shard_extent_map_t::insert_in_shard(shard_id_t shard, uint64_t off,
+                                         buffer::list &&bl,
+                                         uint64_t new_start, uint64_t new_end) {
+  if (bl.length() == 0) {
+    return;
+  }
+
+  const uint64_t bl_len = bl.length();
+  extent_maps[shard].insert(off, bl_len, std::move(bl));
+  if (empty()) {
+    ro_start = new_start;
+    ro_end = new_end;
+    start_offset = off;
+    end_offset = off + bl_len;
+  } else {
+    ro_start = min(ro_start, new_start);
+    ro_end = max(ro_end, new_end);
+    start_offset = min(start_offset, off);
+    end_offset = max(end_offset, off + bl_len);
   }
 }
 
@@ -464,13 +556,13 @@ void shard_extent_map_t::insert_parity_buffers() {
     for (auto &&[offset, length] : encode_set) {
       /* No need to recreate buffers we already have */
       if (extent_maps.contains(shard)) {
-        extent_map emap = extent_maps.at(shard);
+        const extent_map &emap = extent_maps.at(shard);
         if (emap.contains(offset, length))
           continue;
       }
       bufferlist bl;
       bl.push_back(buffer::create_aligned(length, EC_ALIGN_SIZE));
-      extent_maps[shard].insert(offset, length, bl);
+      extent_maps[shard].insert(offset, length, std::move(bl));
     }
   }
 }
@@ -768,7 +860,7 @@ void shard_extent_map_t::pad_and_rebuild_to_ec_align() {
     for (auto &&[off, len] : gaps) {
       bufferlist bl;
       bl.append_zero(len);
-      emap.insert(off, len, bl);
+      emap.insert(off, len, std::move(bl));
     }
 
     extent_map aligned;
@@ -795,11 +887,11 @@ void shard_extent_map_t::pad_and_rebuild_to_ec_align() {
       if (bl.rebuild_aligned_size_and_memory(bl.length(), EC_ALIGN_SIZE) ||
         resized_i) {
         // We are not permitted to modify the emap while iterating.
-        aligned.insert(start, end - start, bl);
+        aligned.insert(start, end - start, std::move(bl));
       }
       if (resized_i) resized = true;
     }
-    emap.insert(aligned);
+    emap.insert(std::move(aligned));
   }
 
   if (resized) {
@@ -837,7 +929,7 @@ shard_extent_map_t shard_extent_map_t::slice_map(
         slice.ro_end = max(slice.ro_end,
                            calc_ro_end(raw_shard, iemap.get_end_off()));
       }
-      slice.extent_maps.emplace(shard, iemap);
+      slice.extent_maps.emplace(shard, std::move(iemap));
     }
   }
 
@@ -859,14 +951,14 @@ void shard_extent_map_t::get_buffer(shard_id_t shard, uint64_t offset,
   }
 
   if (range.get_len() == length) {
-    buffer::list bl = range.get_val();
+    const buffer::list &bl = range.get_val();
     // This should be asserted on extent map insertion.
     ceph_assert(bl.length() == length);
     append_to.append(bl);
   } else {
     buffer::list bl;
     bl.substr_of(range.get_val(), offset - range.get_off(), length);
-    append_to.append(bl);
+    append_to.claim_append(bl);
   }
 }
 

@@ -118,23 +118,22 @@ public:
 
   interval_map intersect(K off, K len) const {
     interval_map ret;
+    if (len == 0) {
+      return ret;
+    }
     auto limits = get_range(off, len);
     for (auto i = limits.first; i != limits.second; ++i) {
       K o = i->first;
       K l = i->second.first;
-      V v = i->second.second;
-      if (o < off) {
-	V p = v;
-	l -= (off - o);
-	v = s.split(off - o, l, p);
-	o = off;
+      K start = std::max(o, off);
+      K end = std::min(o + l, off + len);
+      K new_len = end - start;
+      if (start == o && new_len == l) {
+        ret.insert(o, l, i->second.second);
+      } else {
+        ret.insert(start, new_len,
+                   s.split(start - o, new_len, i->second.second));
       }
-      if ((o + l) > (off + len)) {
-	V p = v;
-	l -= (o + l) - (off + len);
-	v = s.split(0, l, p);
-      }
-      ret.insert(o, l, v);
     }
     return ret;
   }
@@ -181,11 +180,13 @@ public:
     try_merge(p.first);
   }
   void insert(interval_map &&other) {
-    for (auto i = other.m.begin();
-	 i != other.m.end();
-	 other.m.erase(i++)) {
-      insert(i->first, i->second.first, std::move(i->second.second));
+    if (this == &other) {
+      return;
     }
+    for (auto &[off, val] : other.m) {
+      insert(off, val.first, std::move(val.second));
+    }
+    other.m.clear();
   }
   void insert(K off, K len, const V &v) {
     ceph_assert(len > 0);

@@ -100,7 +100,7 @@ struct bl_split_merge {
   ceph::buffer::list split(
     uint64_t offset,
     uint64_t length,
-    ceph::buffer::list &bl) const {
+    const ceph::buffer::list &bl) const {
     ceph::buffer::list out;
     out.substr_of(bl, offset, length);
     return out;

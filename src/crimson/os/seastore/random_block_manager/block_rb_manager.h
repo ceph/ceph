@@ -49,6 +49,7 @@ public:
 
   read_ertr::future<> read(paddr_t addr, bufferptr &buffer) override;
   write_ertr::future<> write(paddr_t addr, bufferptr buf) override;
+  write_ertr::future<> writev(paddr_t addr, bufferlist bl) override;
   open_ertr::future<> open() override;
   close_ertr::future<> close() override;
 
@@ -133,6 +134,7 @@ public:
     return device->get_journal_size();
   }
 
+  bool check_valid_range(rbm_abs_addr paddr, size_t len);
   bool check_valid_range(rbm_abs_addr paddr, bufferptr &bptr);
 
 #ifdef UNIT_TESTS_BUILT

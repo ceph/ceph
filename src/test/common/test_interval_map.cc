@@ -44,7 +44,7 @@ struct bufferlist_test_type {
       bufferlist split(
 	key offset,
 	key len,
-	bufferlist &bu) const {
+	const bufferlist &bu) const {
 	bufferlist bl;
 	bl.substr_of(bu, offset, len);
 	return bl;
@@ -431,4 +431,106 @@ TYPED_TEST(IntervalMapTest, append_buffer_in_loop) {
       FAIL();
     }
   }
+}
+
+TYPED_TEST(IntervalMapTest, intersect_edge_cases) {
+  USING_WITH_MERGE;
+  imap m;
+  val v1 = gen(20);
+  val v2 = gen(10);
+  m.insert(10, 20, v1); // [10, 30)
+  m.insert(40, 10, v2); // [40, 50)
+  const imap orig = m;
+
+  auto sub = [](const val &bl, key off, key len) {
+    val out;
+    out.substr_of(bl, off, len);
+    return out;
+  };
+
+  // Zero-length intersection, including strictly inside an existing interval
+  ASSERT_TRUE(m.intersect(0, 0).empty());
+  ASSERT_TRUE(m.intersect(10, 0).empty());
+  ASSERT_TRUE(m.intersect(20, 0).empty());
+  ASSERT_TRUE(m.intersect(30, 0).empty());
+
+  // Non-overlapping
+  ASSERT_TRUE(m.intersect(0, 10).empty());
+  ASSERT_TRUE(m.intersect(30, 10).empty());
+  ASSERT_TRUE(m.intersect(50, 10).empty());
+
+  // Exact match (no split)
+  auto exact = m.intersect(10, 20);
+  ASSERT_EQ(10, exact.get_start_off());
+  ASSERT_EQ(30, exact.get_end_off());
+  ASSERT_EQ(v1, exact.begin().get_val());
+
+  // Left-clipped, right-clipped, both-sides-clipped, and multi-interval
+  auto left = m.intersect(15, 20);
+  ASSERT_EQ(15, left.get_start_off());
+  ASSERT_EQ(30, left.get_end_off());
+  ASSERT_EQ(sub(v1, 5, 15), left.begin().get_val());
+
+  auto right = m.intersect(5, 15);
+  ASSERT_EQ(10, right.get_start_off());
+  ASSERT_EQ(20, right.get_end_off());
+  ASSERT_EQ(sub(v1, 0, 10), right.begin().get_val());
+
+  auto mid = m.intersect(15, 10);
+  ASSERT_EQ(15, mid.get_start_off());
+  ASSERT_EQ(25, mid.get_end_off());
+  ASSERT_EQ(sub(v1, 5, 10), mid.begin().get_val());
+
+  auto both = m.intersect(20, 25);
+  ASSERT_EQ(20, both.get_start_off());
+  ASSERT_EQ(45, both.get_end_off());
+  auto it = both.begin();
+  ASSERT_EQ(20, it.get_off());
+  ASSERT_EQ(10, it.get_len());
+  ASSERT_EQ(sub(v1, 10, 10), it.get_val());
+  ++it;
+  ASSERT_EQ(40, it.get_off());
+  ASSERT_EQ(5, it.get_len());
+  ASSERT_EQ(sub(v2, 0, 5), it.get_val());
+  ++it;
+  ASSERT_EQ(both.end(), it);
+
+  // Source map must remain completely untouched
+  ASSERT_EQ(orig, m);
+}
+
+TYPED_TEST(IntervalMapTest, move_insert_and_self_move) {
+  USING_WITH_MERGE;
+  val a = gen(10);
+  val b = gen(20);
+  val c = gen(10);
+  val d = gen(5);
+
+  imap dst;
+  dst.insert(0, 10, a);
+  dst.insert(30, 10, c);
+
+  imap src;
+  src.insert(10, 20, b);
+  src.insert(50, 5, d);
+
+  imap expected;
+  expected.insert(0, 10, a);
+  expected.insert(10, 20, b);
+  expected.insert(30, 10, c);
+  expected.insert(50, 5, d);
+
+  dst.insert(std::move(src));
+  ASSERT_TRUE(src.empty());
+  ASSERT_EQ(expected, dst);
+
+  // Move-insert empty map
+  imap empty_map;
+  dst.insert(std::move(empty_map));
+  ASSERT_EQ(expected, dst);
+
+  // Self-move must be a safe no-op
+  dst.insert(std::move(dst));
+  ASSERT_FALSE(dst.empty());
+  ASSERT_EQ(expected, dst);
 }

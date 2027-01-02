@@ -259,6 +259,8 @@ private:
 
   ceph::bufferlist rx_preamble;
 
+  std::optional<ceph::msgr::v2::Tag> rx_tag;
+
   read_payload_t rx_segments_data;
 };
 

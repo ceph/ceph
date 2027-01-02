@@ -288,18 +288,11 @@ private:
   struct write_info_t {
     paddr_t offset;
     ceph::bufferptr bp;
+    ceph::bufferlist merge_bl;
     RandomBlockManager* rbm;
-    std::list<ceph::bufferptr> mergeable_bps;
 
     extent_len_t get_mergeable_length() const {
-      if (mergeable_bps.size() == 0) {
-	return bp.length();
-      }
-      extent_len_t len = 0;
-      for (auto &p : mergeable_bps) {
-	len += p.length();
-      }
-      return len;
+      return merge_bl.length() ? merge_bl.length() : bp.length();
     }
   };
   alloc_write_iertr::future<> do_write(
@@ -474,11 +467,13 @@ public:
 #ifdef UNIT_TESTS_BUILT
     std::optional<paddr_t> external_paddr = std::nullopt;
 #endif
+    bool skip_bptr_alloc = false;
   };
   struct alloc_result_t {
     paddr_t paddr;
     bufferptr bp;
     rewrite_gen_t gen;
+    extent_len_t len = 0;
   };
   std::optional<alloc_result_t> alloc_new_non_data_extent(
     Transaction& t,
@@ -546,8 +541,11 @@ public:
 #ifdef UNIT_TESTS_BUILT
     if (unlikely(opt.external_paddr.has_value())) {
       assert(opt.external_paddr->is_fake());
-      auto bp = create_extent_ptr_zero(length);
-      allocs.emplace_back(alloc_result_t{*opt.external_paddr, std::move(bp), opt.gen});
+      ceph::bufferptr bp;
+      if (!opt.skip_bptr_alloc) {
+        bp = create_extent_ptr_zero(length);
+      }
+      allocs.emplace_back(alloc_result_t{*opt.external_paddr, std::move(bp), opt.gen, length});
     } else
 #endif
     {
@@ -561,11 +559,23 @@ public:
           if (max_data_allocation_size) {
             len = std::min(max_data_allocation_size, len);
           }
-          auto bp = create_extent_ptr_zero(len);
+          // Callers of alloc_new_data_extents() for OBJECT_DATA_BLOCK always
+          // overwrite the entire allocated extent (ObjectDataHandler::do_write,
+          // do_zero, do_clonerange, rewrite_logical_extent, etc.), so skip the
+          // redundant memset(0). When skip_bptr_alloc is set, the caller will
+          // supply or allocate the bufferptr (e.g. zero-copy adoption). Keep
+          // TEST_BLOCK zero-initialized for unit tests that only populate
+          // sub-ranges of allocated TestBlocks.
+          ceph::bufferptr bp;
+          if (!opt.skip_bptr_alloc) {
+            bp = (type == extent_types_t::OBJECT_DATA_BLOCK)
+              ? create_extent_ptr_rand(len)
+              : create_extent_ptr_zero(len);
+          }
           auto start = ext.start.is_delayed()
                         ? ext.start
                         : ext.start + (ext.len - left);
-          allocs.emplace_back(alloc_result_t{start, std::move(bp), opt.gen});
+          allocs.emplace_back(alloc_result_t{start, std::move(bp), opt.gen, len});
           SUBDEBUGT(seastore_epm,
                     "allocated {} 0x{:x}B extent at {}, opt.hint={}, opt.gen={}",
                     t, type, len, start, opt.hint, opt.gen);
