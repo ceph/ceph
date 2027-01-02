@@ -29,7 +29,6 @@ overrides:
       - or freeform for custom applications
     conf:
       osd:
-        osd objectstore: seastore
         seastore_debug_inject_read_err: true
         osd deep scrub update digest min age: 0
         osd skip data digest: false
