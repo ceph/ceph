@@ -348,6 +348,44 @@ TEST(ErasureCodeLrc, layers_parse)
 
 }
 
+// A layer's profile with a value that is not a string is refused, whether
+// the profile is an object or a JSON string, and so is the whole profile.
+TEST(ErasureCodeLrc, layers_parse_value_types)
+{
+  for (const char *description_string :
+         {"[ [ \"DDc\", { \"k\": 1 } ] ]",
+          "[ [ \"DDc\", { \"a\": \"b\", \"k\": [] } ] ]",
+          "[ [ \"DDc\", { \"k\": null } ] ]"}) {
+    ErasureCodeLrc lrc(g_conf().get_val<std::string>("erasure_code_dir"));
+    ErasureCodeProfile profile;
+    profile["layers"] = description_string;
+    json_spirit::mArray description;
+    EXPECT_EQ(0, lrc.layers_description(profile, &description, &cerr));
+    EXPECT_EQ(ERROR_LRC_CONFIG_OPTIONS,
+	      lrc.layers_parse(description_string, description, &cerr))
+      << description_string;
+  }
+
+  {
+    ErasureCodeLrc lrc(g_conf().get_val<std::string>("erasure_code_dir"));
+    ErasureCodeProfile profile;
+    const char *description_string = "[ [ \"DDc\", \"{ \\\"k\\\": 1 }\" ] ]";
+    profile["layers"] = description_string;
+    json_spirit::mArray description;
+    EXPECT_EQ(0, lrc.layers_description(profile, &description, &cerr));
+    EXPECT_EQ(-EINVAL,
+	      lrc.layers_parse(description_string, description, &cerr));
+  }
+
+  {
+    ErasureCodeLrc lrc(g_conf().get_val<std::string>("erasure_code_dir"));
+    ErasureCodeProfile profile;
+    profile["mapping"] = "DD_";
+    profile["layers"] = "[ [ \"DDc\", { \"k\": 2 } ] ]";
+    EXPECT_EQ(ERROR_LRC_CONFIG_OPTIONS, lrc.init(profile, &cerr));
+  }
+}
+
 TEST(ErasureCodeLrc, layers_sanity_checks)
 {
   {

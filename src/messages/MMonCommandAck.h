@@ -46,21 +46,24 @@ public:
   void print(std::ostream& o) const override {
     cmdmap_t cmdmap;
     std::ostringstream ss;
-    std::string prefix;
     cmdmap_from_json(cmd, &cmdmap, ss);
-    cmd_getval(cmdmap, "prefix", prefix);
+    // the command is whatever the peer sent, and cmd_getval() throws on a
+    // value of another type, so a malformed command must still print
+    auto get_str = [&cmdmap](std::string_view k) {
+      auto i = cmdmap.find(k);
+      const std::string *s = i == cmdmap.end() ?
+	nullptr : boost::get<std::string>(&i->second);
+      return s ? *s : std::string{};
+    };
+    std::string prefix = get_str("prefix");
     // Some config values contain sensitive data, so don't log them
     o << "mon_command_ack(";
     if (prefix == "config set") {
-      std::string name;
-      cmd_getval(cmdmap, "name", name);
       o << "[{prefix=" << prefix
-        << ", name=" << name << "}]"
+        << ", name=" << get_str("name") << "}]"
         << "=" << r << " " << rs << " v" << version << ")";
     } else if (prefix == "config-key set") {
-      std::string key;
-      cmd_getval(cmdmap, "key", key);
-      o << "[{prefix=" << prefix << ", key=" << key << "}]"
+      o << "[{prefix=" << prefix << ", key=" << get_str("key") << "}]"
         << "=" << r << " " << rs << " v" << version << ")";
     } else {
       o << cmd;

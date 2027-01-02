@@ -278,7 +278,8 @@ private:
     EntityAuth ea;
     try {
       ea.key.decode_base64(k);
-      return true;
+      // a key with no secret decodes, but asserts when it is used
+      return !ea.key.empty();
     } catch (ceph::buffer::error& e) { /* fallthrough */ }
     return false;
   }

@@ -874,6 +874,7 @@ public:
   bool prepare_command(MonOpRequestRef op);
   bool prepare_command_impl(MonOpRequestRef op, const cmdmap_t& cmdmap);
 
+  int check_osd_id_limits(const int64_t id, std::stringstream& ss) const;
   int validate_osd_create(
       const int32_t id,
       const uuid_d& uuid,

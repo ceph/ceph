@@ -544,6 +544,10 @@ bool KeyServer::get_rotating_encrypted(const EntityName& name,
     return false;
 
   const CryptoKey& specific_key = mapiter->second.key;
+  // a key stored without a secret cannot encrypt
+  if (specific_key.empty()) {
+    return false;
+  }
 
   auto rotate_iter = data.rotating_secrets.find(name.get_type());
   if (rotate_iter == data.rotating_secrets.end())
