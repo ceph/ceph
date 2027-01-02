@@ -62,6 +62,11 @@ void ceph_heap_release_to_system(size_t bytes)
   MallocExtension::instance()->ReleaseToSystem(bytes);
 }
 
+void ceph_heap_mark_thread_temporarily_idle()
+{
+  MallocExtension::instance()->MarkThreadTemporarilyIdle();
+}
+
 double ceph_heap_get_release_rate()
 {
   return MallocExtension::instance()->GetMemoryReleaseRate();
