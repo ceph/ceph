@@ -739,7 +739,8 @@ private:
   void _wait_for_aio(FileWriter *h);  // safe to call without a lock
 #endif
 
-  uint64_t _need_extend_log();
+  size_t _estimate_dirty_size(uint64_t seq);
+  uint64_t _need_extend_log(size_t extra_log_size = 0);
   void _extend_log(uint64_t seq, uint64_t amount);
   void _log_advance_seq_live();
   void _consume_dirty(uint64_t seq);
@@ -1007,6 +1008,7 @@ public:
   debug_point_t<std::function<void(uint32_t)>> tracepoint_async_compact;
   void trim_free_space(const std::string& type, std::ostream& outss);
   debug_point_t<std::function<void()>> unittest_inject_delay;
+  debug_point_t<std::function<void()>> unittest_before_extend_log;
 
 private:
   // Wrappers for BlockDevice::read(...) and BlockDevice::read_random(...)
