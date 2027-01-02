@@ -9503,6 +9503,19 @@ int Client::lstat(const char *relpath, struct stat *stbuf,
   return 0;
 }
 
+uint32_t Client::get_reported_file_blksize(const Inode *in) const
+{
+  uint64_t override_blksize = cct->_conf.get_val<Option::size_t>("client_report_file_blksize");
+  if (override_blksize) {
+    // Config validation already requires a power of two <= UINT32_MAX.
+    ldout(cct, 20) << __func__ << " using client_report_file_blksize="
+                   << override_blksize << dendl;
+    return static_cast<uint32_t>(override_blksize);
+  }
+  uint32_t stripe_unit = in->layout.stripe_unit;
+  return std::max<uint32_t>(stripe_unit, 4096);
+}
+
 int Client::fill_stat(Inode *in, struct stat *st, frag_info_t *dirstat, nest_info_t *rstat)
 {
   ldout(cct, 10) << __func__ << " on " << *in << dendl;
@@ -9567,7 +9580,7 @@ int Client::fill_stat(Inode *in, struct stat *st, frag_info_t *dirstat, nest_inf
 #endif
   }
 #ifndef _WIN32
-  st->st_blksize = std::max<uint32_t>(in->layout.stripe_unit, 4096);
+  st->st_blksize = get_reported_file_blksize(in);
 #endif
 
   if (dirstat)
@@ -9592,7 +9605,7 @@ void Client::fill_statx(Inode *in, unsigned int mask, struct ceph_statx *stx)
 
   /* These are always considered to be available */
   stx->stx_dev = in->snapid;
-  stx->stx_blksize = std::max<uint32_t>(in->layout.stripe_unit, 4096);
+  stx->stx_blksize = get_reported_file_blksize(in);
 
   /* Type bits are always set, even when CEPH_STATX_MODE is not */
   stx->stx_mode = S_IFMT & in->mode;

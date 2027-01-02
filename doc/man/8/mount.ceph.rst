@@ -202,6 +202,15 @@ Advanced
     Do not report the recursive size of the directory contents for
     st_size on directories.
 
+:command:`report_blksize`
+    int (bytes), override the preferred I/O size reported in
+    ``stat``/``statx`` (``st_blksize``). Must be a power of two in
+    ``[512, 2^31]``. Default: unset, report
+    ``max(stripe_unit, 4096)`` (typically 4MiB). This does not change
+    file layout or I/O. Requires a kernel with the matching kcephfs
+    option. For ``ceph-fuse`` use ``client_report_file_blksize``
+    instead.
+
 :command:`readdir_max_bytes`
     int, Default: 524288 (512*1024)
 
