@@ -642,6 +642,20 @@ options:
   services:
   - mds_client
   min: 0
+- name: client_inject_write_postwait_latency_ms
+  type: uint
+  level: dev
+  desc: Sleep after sync write wait before reacquiring client_lock
+  long_desc: After a sync Filer write's completion wait returns and before
+    client_lock is taken again, sleep this many milliseconds. Widens the
+    window where the next FSCrypt RMW can see a stale in->size if the
+    write gate is dropped before _write_success().
+  default: 0
+  services:
+  - mds_client
+  min: 0
+  flags:
+  - runtime
 - name: client_fscrypt_as
   type: bool
   level: advanced
