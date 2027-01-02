@@ -174,6 +174,7 @@ Messaging and Networking
 
    messenger
    msgr2
+   extended-features-design
    network-protocol
    rados-client-protocol
    dpdk
