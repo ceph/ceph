@@ -311,7 +311,12 @@ class AuthManagerTool(cherrypy.Tool):
         JwtManager.reset_user()
         token = JwtManager.get_token(cherrypy.request)
         if token:
-            user = JwtManager.get_user(token)
+            if mgr.SSO_DB.protocol == AuthType.OAUTH2:
+                # Avoids circular import
+                from .oauth2 import OAuth2
+                user = OAuth2.get_user(token)
+            else:
+                user = JwtManager.get_user(token)
             if user:
                 self._check_authorization(user.username)
                 return
