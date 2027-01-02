@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rados:
+      notes:
+        - |
+          A PG that stays laggy (its read lease has expired, and the client
+          operations sent to it are blocked) is now reported in the cluster
+          log, together with its acting set:
+          `PG <pgid> still marked LAGGY after <N>s; acting [...]`.
+          The warning is issued once the PG has been laggy for
+          `osd_pg_laggy_complaint_time` seconds.

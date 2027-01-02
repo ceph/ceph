@@ -620,6 +620,24 @@ options:
   long_desc: Waiting too long for an object in the scrubbed chunk to be unlocked.
   default: 120
   with_legacy: true
+# a PG that is only briefly laggy is not reported
+- name: osd_pg_laggy_complaint_time
+  type: float
+  level: advanced
+  desc: Time in seconds a PG must stay laggy before a cluster-log warning is issued
+  long_desc: A PG is marked laggy when its read lease expires, and client
+    operations are then blocked until the lease is renewed. A warning is sent to
+    the cluster log only if the PG is still laggy after this many seconds. A value
+    of 0 issues the warning as soon as the PG is marked laggy.
+  default: 20
+  min: 0
+  max: 300
+  see_also:
+  - osd_pool_default_read_lease_ratio
+  - osd_heartbeat_grace
+  flags:
+  - runtime
+  with_legacy: false
 # timely updates to the 'pg dump' output, esp. re scrub scheduling
 - name: osd_stats_update_period_scrubbing
   type: int

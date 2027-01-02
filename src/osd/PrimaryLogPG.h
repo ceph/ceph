@@ -2075,6 +2075,24 @@ public:
   bool check_laggy_requeue(OpRequestRef& op);
   void recheck_readable() override;
 
+  /**
+   * Tracking the current laggy episode, to report it only if prolonged.
+   * Both members are set whenever the PG is marked laggy (check_laggy()),
+   * and are only valid while it is laggy: they are not reset when the
+   * laggy state is cleared (in recheck_readable(), or by PeeringState on
+   * an interval change), and must not be consulted for a non-laggy PG.
+   */
+  /// when the PG was last marked laggy (OSD monotonic time)
+  ceph::signedspan laggy_since{ceph::signedspan::zero()};
+  /// the current laggy episode was already reported to the cluster log
+  bool laggy_reported{false};
+  /**
+   * issue a cluster-log warning if the PG has been laggy for at least
+   * osd_pg_laggy_complaint_time (once per laggy episode).
+   * Should only be called for a laggy PG.
+   */
+  void maybe_warn_laggy(ceph::signedspan mnow);
+
   bool is_backfill_target(pg_shard_t osd) const {
     return recovery_state.is_backfill_target(osd);
   }
