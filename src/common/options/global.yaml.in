@@ -225,6 +225,26 @@ options:
   flags:
   - no_mon_update
   - startup
+- name: apply_mon_config
+  type: bool
+  level: advanced
+  desc: Apply the option values that the monitors send
+  long_desc: >-
+    When false, the client ignores every option value from the monitors'
+    configuration database, at connect time and on later updates, and its
+    options take their values only from the configuration file, the
+    environment and the command line. A value taken from the monitors before
+    it was set to false is removed at the next update from them; what that
+    value already set up, such as the messenger, stays. RBD and CephFS
+    mirroring set it to false, before connecting, on their connections to a
+    peer cluster, whose monitors are run by that cluster's administrators.
+  default: true
+  tags:
+  - config
+  services:
+  - common
+  flags:
+  - no_mon_update
 - name: lockdep
   type: bool
   level: dev

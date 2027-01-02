@@ -15,8 +15,10 @@
 
 #include "common/admin_socket.h"
 
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 
 #ifndef WIN32
@@ -95,6 +97,76 @@ inline int retry_sys_call(F f, Args... args) {
   return r;
 };
 
+
+// What is at an admin socket path that bind() found taken.
+enum class taken_path {
+  stale,   // a socket that no process listens on
+  gone,    // nothing any more
+  in_use,  // a socket that a process listens on
+  other,   // a file of another kind, or one that could not be examined
+};
+
+// Only a stale socket is what an earlier admin socket leaves behind when its
+// process is gone, so only a stale socket may be replaced.  A socket that
+// accepts a connection is in use, whether or not its process would answer
+// an admin socket request.
+static taken_path examine_taken_path(const std::string& path,
+                                     std::string* why)
+{
+#ifdef _WIN32
+  // no lstat() or S_ISSOCK here: replace whatever does not answer a ping
+  AdminSocketClient client(path);
+  bool ok;
+  client.ping(&ok);
+  return ok ? taken_path::in_use : taken_path::stale;
+#else
+  struct stat st;
+  if (::lstat(path.c_str(), &st) != 0) {
+    int err = errno;
+    if (err == ENOENT) {
+      return taken_path::gone;
+    }
+    *why = "cannot be examined: " + cpp_strerror(err);
+    return taken_path::other;
+  }
+  if (!S_ISSOCK(st.st_mode)) {
+    *why = "exists and is not a socket";
+    return taken_path::other;
+  }
+  int fd = socket_cloexec(PF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) {
+    *why = "is a socket that cannot be examined: " +
+      cpp_strerror(ceph_sock_errno());
+    return taken_path::other;
+  }
+  // without blocking, which a listener whose queue is full would cause
+  int err = 0;
+  if (::fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+    err = errno;
+  } else {
+    struct sockaddr_un address = {};
+    address.sun_family = AF_UNIX;
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", path.c_str());
+    if (::connect(fd, (struct sockaddr*)&address, sizeof(address)) != 0) {
+      err = errno;
+    }
+  }
+  ::close(fd);
+  switch (err) {
+  case ECONNREFUSED:
+    return taken_path::stale;
+  case ENOENT:
+    return taken_path::gone;
+  case 0:
+  case EAGAIN:
+  case EINPROGRESS:
+    return taken_path::in_use;
+  default:
+    *why = "is a socket that cannot be examined: " + cpp_strerror(err);
+    return taken_path::other;
+  }
+#endif
+}
 
 static std::mutex cleanup_lock;
 static std::vector<std::string> cleanup_files;
@@ -235,21 +307,31 @@ std::string AdminSocket::bind_and_listen(const std::string &sock_path, int *fd)
 	   sizeof(struct sockaddr_un)) != 0) {
     int err = ceph_sock_errno();
     if (err == EADDRINUSE) {
-      AdminSocketClient client(sock_path);
-      bool ok;
-      client.ping(&ok);
-      if (ok) {
-	ldout(m_cct, 20) << "socket " << sock_path << " is in use" << dendl;
-	err = EEXIST;
-      } else {
-	ldout(m_cct, 20) << "unlink stale file " << sock_path << dendl;
-	retry_sys_call(::unlink, sock_path.c_str());
-	if (::bind(sock_fd, (struct sockaddr*)&address,
-		 sizeof(struct sockaddr_un)) == 0) {
-	  err = 0;
-	} else {
-	  err = ceph_sock_errno();
-	}
+      std::string why;
+      switch (examine_taken_path(sock_path, &why)) {
+      case taken_path::stale:
+        ldout(m_cct, 20) << "unlink stale socket " << sock_path << dendl;
+        retry_sys_call(::unlink, sock_path.c_str());
+        [[fallthrough]];
+      case taken_path::gone:
+        if (::bind(sock_fd, (struct sockaddr*)&address,
+                   sizeof(struct sockaddr_un)) == 0) {
+          err = 0;
+        } else {
+          err = ceph_sock_errno();
+        }
+        break;
+      case taken_path::in_use:
+        ldout(m_cct, 20) << "socket " << sock_path << " is in use" << dendl;
+        err = EEXIST;
+        break;
+      case taken_path::other: {
+        ostringstream oss;
+        oss << "AdminSocket::bind_and_listen: '" << sock_path << "' " << why
+            << "; not replacing it";
+        close(sock_fd);
+        return oss.str();
+      }
       }
     }
     if (err != 0) {

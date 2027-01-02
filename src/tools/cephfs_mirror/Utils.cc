@@ -19,7 +19,7 @@ namespace mirror {
 
 int connect(std::string_view client_name, std::string_view cluster_name,
             RadosRef *cluster, std::string_view mon_host, std::string_view cephx_key,
-            std::vector<const char *> args) {
+            std::vector<const char *> args, bool peer) {
   dout(20) << ": connecting to cluster=" << cluster_name << ", client=" << client_name
            << ", mon_host=" << mon_host << dendl;
 
@@ -68,6 +68,10 @@ int connect(std::string_view client_name, std::string_view cluster_name,
       cct->put();
       return r;
     }
+  }
+  if (peer) {
+    // the peer is administered separately: take no options from its monitors
+    cct->_conf.set_val_or_die("apply_mon_config", "false");
   }
 
   dout(10) << ": using mon addr=" << cct->_conf.get_val<std::string>("mon_host") << dendl;
