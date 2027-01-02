@@ -1159,6 +1159,11 @@ mode before enough OSDs are up, once those Monitors are back:
 
    ceph osd force_recovery_stretch_mode --yes-i-really-mean-it
 
+The command fails if the cluster is not in degraded mode or is already in
+recovery mode. It also fails while every Monitor of a data center, or the
+tiebreaker Monitor, is down: recovery mode can start before the OSDs of the
+disconnected data center are back, but not before one of its Monitors is.
+
 **Forcing normal mode.** In recovery mode, the cluster returns to normal mode
 when the PGs are healthy. To return to normal mode before that:
 
