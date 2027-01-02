@@ -2509,6 +2509,7 @@ options:
   type: uint
   level: advanced
   default: 3
+  desc: Number of Monitors a client contacts in parallel while hunting for a quorum
   with_legacy: true
 - name: mon_client_target_rank
   type: int
@@ -2586,15 +2587,18 @@ options:
 - name: crush_location
   type: str
   level: advanced
+  desc: CRUSH device location for this daemon (for example ``host=foo rack=bar``)
   with_legacy: true
 - name: crush_location_hook
   type: str
   level: advanced
+  desc: Executable run at startup to print a ``key=value`` CRUSH location on stdout
   with_legacy: true
 - name: crush_location_hook_timeout
   type: int
   level: advanced
   default: 10
+  desc: Seconds to wait for ``crush_location_hook`` to exit before giving up
   with_legacy: true
 - name: objecter_tick_interval
   type: float
