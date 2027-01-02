@@ -1085,3 +1085,11 @@
    fun:call_init*
    ...
 }
+{
+   ICU process-wide caches (default locale, resource bundles), freed only by u_cleanup()
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   ...
+   obj:*/libicu*.so*
+   ...
+}
