@@ -46,39 +46,38 @@ function(distutils_install_module name)
     WORKING_DIRECTORY \"${CMAKE_CURRENT_BINARY_DIR}\")")
 endfunction(distutils_install_module)
 
-function(distutils_add_cython_module target name src)
+# Set PY_CC, PY_CXX, PY_CPPFLAGS, PY_LDSHARED and PY_LDFLAGS for setuptools.
+# They are lists: add_custom_command() would quote a string like "ccache gcc"
+# as one word.
+macro(distutils_set_env)
+  # setuptools runs the compiler itself, so CMake can't add RULE_LAUNCH_*.
   get_property(compiler_launcher GLOBAL PROPERTY RULE_LAUNCH_COMPILE)
   get_property(link_launcher GLOBAL PROPERTY RULE_LAUNCH_LINK)
-  # When using ccache, CMAKE_C_COMPILER is ccache executable absolute path
-  # and the actual C compiler is CMAKE_C_COMPILER_ARG1.
-  # However with a naive
-  # set(PY_CC ${compiler_launcher} ${CMAKE_C_COMPILER} ${CMAKE_C_COMPILER_ARG1})
-  # distutils tries to execve something like "/usr/bin/cmake gcc" and fails.
-  # Removing the leading whitespace from CMAKE_C_COMPILER_ARG1 helps to avoid
-  # the failure.
+  # CC="ccache gcc" sets CMAKE_C_COMPILER to ccache and *_ARG1 to " gcc".
   string(STRIP "${CMAKE_C_COMPILER_ARG1}" c_compiler_arg1)
   string(STRIP "${CMAKE_CXX_COMPILER_ARG1}" cxx_compiler_arg1)
-  # Note: no quotes, otherwise distutils will execute "/usr/bin/ccache gcc"
-  # CMake's implicit conversion between strings and lists is wonderful, isn't it?
-  set(PY_CFLAGS ${COMPILE_OPTIONS})
-  cmake_parse_arguments(DU "DISABLE_VTA" "" "" ${ARGN})
-  if(DU_DISABLE_VTA AND HAS_VTA)
-    list(APPEND PY_CFLAGS -fno-var-tracking-assignments)
-  endif()
-  list(APPEND PY_CPPFLAGS -iquote${CMAKE_SOURCE_DIR}/src/include -w)
-  # This little bit of magic wipes out __Pyx_check_single_interpreter()
-  # Note: this is reproduced in distutils_install_cython_module
-  list(APPEND PY_CPPFLAGS -D'void0=dead_function\(void\)')
-  list(APPEND PY_CPPFLAGS -D'__Pyx_check_single_interpreter\(ARG\)=ARG\#\#0')
   set(PY_CC ${compiler_launcher} ${CMAKE_C_COMPILER} ${c_compiler_arg1})
   set(PY_CXX ${compiler_launcher} ${CMAKE_CXX_COMPILER} ${cxx_compiler_arg1})
-  set(PY_LDSHARED ${link_launcher} ${CMAKE_C_COMPILER} ${c_compiler_arg1} "-shared")
+  # The defines wipe out __Pyx_check_single_interpreter().
+  set(PY_CPPFLAGS -iquote${CMAKE_SOURCE_DIR}/src/include
+    -D'void0=dead_function\(void\)'
+    -D'__Pyx_check_single_interpreter\(ARG\)=ARG\#\#0')
+  cmake_parse_arguments(DU "DISABLE_VTA" "" "" ${ARGN})
+  if(DU_DISABLE_VTA AND HAS_VTA)
+    list(APPEND PY_CPPFLAGS -fno-var-tracking-assignments)
+  endif()
+  set(PY_LDSHARED ${link_launcher} ${CMAKE_C_COMPILER} ${c_compiler_arg1} -shared)
   # CMake 3.29+ applies CMAKE_LINKER_TYPE to its own targets only.
   if(DEFINED CMAKE_C_USING_LINKER_${CMAKE_LINKER_TYPE})
     list(APPEND PY_LDSHARED ${CMAKE_C_USING_LINKER_${CMAKE_LINKER_TYPE}})
   endif()
   string(REPLACE " " ";" PY_LDFLAGS "${CMAKE_SHARED_LINKER_FLAGS}")
   list(APPEND PY_LDFLAGS -L${CMAKE_LIBRARY_OUTPUT_DIRECTORY})
+endmacro(distutils_set_env)
+
+function(distutils_add_cython_module target name src)
+  distutils_set_env(${ARGN})
+  list(APPEND PY_CPPFLAGS -w)
 
   execute_process(COMMAND "${Python3_EXECUTABLE}" -c
     "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))"
@@ -99,11 +98,11 @@ function(distutils_add_cython_module target name src)
     COMMAND
     env
     CC="${PY_CC}"
-    CFLAGS="${PY_CFLAGS}"
-    CPPFLAGS="${PY_CPPFLAGS}"
     CXX="${PY_CXX}"
+    # Set but empty: keeps an exported CFLAGS out of setuptools.
+    CFLAGS=""
+    CPPFLAGS="${PY_CPPFLAGS}"
     LDSHARED="${PY_LDSHARED}"
-    OPT=\"-DNDEBUG -g -fwrapv -O2 -w\"
     LDFLAGS="${PY_LDFLAGS}"
     CYTHON_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
     CEPH_LIBDIR=${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
@@ -118,28 +117,19 @@ function(distutils_add_cython_module target name src)
 endfunction(distutils_add_cython_module)
 
 function(distutils_install_cython_module name)
-  get_property(compiler_launcher GLOBAL PROPERTY RULE_LAUNCH_COMPILE)
-  get_property(link_launcher GLOBAL PROPERTY RULE_LAUNCH_LINK)
-  set(PY_CC "${compiler_launcher} ${CMAKE_C_COMPILER}")
-  set(PY_LDSHARED "${link_launcher} ${CMAKE_C_COMPILER} -shared")
-  if(DEFINED CMAKE_C_USING_LINKER_${CMAKE_LINKER_TYPE})
-    string(APPEND PY_LDSHARED " ${CMAKE_C_USING_LINKER_${CMAKE_LINKER_TYPE}}")
-  endif()
-  set(PY_LDFLAGS "${CMAKE_SHARED_LINKER_FLAGS} -L${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
-  cmake_parse_arguments(DU "DISABLE_VTA" "" "" ${ARGN})
-  if(DU_DISABLE_VTA AND HAS_VTA)
-    set(CFLAG_DISABLE_VTA -fno-var-tracking-assignments)
-  endif()
+  distutils_set_env(${ARGN})
+  # set(ENV) below needs strings; a list would put ';' into the environment.
+  foreach(var PY_CC PY_CXX PY_CPPFLAGS PY_LDSHARED PY_LDFLAGS)
+    list(JOIN ${var} " " ${var})
+  endforeach()
   if(DEFINED ENV{VERBOSE})
     set(maybe_verbose --verbose)
   endif()
   install(CODE "
     set(ENV{CC} \"${PY_CC}\")
+    set(ENV{CXX} \"${PY_CXX}\")
+    set(ENV{CPPFLAGS} \"${PY_CPPFLAGS}\")
     set(ENV{LDSHARED} \"${PY_LDSHARED}\")
-    set(ENV{CPPFLAGS} \"-iquote${CMAKE_SOURCE_DIR}/src/include
-                        -D'void0=dead_function\(void\)' \
-                        -D'__Pyx_check_single_interpreter\(ARG\)=ARG\#\#0' \
-                        ${CFLAG_DISABLE_VTA}\")
     set(ENV{LDFLAGS} \"${PY_LDFLAGS}\")
     set(ENV{CYTHON_BUILD_DIR} \"${CMAKE_CURRENT_BINARY_DIR}\")
     set(ENV{CEPH_LIBDIR} \"${CMAKE_LIBRARY_OUTPUT_DIRECTORY}\")
