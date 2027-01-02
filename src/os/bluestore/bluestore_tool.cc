@@ -1252,12 +1252,12 @@ int main(int argc, char **argv)
 	  }
 	}
 	cout << " device added: "
-	     << (need_db ? BlueFS::BDEV_DB : BlueFS::BDEV_DB)
+	     << (need_db ? BlueFS::BDEV_DB : BlueFS::BDEV_WAL)
 	     << " " << target_path
 	     << std::endl;
       } else {
 	cerr << "failed to migrate to new BlueFS device: "
-	     << (need_db ? BlueFS::BDEV_DB : BlueFS::BDEV_DB)
+	     << (need_db ? BlueFS::BDEV_DB : BlueFS::BDEV_WAL)
 	     << " " << target_path
 	     << cpp_strerror(r)
 	     << std::endl;
