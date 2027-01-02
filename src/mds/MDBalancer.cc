@@ -318,7 +318,7 @@ void MDBalancer::handle_export_pins(void)
     cd->inode->check_pin_policy(export_pin);
 
     if (export_pin == MDS_RANK_EPHEMERAL_DIST) {
-      export_pin = mdcache->hash_into_rank_bucket(cd->ino(), cd->get_frag());
+      export_pin = mdcache->get_ephemeral_dist_target(cd);
     } else if (export_pin == MDS_RANK_EPHEMERAL_RAND) {
       export_pin = mdcache->hash_into_rank_bucket(cd->ino());
     }
@@ -812,8 +812,16 @@ void MDBalancer::queue_split(const CDir *dir, bool fast)
     dout(10) << _func_ << " splitting " << *dir << dendl;
     int bits = bal_split_bits;
     if (dir->inode->is_ephemeral_dist()) {
+      // Split down to the floor at least.  A dirfrag that was split before
+      // and is above a floor that got deeper (a larger max_mds or factor,
+      // or mds_export_ephemeral_distributed_balanced turned on) is split
+      // only down to the floor, unless it is large enough to be split
+      // anyway: splitting it by mds_bal_split_bits would make several
+      // times as many dirfrags, mostly empty ones.
       unsigned min_frag_bits = mdcache->get_ephemeral_dist_frag_bits();
-      if (df.frag.bits() + bits < min_frag_bits)
+      if (df.frag.bits() + bits < min_frag_bits ||
+	  (df.frag.bits() > 0 && df.frag.bits() < min_frag_bits &&
+	   !dir->should_split()))
 	bits = min_frag_bits - df.frag.bits();
     }
     mdcache->split_dir(dir, bits);
@@ -1556,7 +1564,19 @@ void MDBalancer::hit_dir(CDir *dir, int type, double amount)
     dir->last_popularity_sample = last_sample;
 
     dout(20) << type << " pop " << dir_pop << " spread in " << *dir << dendl;
-    if (dir->is_auth() && !dir->is_ambiguous_auth() && dir->can_rep()) {
+    if (dir->is_auth() && !dir->is_ambiguous_auth() &&
+	dir->inode->is_ephemeral_dist()) {
+      // The dirfrags of an ephemerally distributed directory are already
+      // spread over the MDSs.  Replicating one as well only makes clients
+      // send lookups to replicas that rarely hold the dentry, and those
+      // get forwarded back to the auth.  Undo a replication from before
+      // the directory got the pin.
+      if (dir->is_rep()) {
+	dout(5) << "unreplicating ephemerally distributed dir " << *dir << dendl;
+	dir->dir_rep = CDir::REP_NONE;
+	mds->mdcache->send_dir_updates(dir);
+      }
+    } else if (dir->is_auth() && !dir->is_ambiguous_auth() && dir->can_rep()) {
       if (dir_pop >= bal_replicate_threshold) {
 	// replicate
 	double rdp = dir->pop_me.get(META_POP_IRD).get();

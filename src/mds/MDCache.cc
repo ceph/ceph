@@ -197,6 +197,7 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
   cache_health_threshold = g_conf().get_val<double>("mds_health_cache_threshold");
 
   export_ephemeral_distributed_config =  g_conf().get_val<bool>("mds_export_ephemeral_distributed");
+  export_ephemeral_distributed_balanced = g_conf().get_val<bool>("mds_export_ephemeral_distributed_balanced");
   export_ephemeral_random_config =  g_conf().get_val<bool>("mds_export_ephemeral_random");
   export_ephemeral_random_max = g_conf().get_val<double>("mds_export_ephemeral_random_max");
   bal_export_pin = g_conf().get_val<bool>("mds_bal_export_pin");
@@ -238,6 +239,17 @@ void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDS
     export_ephemeral_distributed_config = g_conf().get_val<bool>("mds_export_ephemeral_distributed");
     dout(10) << "Migrating any ephemeral distributed pinned inodes" << dendl;
     /* copy to vector to avoid removals during iteration */
+    ephemeral_pin_config_changed = true;
+  }
+  if (changed.count("mds_export_ephemeral_distributed_balanced")) {
+    export_ephemeral_distributed_balanced = g_conf().get_val<bool>("mds_export_ephemeral_distributed_balanced");
+    update_ephemeral_dist_frag_bits(mdsmap.get_max_mds(), false);
+    dout(10) << "Migrating any ephemeral distributed pinned inodes" << dendl;
+    ephemeral_pin_config_changed = true;
+  }
+  if (changed.count("mds_export_ephemeral_distributed_factor")) {
+    update_ephemeral_dist_frag_bits(mdsmap.get_max_mds(), false);
+    dout(10) << "Migrating any ephemeral distributed pinned inodes" << dendl;
     ephemeral_pin_config_changed = true;
   }
   if (changed.count("mds_export_ephemeral_random")) {
@@ -955,6 +967,61 @@ MDSCacheObject *MDCache::get_object(const MDSCacheObjectInfo &info)
 // ====================================================================
 // consistent hash ring
 
+// The rank a dirfrag of a distributed pinned directory, and everything
+// below it, is pinned to.  A dirfrag above the split floor has no rank of
+// its own until it is split: keep it, and what it holds, where it is.
+mds_rank_t MDCache::get_ephemeral_dist_target(const CDir *dir)
+{
+  mds_rank_t r;
+  // hash_into_rank_bucket() cannot tell the root dirfrag from no dirfrag,
+  // so check the floor here as well: the root dirfrag of a directory that
+  // got the pin, or that saw max_mds grow from 1, is split before any of
+  // it moves.
+  if (export_ephemeral_distributed_balanced &&
+      export_ephemeral_dist_frag_bits > 0 &&
+      dir->get_frag().bits() < export_ephemeral_dist_frag_bits)
+    r = MDS_RANK_NONE;
+  else
+    r = hash_into_rank_bucket(dir->ino(), dir->get_frag());
+  if (r == MDS_RANK_NONE) {
+    // CDIR_AUTH_UNKNOWN would read as MDS_RANK_EPHEMERAL_DIST
+    r = dir->authority().first;
+    if (r < 0)
+      r = MDS_RANK_NONE;
+  }
+  return r;
+}
+
+/*
+ * Deal n positions out to max_mds ranks so that every rank holds n/max_mds
+ * of them, rounded either way, and so that growing max_mds by one moves no
+ * more positions than the new rank needs: start with all of them on rank
+ * 0, and for each further rank take its share one by one from whichever
+ * rank holds the most.  The result only depends on n and max_mds, so all
+ * MDSs build the same table.
+ */
+std::vector<mds_rank_t> MDCache::build_ephemeral_dist_table(unsigned n, mds_rank_t max_mds)
+{
+  std::vector<mds_rank_t> table(n, 0);
+  std::vector<std::vector<unsigned>> held(max_mds);
+  for (unsigned pos = 0; pos < n; ++pos)
+    held[0].push_back(pos);
+  for (mds_rank_t r = 1; r < max_mds; ++r) {
+    for (unsigned i = 0; i < n / (r + 1); ++i) {
+      mds_rank_t from = 0;
+      for (mds_rank_t j = 1; j < r; ++j) {
+        if (held[j].size() > held[from].size())
+          from = j;
+      }
+      unsigned pos = held[from].back();
+      held[from].pop_back();
+      held[r].push_back(pos);
+      table[pos] = r;
+    }
+  }
+  return table;
+}
+
 /*
  * hashing implementation based on Lamping and Veach's Jump Consistent Hash: https://arxiv.org/pdf/1406.2294.pdf
 */
@@ -964,6 +1031,36 @@ mds_rank_t MDCache::hash_into_rank_bucket(inodeno_t ino, frag_t fg)
   if (max_mds == 0)
     return MDS_RANK_NONE;
   uint64_t hash = rjhash64(ino);
+
+  // A directory with ceph.dir.pin.distributed is split into 2^bits
+  // dirfrags at least.  Hashing each of them on its own leaves the ranks
+  // with uneven shares (with 2 ranks and 4 dirfrags, only 3 times in 8 do
+  // both get 2), and a dirfrag split further sends its children to other
+  // ranks.  Take the ranks of the dirfrags at the split floor from the
+  // table, rotated by the inode number so that directories do not all
+  // start at the same rank, and keep the deeper dirfrags with their
+  // ancestor at the floor.
+  const unsigned bits = export_ephemeral_dist_frag_bits;
+  const auto& table = export_ephemeral_dist_table;
+  if (fg && export_ephemeral_distributed_balanced && bits > 0 &&
+      table.size() == (1u << bits)) {
+    // A dirfrag above the floor is about to be split (see
+    // MDBalancer::handle_export_pins()): leave it where it is rather than
+    // move it to a rank that may hold none of its children.
+    if (fg.bits() < bits)
+      return MDS_RANK_NONE;
+    const uint64_t slot = fg.value() >> (24 - bits);
+    // The table holds the ranks mostly in runs of neighboring positions.
+    // Read it with the bits of the position reversed, so that dirfrags
+    // next to each other in hash order, and so in readdir order, are
+    // mostly on different ranks: clients reading a large directory in the same
+    // order do not all wait on one rank.
+    uint64_t pos = (hash + slot) & (table.size() - 1), rev = 0;
+    for (unsigned i = 0; i < bits; ++i, pos >>= 1)
+      rev = (rev << 1) | (pos & 1);
+    return table[rev];
+  }
+
   if (fg)
     hash = rjhash64(hash + rjhash64(fg.value()));
 
@@ -14977,22 +15074,35 @@ void MDCache::dump_dir(Formatter *f, CDir *dir, bool dentry_dump) {
   f->close_section();
 }
 
+void MDCache::update_ephemeral_dist_frag_bits(mds_rank_t max_mds, bool max_mds_changed)
+{
+  unsigned n = 0;
+  if (max_mds > 1) {
+    double want = g_conf().get_val<double>("mds_export_ephemeral_distributed_factor");
+    want *= max_mds;
+    while ((1U << n) < want)
+      ++n;
+    // When dealing them out evenly, split one level deeper than the factor
+    // asks for: a directory read in hash order then moves from one rank to
+    // the next twice as often.
+    if (export_ephemeral_distributed_balanced)
+      ++n;
+  }
+  export_ephemeral_dist_frag_bits = n;
+  if (n == 0) {
+    export_ephemeral_dist_table.clear();
+  } else if (export_ephemeral_dist_table.size() != (1U << n) || max_mds_changed) {
+    export_ephemeral_dist_table = build_ephemeral_dist_table(1U << n, max_mds);
+  }
+}
+
 void MDCache::handle_mdsmap(const MDSMap &mdsmap, const MDSMap &oldmap) {
   const mds_rank_t max_mds = mdsmap.get_max_mds();
 
   // update the ephemeral distributed pin split floor before (re)queueing any
   // export pins below, since queue_export_pin() consults it to decide whether
   // a directory needs to be split further
-  if (max_mds <= 1) {
-    export_ephemeral_dist_frag_bits = 0;
-  } else {
-    double want = g_conf().get_val<double>("mds_export_ephemeral_distributed_factor");
-    want *= max_mds;
-    unsigned n = 0;
-    while ((1U << n) < (unsigned)want)
-      ++n;
-    export_ephemeral_dist_frag_bits = n;
-  }
+  update_ephemeral_dist_frag_bits(max_mds, max_mds != oldmap.get_max_mds());
 
   // process export_pin_delayed_queue whenever a new MDSMap received
   auto &q = export_pin_delayed_queue;

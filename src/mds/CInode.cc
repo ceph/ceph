@@ -5929,7 +5929,7 @@ mds_rank_t CInode::get_export_pin(bool inherit) const
     } else if (in->get_inode()->get_ephemeral_distributed_pin() &&
 	       mdcache->get_export_ephemeral_distributed_config()) {
       if (in != this)
-	return mdcache->hash_into_rank_bucket(in->ino(), dir->get_frag());
+	return mdcache->get_ephemeral_dist_target(dir);
       return MDS_RANK_EPHEMERAL_DIST;
     } else if (r_target != MDS_RANK_NONE && in->get_inode()->export_ephemeral_random_pin > 0.0) {
       return r_target;

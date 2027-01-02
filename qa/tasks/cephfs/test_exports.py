@@ -518,6 +518,77 @@ done
         self.assertGreaterEqual(len(rank2)/nsubtrees, 0.15)
 
 
+    def test_ephemeral_pin_dist_balanced(self):
+        """
+        That the dirfrags of a distributed pinned directory are dealt out
+        evenly: with 3 MDSs and the default factor the directory is split
+        into 16 dirfrags, and every MDS holds 5 or 6 of them.
+        """
+
+        self.config_set('mds', 'mds_export_ephemeral_distributed_balanced', True)
+        for d in ("a", "b", "c"):
+            self.mount_a.run_shell(["mkdir", d])
+            self.mount_a.setfattr(d, "ceph.dir.pin.distributed", "1")
+            self.mount_a.create_n_files(f"{d}/file", 300)
+        with safe_while(sleep=5, tries=30) as proceed:
+            while proceed():
+                subtrees = self._get_subtrees(status=self.status, rank="all")
+                done = True
+                for d in ("a", "b", "c"):
+                    frags = [s for s in subtrees if s['dir']['path'] == f'/{d}']
+                    if len(frags) < 16 or any(s['auth_first'] != s['export_pin_target']
+                                             for s in frags):
+                        done = False
+                        break
+                if done:
+                    break
+        for d in ("a", "b", "c"):
+            frags = [s for s in subtrees if s['dir']['path'] == f'/{d}']
+            shares = sorted(sum(1 for s in frags if s['auth_first'] == r)
+                            for r in range(3))
+            log.info(f"/{d}: dirfrags per MDS {shares}")
+            self.assertEqual(shares, [5, 5, 6])
+
+    def test_ephemeral_pin_dist_factor_runtime(self):
+        """
+        That a runtime change of mds_export_ephemeral_distributed_factor
+        splits the dirfrags of a distributed pinned directory again, down
+        to the new floor only, and redistributes them, without waiting for
+        a new MDSMap.
+        """
+
+        def frag_bits(s):
+            df = s['dir']['dirfrag']
+            # an unsplit directory prints without a frag
+            return len(df.split('.')[-1]) - 1 if '.' in df else 0
+
+        def wait_tree(min_bits):
+            with safe_while(sleep=5, tries=30) as proceed:
+                while proceed():
+                    subtrees = self._get_subtrees(status=self.status, rank="all")
+                    frags = {s['dir']['dirfrag']: s for s in subtrees
+                             if s['dir']['path'] == '/tree'}.values()
+                    # dirfrags in migration are left out of the dump: wait
+                    # until the dirfrags cover the whole directory again
+                    if (sum(2.0 ** -frag_bits(s) for s in frags) == 1.0 and
+                        all(frag_bits(s) >= min_bits and
+                            s['auth_first'] == s['export_pin_target']
+                            for s in frags)):
+                        return list(frags)
+
+        # 3 MDSs, balanced: the default factor 2 makes 16 dirfrags, factor 4
+        # makes 32.
+        # Enough entries that no dirfrag is left empty after the splits.
+        self._setup_tree(distributed=True, count=1000)
+        frags = wait_tree(4)
+        log.info(f"/tree: {len(frags)} dirfrags with factor 2")
+        self.config_set('mds', 'mds_export_ephemeral_distributed_factor', 4)
+        frags = wait_tree(5)
+        log.info(f"/tree: {len(frags)} dirfrags with factor 4")
+        self.assertGreaterEqual(len(frags), 32)
+        # split down to the new floor, not by mds_bal_split_bits more
+        self.assertEqual(max(frag_bits(s) for s in frags), 5)
+
     def test_ephemeral_random(self):
         """
         That 100% randomness causes all children to be pinned.

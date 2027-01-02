@@ -193,6 +193,57 @@ spread across the entire MDS cluster. This can be set via:
 
     setfattr -n ceph.dir.pin.distributed -v 1 /cephfs/home
 
+With more than one active MDS, the directory is split into at least twice
+``mds_export_ephemeral_distributed_factor`` times ``max_mds`` fragments, rounded
+up to a power of two, and the fragments are dealt out to the ranks evenly: every
+rank gets the same number of them, or one less, from a table that each directory
+reads starting at a position derived from its inode number. The table is read in
+bit-reversed order, so that fragments next to each other in readdir order are
+mostly on different ranks. A fragment that is split further stays on the rank of
+its ancestor. When ``max_mds`` grows by one, only the share of the new rank
+moves, unless the number of fragments changes with it, in which case the
+directory is split again. Setting ``mds_export_ephemeral_distributed_balanced``
+to false splits the directory into ``mds_export_ephemeral_distributed_factor``
+times ``max_mds`` fragments, rounded up to a power of two, and places each
+fragment by its own consistent hash instead, which can leave the ranks with
+uneven shares.
+
+The fragments are dealt out from a table because a directory has only a few of
+them per rank, and hashing so few on their own spreads them badly: with the
+default factor, the busiest rank gets on average about 1.4 times its fair share
+of a directory with 2 ranks and 2.4 times with 16, and that rank limits the
+throughput of the whole directory. Assigning the fragments to the ranks strictly
+in turn would be just as even, but most of them would have to move when
+``max_mds`` grows by one; the table is built so that only the share of the new
+rank does.
+
+All MDS daemons that can hold a rank of a file system, standby daemons
+included, must use the same values of
+``mds_export_ephemeral_distributed_balanced`` and
+``mds_export_ephemeral_distributed_factor``, so set them for all MDS daemons
+at once (``ceph config set mds ...``). Nothing checks this: when two active MDS
+daemons disagree, each sends some fragments to the other, and these fragments
+keep moving back and forth between them until the values match.
+
+The values have to match because the ranks do not negotiate the placement. Each
+active MDS daemon works out on its own where its fragments belong, from the
+inode number, the fragment, ``max_mds`` and these two options. This needs no
+messages between the ranks and no stored placement, but it only works when all
+of them build the same table. ``max_mds`` is part of the MDS map and so is the
+same for every rank, while the two options come from the configuration of each
+daemon. A standby daemon that takes over a rank uses its own values, which is
+why standby daemons are included.
+
+Different values for different file systems are only safe when no MDS daemon can
+take over a rank of another file system and bring its own values along. For
+that, tie every MDS daemon, standby daemons included, to its file system with
+``mds_join_fs``, and set ``refuse_standby_for_another_fs`` to true on every file
+system (``ceph fs set <fs name> refuse_standby_for_another_fs true``).
+``mds_join_fs`` alone is only a preference: without the flag, a standby daemon
+that is tied to another file system is still used when no other one is left.
+That keeps the file system available; with the flag, the rank stays failed
+instead until a suitable standby daemon is available.
+
 
 **Random Ephemeral Pins**: This policy indicates any descendent sub-directory
 may be ephemerally pinned. This is set through the extended attribute

@@ -307,6 +307,9 @@ class MDCache {
   }
 
   mds_rank_t hash_into_rank_bucket(inodeno_t ino, frag_t fg=0);
+  mds_rank_t get_ephemeral_dist_target(const CDir *dir);
+  static std::vector<mds_rank_t> build_ephemeral_dist_table(unsigned n, mds_rank_t max_mds);
+  void update_ephemeral_dist_frag_bits(mds_rank_t max_mds, bool max_mds_changed);
 
   void maybe_eval_stray(CInode *in, bool delay=false);
   void clear_dirty_bits_for_stray(CInode* diri);
@@ -1636,8 +1639,12 @@ private:
   std::array<CInode *, NUM_STRAY> strays{}; // my stray dir
 
   bool export_ephemeral_distributed_config;
+  bool export_ephemeral_distributed_balanced;
   bool export_ephemeral_random_config;
-  unsigned export_ephemeral_dist_frag_bits;
+  unsigned export_ephemeral_dist_frag_bits = 0;
+  // rank of each position of a distributed pinned directory's floor
+  // dirfrags, see build_ephemeral_dist_table()
+  std::vector<mds_rank_t> export_ephemeral_dist_table;
   bool bal_export_pin;
 
   // Stores the symlink target on the file object's head
