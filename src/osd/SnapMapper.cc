@@ -730,6 +730,7 @@ void SnapMapper::reset_prefix_itr(snapid_t snap, const char *s)
   }
   prefix_itr_snap = snap;
   prefix_itr      = prefixes.begin();
+  resume_pos.reset();
 }
 
 vector<hobject_t> SnapMapper::get_objects_by_prefixes(
@@ -742,7 +743,8 @@ vector<hobject_t> SnapMapper::get_objects_by_prefixes(
   /// maintain the prefix_itr between calls to avoid searching depleted prefixes
   for ( ; prefix_itr != prefixes.end(); prefix_itr++) {
     const string prefix(get_prefix(pool, snap) + *prefix_itr);
-    string pos = prefix;
+    string pos = resume_pos.value_or(prefix);
+    bool updated_resume = false;
     while (out.size() < max) {
       pair<string, ceph::buffer::list> next;
       // access RocksDB (an expensive operation!)
@@ -763,6 +765,12 @@ vector<hobject_t> SnapMapper::get_objects_by_prefixes(
 	break; // Done with this prefix
       }
 
+      if (!updated_resume) {
+	resume_pos = next.first;
+	resume_pos->pop_back();
+	updated_resume = true;
+      }
+
       dout(20) <<  *this << __func__ << " found " << next.first << dendl;
       pair<snapid_t, hobject_t> next_decoded(from_raw(next));
       ceph_assert(next_decoded.first == snap);
@@ -778,6 +786,8 @@ vector<hobject_t> SnapMapper::get_objects_by_prefixes(
                << dendl;
       return out;
     }
+
+    resume_pos.reset();
   }
   return out;
 }
