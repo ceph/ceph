@@ -438,3 +438,91 @@ TEST_F(AttrCacheUpdate, FastPathMetaInsertsIntoEmptyCache)
 
   expect_attrs(attrs_of({{"_", "oi1"}, {"snapset", "ss1"}}), fast_attrs);
 }
+
+TEST_F(AttrCacheUpdate, DetachesOversizedBackingRaw)
+{
+  auto huge = ceph::buffer::ptr(ceph::buffer::create_page_aligned(4u << 20));
+  memcpy(huge.c_str(), "val1val2hdr1", 12);
+
+  ceph::bufferlist a1, hdr;
+  a1.append(ceph::buffer::ptr(huge, 0, 4));
+  hdr.append(ceph::buffer::ptr(huge, 8, 4));
+
+  {
+    ceph::os::Transaction t;
+    t.setattr(cid, g(head), "_a1", a1);
+    std::map<std::string, ceph::buffer::ptr, std::less<>> aset;
+    aset["_a2"] = ceph::buffer::ptr(huge, 4, 4);
+    t.setattrs(cid, g(head), aset);
+    t.omap_setheader(cid, g(head), hdr);
+    t.clone(cid, g(head), g(clone));
+    a1.clear();
+    aset.clear();
+    hdr.clear();
+    apply(t);
+  }
+
+  // Transaction and temporary bufferlists are gone; obc->attr_cache and
+  // omap_header (including cloned copies) must have detached from the 4 MiB raw.
+  EXPECT_EQ(huge.raw_nref(), 1);
+  expect_attrs(attrs_of({{"_a1", "val1"}, {"_a2", "val2"}}), head_attrs);
+  expect_attrs(attrs_of({{"_a1", "val1"}, {"_a2", "val2"}}), clone_attrs);
+  expect_header("hdr1", head_header);
+  expect_header("hdr1", clone_header);
+}
+
+TEST_F(AttrCacheUpdate, DetachOversizedAttrBufferBoundaries)
+{
+  // 1. Tight buffer (raw_bytes <= len + 4096) must NOT be needlessly copied.
+  {
+    auto tight = ceph::buffer::ptr(ceph::buffer::create(4100));
+    memset(tight.c_str(), 't', tight.length());
+    ceph::bufferlist bl;
+    bl.append(ceph::buffer::ptr(tight, 0, 4)); // raw=4100 == len(4) + 4096
+    const char* orig_raw = tight.raw_c_str();
+    crimson::osd::detach_oversized_attr_buffer(bl);
+    EXPECT_EQ(tight.raw_nref(), 2);
+    EXPECT_EQ(bl.front().raw_c_str(), orig_raw);
+    EXPECT_EQ(bl.to_str(), "tttt");
+  }
+
+  // 2. One byte past threshold (raw_bytes == len + 4097) MUST detach.
+  {
+    auto over = ceph::buffer::ptr(ceph::buffer::create(4101));
+    memset(over.c_str(), 'o', over.length());
+    ceph::bufferlist bl;
+    bl.append(ceph::buffer::ptr(over, 0, 4)); // raw=4101 == len(4) + 4097
+    crimson::osd::detach_oversized_attr_buffer(bl);
+    EXPECT_EQ(over.raw_nref(), 1);
+    EXPECT_EQ(bl.to_str(), "oooo");
+  }
+
+  // 3. Multi-bufferlist whose combined raw_bytes exceed len + 4096 MUST detach.
+  {
+    auto r1 = ceph::buffer::ptr(ceph::buffer::create(4096));
+    auto r2 = ceph::buffer::ptr(ceph::buffer::create(4096));
+    memcpy(r1.c_str(), "abc", 3);
+    memcpy(r2.c_str(), "def", 3);
+    ceph::bufferlist bl;
+    bl.append(ceph::buffer::ptr(r1, 0, 3));
+    bl.append(ceph::buffer::ptr(r2, 0, 3)); // raw=8192 > len(6) + 4096
+    crimson::osd::detach_oversized_attr_buffer(bl);
+    EXPECT_EQ(r1.raw_nref(), 1);
+    EXPECT_EQ(r2.raw_nref(), 1);
+    EXPECT_EQ(bl.to_str(), "abcdef");
+  }
+
+  // 4. Zero-length slice referencing an oversized raw MUST clear and detach.
+  {
+    auto huge = ceph::buffer::ptr(ceph::buffer::create_page_aligned(1u << 20));
+    ceph::bufferlist bl;
+    bl.push_back(ceph::buffer::ptr_node::create(ceph::buffer::ptr(huge, 0, 0)));
+    ASSERT_EQ(bl.length(), 0u);
+    ASSERT_EQ(bl.get_num_buffers(), 1u);
+    ASSERT_EQ(huge.raw_nref(), 2);
+    crimson::osd::detach_oversized_attr_buffer(bl);
+    EXPECT_EQ(huge.raw_nref(), 1);
+    EXPECT_EQ(bl.length(), 0u);
+    EXPECT_EQ(bl.get_num_buffers(), 0u);
+  }
+}

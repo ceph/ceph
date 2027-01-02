@@ -1050,7 +1050,7 @@ void ECCommon::RMWPipeline::start_rmw(OpRef op) {
       plan.invalidates_cache,
       [op](ECExtentCache::OpRef const &cop)
       {
-        op->cache_ready(cop->get_hoid(), cop->get_result());
+        op->cache_ready(cop->get_hoid(), cop->take_result());
       });
     op->cache_ops.emplace_back(std::move(cache_op));
   }

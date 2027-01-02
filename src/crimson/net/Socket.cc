@@ -5,10 +5,12 @@
 
 #include <seastar/core/sleep.hh>
 #include <seastar/core/when_all.hh>
+#include <seastar/core/deleter.hh>
 #include <seastar/core/do_with.hh>
-#include <seastar/net/packet.hh>
 
+#include <iterator>
 #include <span>
+#include <vector>
 
 #include "crimson/common/config_proxy.h" // for local_conf()
 #include "crimson/common/log.h"
@@ -26,7 +28,6 @@ seastar::logger& logger() {
 }
 
 using tmp_buf = seastar::temporary_buffer<char>;
-using packet = seastar::net::packet;
 
 // an input_stream consumer that reads buffer segments into a bufferlist up to
 // the given number of remaining bytes
@@ -39,12 +40,24 @@ struct bufferlist_consumer {
 
   using consumption_result_type = typename seastar::input_stream<char>::consumption_result_type;
 
-  // consume some or all of a buffer segment
-  seastar::future<consumption_result_type> operator()(tmp_buf&& data) {
+  // consume some or all of a buffer segment (take by value so input_stream::_buf
+  // is always moved-from even when small chunks are copied instead of moved)
+  seastar::future<consumption_result_type> operator()(tmp_buf data) {
+    if (unlikely(data.empty())) {
+      return seastar::make_ready_future<consumption_result_type>(
+          consumption_result_type::stop_consuming_type({}));
+    }
     if (remaining >= data.size()) {
       // consume the whole buffer
       remaining -= data.size();
-      bl.append(buffer::create(std::move(data)));
+      if (data.size() < 512) {
+        // Coalesce tiny trickled TCP chunks into bufferlist's append buffer
+        // so small packets cannot pin 512B-8KiB Seastar backing allocations
+        // or explode ptr_node count.
+        bl.append(data.get(), data.size());
+      } else {
+        bl.append(buffer::create(std::move(data)));
+      }
       if (remaining > 0) {
         // return none to request more segments
         return seastar::make_ready_future<consumption_result_type>(
@@ -57,7 +70,11 @@ struct bufferlist_consumer {
     }
     if (remaining > 0) {
       // consume the front
-      bl.append(buffer::create(data.share(0, remaining)));
+      if (remaining < 512) {
+        bl.append(data.get(), remaining);
+      } else {
+        bl.append(buffer::create(data.share(0, remaining)));
+      }
       data.trim_front(remaining);
       remaining = 0;
     }
@@ -66,6 +83,53 @@ struct bufferlist_consumer {
         consumption_result_type::stop_consuming_type{std::move(data)});
   };
 };
+
+// Convert a bufferlist directly to Seastar temporary_buffers backed by a
+// single shared deleter owning the bufferlist. This avoids seastar::net::packet's
+// uint16_t fragment cap (65535) and O(N) recursive deleter chains on highly
+// fragmented buffers while keeping zero-copy semantics and O(1) deleter allocs.
+std::vector<seastar::temporary_buffer<char>>
+bufferlist_to_tmp_bufs(bufferlist&& buf) {
+  std::vector<seastar::temporary_buffer<char>> frags;
+  const size_t nbufs = buf.get_num_buffers();
+  if (nbufs == 0) {
+    return frags;
+  }
+  struct span_t {
+    char* data;
+    size_t len;
+  };
+  span_t inline_spans[32];
+  std::vector<span_t> heap_spans;
+  span_t* spans = inline_spans;
+  size_t count = 0;
+  if (nbufs > std::size(inline_spans)) {
+    heap_spans.reserve(nbufs);
+    for (const auto& bptr : buf.buffers()) {
+      if (bptr.length() > 0) {
+        heap_spans.push_back({const_cast<char*>(bptr.c_str()), bptr.length()});
+      }
+    }
+    spans = heap_spans.data();
+    count = heap_spans.size();
+  } else {
+    for (const auto& bptr : buf.buffers()) {
+      if (bptr.length() > 0) {
+        inline_spans[count++] = {const_cast<char*>(bptr.c_str()), bptr.length()};
+      }
+    }
+  }
+  if (count == 0) {
+    return frags;
+  }
+  frags.reserve(count);
+  auto del = seastar::make_object_deleter(std::move(buf));
+  for (size_t i = 0; i + 1 < count; ++i) {
+    frags.emplace_back(spans[i].data, spans[i].len, del.share());
+  }
+  frags.emplace_back(spans[count - 1].data, spans[count - 1].len, std::move(del));
+  return frags;
+}
 
 seastar::future<> inject_delay()
 {
@@ -135,12 +199,16 @@ Socket::read(size_t bytes)
     r.remaining = bytes;
     return in.consume(bufferlist_consumer{r.buffer, r.remaining}).then([this] {
       if (r.remaining) { // throw on short reads
+        r.buffer.clear();
         throw std::system_error(make_error_code(error::read_eof));
       }
       inject_failure();
       return inject_delay().then([this] {
         return seastar::make_ready_future<bufferlist>(std::move(r.buffer));
       });
+    }).handle_exception([this](std::exception_ptr eptr) {
+      r.buffer.clear();
+      return seastar::make_exception_future<bufferlist>(std::move(eptr));
     });
 #ifdef UNIT_TESTS_BUILT
   }).then([this](auto buf) {
@@ -162,10 +230,10 @@ Socket::read_exactly(size_t bytes) {
       return seastar::make_ready_future<bufferptr>();
     }
     return in.read_exactly(bytes).then([bytes](auto buf) {
-      bufferptr ptr(buffer::create(buf.share()));
-      if (ptr.length() < bytes) {
+      if (buf.size() < bytes) {
         throw std::system_error(make_error_code(error::read_eof));
       }
+      bufferptr ptr(buffer::create(std::move(buf)));
       inject_failure();
       return inject_delay(
       ).then([ptr = std::move(ptr)]() mutable {
@@ -193,8 +261,11 @@ Socket::write(bufferlist buf)
     inject_failure();
     return inject_delay(
     ).then([buf = std::move(buf), this]() mutable {
-      packet p(std::move(buf));
-      return seastar::do_with(p.release(), [this](auto& frags) {
+      return seastar::do_with(bufferlist_to_tmp_bufs(std::move(buf)),
+                              [this](auto& frags) {
+        if (frags.empty()) {
+          return seastar::now();
+        }
         return out.write(std::span<seastar::temporary_buffer<char>>(frags));
       });
     });
@@ -226,8 +297,11 @@ Socket::write_flush(bufferlist buf)
     inject_failure();
     return inject_delay(
     ).then([buf = std::move(buf), this]() mutable {
-      packet p(std::move(buf));
-      return seastar::do_with(p.release(), [this](auto& frags) {
+      return seastar::do_with(bufferlist_to_tmp_bufs(std::move(buf)),
+                              [this](auto& frags) {
+        if (frags.empty()) {
+          return seastar::now();
+        }
         return out.write(std::span<seastar::temporary_buffer<char>>(frags));
       }).then([this] {
         return out.flush();

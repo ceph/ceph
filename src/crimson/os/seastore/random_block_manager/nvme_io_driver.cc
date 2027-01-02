@@ -382,17 +382,29 @@ public:
     size_t block_size,
     uint16_t stream) final {
     LOG_PREFIX(KernelNVMeIODriver::writev);
-    DEBUG("block: write offset {} len {}", offset, bl.length());
+    bufferlist local_bl = std::move(bl);
+    DEBUG("block: write offset {} len {}", offset, local_bl.length());
+    if (local_bl.length() == 0) {
+      co_return;
+    }
     uint16_t supported_stream = stream;
     if (stream >= stream_id_count) {
       supported_stream = WRITE_LIFE_NOT_SET;
     }
+    local_bl.rebuild_aligned(block_size);
     if (pi_enabled) {
-      co_await nvme_write(offset, bl.length(), bl.c_str());
+      uint64_t cur_off = offset;
+      for (const auto &bptr : local_bl.buffers()) {
+        if (bptr.length() == 0) {
+          continue;
+        }
+        co_await nvme_write(cur_off, bptr.length(),
+                            const_cast<char*>(bptr.c_str()));
+        cur_off += bptr.length();
+      }
       co_return;
     }
-    bl.rebuild_aligned(block_size);
-    auto iovs = bl.prepare_iovs();
+    auto iovs = local_bl.prepare_iovs();
     auto has_error = seastar::make_lw_shared<bool>(false);
     co_await seastar::coroutine::parallel_for_each(
       iovs,

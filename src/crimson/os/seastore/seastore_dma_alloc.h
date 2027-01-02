@@ -22,4 +22,8 @@ namespace crimson::os::seastore {
 ceph::unique_leakable_ptr<ceph::buffer::raw> alloc_dma_or_page_aligned(
   size_t len);
 
+// Returns true iff this shard is using SPDK DMA buffers (so callers must not
+// adopt non-SPDK page-aligned buffers directly for device I/O).
+bool is_spdk_dma_active();
+
 }

@@ -186,6 +186,7 @@ class ECExtentCache {
     const Object &get_object() const { return object; }
     const hobject_t &get_hoid() const { return object.oid; }
     const ECUtil::shard_extent_map_t &get_result() { return result; }
+    ECUtil::shard_extent_map_t take_result() { return std::move(result); }
 
     void add_on_write(std::function<void(void)> &&cb) {
       on_write.emplace_back(std::move(cb));

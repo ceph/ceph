@@ -711,6 +711,16 @@ struct ECCommon {
         }
       }
 
+      void cache_ready(const hobject_t &oid, ECUtil::shard_extent_map_t &&result) {
+        if (!result.empty()) {
+          remote_shard_extent_map.emplace(oid, std::move(result));
+        }
+
+        if (!--pending_cache_ops) {
+          pipeline->cache_ready(*this);
+        }
+      }
+
       void print(std::ostream &os) const {
         os << "Op(" << hoid << " v=" << version << " tt=" << trim_to
             << " tid=" << tid << " reqid=" << reqid;

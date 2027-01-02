@@ -8,11 +8,23 @@
 #include "crimson/common/log.h"
 
 #define LOGT(level_, MSG, t, ...) \
-  LOCAL_LOGGER.log(level_, "{} trans.{} {}: " MSG, (void*)&t, \
-    (t).get_trans_id(), FNAME , ##__VA_ARGS__)
+  do { \
+    auto &_crimson_log = LOCAL_LOGGER; \
+    const auto _crimson_level = (level_); \
+    if (_crimson_log.is_enabled(_crimson_level)) { \
+      _crimson_log.log(_crimson_level, "{} trans.{} {}: " MSG, (void*)&t, \
+        (t).get_trans_id(), FNAME , ##__VA_ARGS__); \
+    } \
+  } while (0)
 #define SUBLOGT(subname_, level_, MSG, t, ...) \
-  LOGGER(subname_).log(level_, "{} trans.{} {}: " MSG, (void*)&t, \
-    (t).get_trans_id(), FNAME , ##__VA_ARGS__)
+  do { \
+    auto &_crimson_log = LOGGER(subname_); \
+    const auto _crimson_level = (level_); \
+    if (_crimson_log.is_enabled(_crimson_level)) { \
+      _crimson_log.log(_crimson_level, "{} trans.{} {}: " MSG, (void*)&t, \
+        (t).get_trans_id(), FNAME , ##__VA_ARGS__); \
+    } \
+  } while (0)
 
 #define TRACET(...) LOGT(seastar::log_level::trace, __VA_ARGS__)
 #define SUBTRACET(subname_, ...) SUBLOGT(subname_, seastar::log_level::trace, __VA_ARGS__)

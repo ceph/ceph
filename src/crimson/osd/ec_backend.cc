@@ -3,6 +3,7 @@
 #include "crimson/osd/pg.h"
 #include "crimson/osd/shard_services.h"
 #include "ec_backend.h"
+#include "crimson/osd/attr_cache_update.h"
 #include "include/Context.h"
 
 #include "osd/PGTransaction.h"
@@ -86,21 +87,23 @@ ECBackend::_read(const hobject_t& hoid,
           ceph_abort_msg("implement error handling");
           return;
         }
-	auto range = got.emap.get_containing_range(off, len);
-	ceph_assert(range.first != range.second);
-	ceph_assert(range.first.get_off() <= off);
-        DEBUGDPP("hoid={} offset={}", dpp, hoid, off);
-        DEBUGDPP("hoid={} range_offset={}", dpp, hoid, range.first.get_off());
-        DEBUGDPP("hoid={} length={}", dpp, hoid, len);
-        DEBUGDPP("hoid={} range_length={}", dpp, hoid, range.first.get_len());
-	ceph_assert(
-	  (off + len) <=
-	  (range.first.get_off() + range.first.get_len()));
         ceph::bufferlist clients_bl;
-	clients_bl.substr_of(
-	  range.first.get_val(),
-	  off - range.first.get_off(),
-	  len);
+        if (!got.emap.extract_exact(off, len, clients_bl)) {
+          auto range = got.emap.get_containing_range(off, len);
+          ceph_assert(range.first != range.second);
+          ceph_assert(range.first.get_off() <= off);
+          DEBUGDPP("hoid={} offset={}", dpp, hoid, off);
+          DEBUGDPP("hoid={} range_offset={}", dpp, hoid, range.first.get_off());
+          DEBUGDPP("hoid={} length={}", dpp, hoid, len);
+          DEBUGDPP("hoid={} range_length={}", dpp, hoid, range.first.get_len());
+          ceph_assert(
+            (off + len) <=
+            (range.first.get_off() + range.first.get_len()));
+          clients_bl.substr_of(
+            range.first.get_val(),
+            off - range.first.get_off(),
+            len);
+        }
         promise.set_value(std::move(clients_bl));
       }));
   return ret;
@@ -371,6 +374,7 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
 	auto name = i.decode_string();
 	ceph::bufferlist bl;
         i.decode_bl(bl);
+	crimson::osd::detach_oversized_attr_buffer(bl);
 	t_pg->setattr(i.get_oid(op->oid).hobj,
 		      name,
 		      bl);
@@ -380,6 +384,9 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
 	{
 	std::map<std::string, ceph::bufferlist, std::less<>> aset;
         i.decode_attrset(aset);
+	for (auto& [name, bl] : aset) {
+	  crimson::osd::detach_oversized_attr_buffer(bl);
+	}
 	t_pg->setattrs(i.get_oid(op->oid).hobj, aset);
 	}
 	break;
@@ -417,6 +424,7 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
 	{
 	ceph::bufferlist bl;
 	i.decode_bl(bl);
+	crimson::osd::detach_oversized_attr_buffer(bl);
 	t_pg->omap_setheader(i.get_oid(op->oid).hobj, bl);
 	}
 	break;
@@ -597,7 +605,7 @@ ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
     rmw_pipeline,
     &dpp);
   const auto tid = op->tid;
-  INFODPP("tid={} hoid={} starting", dpp, tid, op->hoid);
+  DEBUGDPP("tid={} hoid={} starting", dpp, tid, op->hoid);
   rmw_pipeline.start_rmw(std::move(op));
   DEBUGDPP("tid={} started ec op", dpp, tid);
   return make_ready_future<rep_op_ret_t>(
@@ -617,7 +625,7 @@ ECBackend::handle_sub_write(
   std::optional<ceph::os::Transaction> &&snap_txn)
 {
   LOG_PREFIX(ECBackend::handle_sub_write);
-  INFODPP("tid={} hoid={} from={}", dpp, op.tid, op.soid, from);
+  DEBUGDPP("tid={} hoid={} from={}", dpp, op.tid, op.soid, from);
   if (!op.temp_added.empty()) {
     add_temp_obj(std::begin(op.temp_added), std::end(op.temp_added));
   }
@@ -1130,7 +1138,8 @@ ECBackend::handle_rep_read_reply(ECSubReadReply& mop)
     }
     read_pipeline.complete_read_op(std::move(rop));
   } else {
-    INFODPP("readop={} not completed yet", dpp, rop);
+    DEBUGDPP("tid={} not completed yet, in_progress={}",
+             dpp, rop.tid, rop.in_progress.size());
   }
   return ll_read_ierrorator::now();
 }

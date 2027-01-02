@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include "common/deleter.h"
 #include "test/crimson/gtest_seastar.h"
 #include "test/crimson/seastore/transaction_manager_test_state.h"
 
@@ -254,9 +255,8 @@ struct object_data_handler_test_t:
       len);
     bufferlist bl;
     bl.append(
-      bufferptr(
-	obj.known_contents,
-	offset,
+      ceph::buffer::copy(
+	obj.known_contents.c_str() + offset,
 	len));
     with_trans_intr(t, [&](auto &t) {
       return seastar::do_with(
@@ -1165,6 +1165,531 @@ TEST_P(object_data_handler_test_t, replace_data_extent_cloned_mapping) {
     epm->check_usage();
     read(0, BSIZE, CEPH_NOSNAP);
     read(0, BSIZE, 0);
+  });
+}
+
+// Verify uninitialized OBJECT_DATA_BLOCK allocations are fully initialized across
+// large aligned writes, unaligned partial writes, zeroing, cloning, and replay.
+TEST_P(object_data_handler_test_t, uninitialized_data_extents_full_coverage) {
+  run_async([this] {
+    {
+      auto t = create_mutate_transaction();
+      write(*t, 0, 128 << 10, 'a');
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_mutate_transaction();
+      // Unaligned head, middle, and tail overwrites + partial zeroing
+      write(*t, 123, 3000, 'b');
+      write(*t, (64 << 10) - 511, 2048, 'c');
+      write(*t, (128 << 10) + 777, 5000, 'd');
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_mutate_transaction();
+      truncate(*t, (132 << 10) + 100);
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_mutate_transaction();
+      clone(*t, 0);
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_mutate_transaction();
+      write(*t, 4096 + 500, 16384 + 300, 'e');
+      submit_transaction(std::move(t));
+    }
+    restart();
+    epm->check_usage();
+    read(0, 140 << 10);
+    read(0, 140 << 10, 0);
+  });
+}
+
+// Verify zero-copy page-aligned buffer adoption, CoW protection when an external
+// reference is held during delta overwrite, CRC cache invalidation on in-place
+// delta overwrite, non-adoption of raw_static, and slack guard against pinning
+// oversized raw allocations.
+TEST_P(object_data_handler_test_t, zero_copy_adopt_and_cow_overwrite) {
+  run_async([this] {
+    disable_max_extent_size();
+    enable_delta_based_overwrite();
+
+    auto raw_write = [this](objaddr_t off, bufferlist bl) {
+      auto t = create_mutate_transaction();
+      with_trans_intr(*t, [&](auto &t) {
+        return seastar::do_with(
+          std::move(bl),
+          ObjectDataHandler(MAX_OBJECT_SIZE),
+          [off, this, &t](auto &bl, auto &objhandler) {
+            return objhandler.write(
+              ObjectDataHandler::context_t{*tm, t, *head.onode},
+              off,
+              bl);
+          });
+      }).unsafe_get();
+      submit_transaction(std::move(t));
+    };
+
+    auto raw_read = [this](objaddr_t off, extent_len_t len) {
+      auto t = create_read_transaction();
+      return with_trans_intr(*t, [&](auto &t) {
+        return ObjectDataHandler(MAX_OBJECT_SIZE).read(
+          ObjectDataHandler::context_t{*tm, t, *head.onode},
+          off,
+          len);
+      }).unsafe_get();
+    };
+
+    // 1. Page-aligned 64 KiB write adopted zero-copy while caller retains a ref
+    constexpr extent_len_t SZ = 64 << 10;
+    auto shared_bp = bufferptr(ceph::buffer::create_page_aligned(SZ));
+    memset(shared_bp.c_str(), 'A', SZ);
+    {
+      bufferlist bl;
+      bl.append(shared_bp);
+      // Pre-populate raw CRC cache (just like msgr2 RX check_segment_crc)
+      (void)bl.crc32c(-1);
+      raw_write(0, std::move(bl));
+    }
+    if (!is_spdk_dma_active()) {
+      // Adopted into SeaStore cache, so raw_nref > 1
+      EXPECT_GT(shared_bp.raw_nref(), 1);
+    }
+
+    // Delta-based overwrite while shared_bp is still externally referenced:
+    // must CoW and leave shared_bp untouched.
+    {
+      bufferlist delta_bl;
+      delta_bl.append(std::string(4096, 'B'));
+      raw_write(4096, std::move(delta_bl));
+    }
+    for (extent_len_t i = 0; i < SZ; ++i) {
+      ASSERT_EQ(shared_bp[i], 'A');
+    }
+    {
+      auto got = raw_read(0, SZ);
+      std::string s = got.to_str();
+      ASSERT_EQ(s.size(), SZ);
+      for (extent_len_t i = 0; i < 4096; ++i) ASSERT_EQ(s[i], 'A');
+      for (extent_len_t i = 4096; i < 8192; ++i) ASSERT_EQ(s[i], 'B');
+      for (extent_len_t i = 8192; i < SZ; ++i) ASSERT_EQ(s[i], 'A');
+    }
+
+    // 2. Adopted buffer with cached CRC + no external ref: in-place delta
+    // overwrite MUST invalidate raw CRC cache so subsequent read().crc32c()
+    // returns the updated CRC (not the stale pre-overwrite CRC).
+    {
+      auto unique_bp = bufferptr(ceph::buffer::create_page_aligned(SZ));
+      memset(unique_bp.c_str(), 'C', SZ);
+      bufferlist bl;
+      bl.append(unique_bp);
+      uint32_t old_crc = bl.crc32c(-1);
+      unique_bp = bufferptr(); // drop external ref so raw_nref == 1 after write
+      raw_write(SZ, std::move(bl));
+
+      bufferlist delta_bl;
+      delta_bl.append(std::string(4096, 'D'));
+      raw_write(SZ, std::move(delta_bl));
+
+      auto got = raw_read(SZ, SZ);
+      uint32_t got_crc = got.crc32c(-1);
+      bufferlist fresh;
+      fresh.append(got.to_str());
+      uint32_t expected_crc = fresh.crc32c(-1);
+      EXPECT_NE(got_crc, old_crc);
+      EXPECT_EQ(got_crc, expected_crc);
+    }
+
+    // 3. Non-owning raw_static page-aligned buffer must NOT be adopted
+    {
+      alignas(4096) char static_buf[8192];
+      memset(static_buf, 'S', sizeof(static_buf));
+      bufferlist bl;
+      bl.append(bufferptr(ceph::buffer::create_static(sizeof(static_buf), static_buf)));
+      raw_write(2 * SZ, std::move(bl));
+      // Mutate caller's static storage: SeaStore's copy must be unaffected
+      memset(static_buf, 'X', sizeof(static_buf));
+      auto got = raw_read(2 * SZ, sizeof(static_buf));
+      std::string s = got.to_str();
+      for (char c : s) ASSERT_EQ(c, 'S');
+    }
+
+    // 4. Memory-amplification guards:
+    //  a) 4 KiB slice of a 1 MiB raw must NOT be adopted
+    //  b) 4 KiB slice of an 8 KiB raw must NOT be adopted (small_pool 2x guard)
+    //  c) 64 KiB slice of a 68 KiB raw must NOT be adopted (buddy 128 KiB > 64 KiB)
+    {
+      auto huge_bp = bufferptr(ceph::buffer::create_page_aligned(1 << 20));
+      memset(huge_bp.c_str(), 'H', 4096);
+      bufferlist bl;
+      bl.append(bufferptr(huge_bp, 0, 4096));
+      raw_write(3 * SZ, std::move(bl));
+      EXPECT_EQ(huge_bp.raw_nref(), 1);
+      auto got = raw_read(3 * SZ, 4096);
+      std::string s = got.to_str();
+      for (char c : s) ASSERT_EQ(c, 'H');
+
+      auto bp8k = bufferptr(ceph::buffer::create_page_aligned(8192));
+      memset(bp8k.c_str(), 'E', 4096);
+      bufferlist bl8k;
+      bl8k.append(bufferptr(bp8k, 0, 4096));
+      raw_write(3 * SZ + 4096, std::move(bl8k));
+      EXPECT_EQ(bp8k.raw_nref(), 1);
+      auto got8k = raw_read(3 * SZ + 4096, 4096).to_str();
+      for (char c : got8k) ASSERT_EQ(c, 'E');
+
+      constexpr extent_len_t K64 = 65536;
+      auto bp68k = bufferptr(ceph::buffer::create_page_aligned(K64 + 4096));
+      memset(bp68k.c_str(), 'B', K64);
+      bufferlist bl68k;
+      bl68k.append(bufferptr(bp68k, 0, K64));
+      raw_write(4 * SZ, std::move(bl68k));
+      EXPECT_EQ(bp68k.raw_nref(), 1);
+      auto got68k = raw_read(4 * SZ, K64).to_str();
+      ASSERT_EQ(got68k.size(), K64);
+      for (char c : got68k) ASSERT_EQ(c, 'B');
+
+      // Exact 64 KiB raw IS adopted zero-copy
+      auto bp64k = bufferptr(ceph::buffer::create_page_aligned(K64));
+      memset(bp64k.c_str(), 'Z', K64);
+      bufferlist bl64k;
+      bl64k.append(bp64k);
+      raw_write(4 * SZ + K64, std::move(bl64k));
+      EXPECT_GT(bp64k.raw_nref(), 1);
+      auto got64k = raw_read(4 * SZ + K64, K64).to_str();
+      ASSERT_EQ(got64k.size(), K64);
+      for (char c : got64k) ASSERT_EQ(c, 'Z');
+    }
+
+    // 5. Verify replay/restart (exercises ObjectDataBlock::apply_delta and
+    // record data_crc validation on disk)
+    restart();
+    {
+      auto got0 = raw_read(0, SZ).to_str();
+      for (extent_len_t i = 0; i < 4096; ++i) ASSERT_EQ(got0[i], 'A');
+      for (extent_len_t i = 4096; i < 8192; ++i) ASSERT_EQ(got0[i], 'B');
+      for (extent_len_t i = 8192; i < SZ; ++i) ASSERT_EQ(got0[i], 'A');
+      auto got1 = raw_read(SZ, SZ).to_str();
+      for (extent_len_t i = 0; i < 4096; ++i) ASSERT_EQ(got1[i], 'D');
+      for (extent_len_t i = 4096; i < SZ; ++i) ASSERT_EQ(got1[i], 'C');
+    }
+
+    disable_delta_based_overwrite();
+    enable_max_extent_size();
+  });
+}
+
+// Verify zero-copy adoption edge cases: seastar_alloc_bytes boundary matrix,
+// multi-extent splitting from single and multi-buffer inputs, unaligned edge
+// writes, custom-deleter raw_claim_buffer rejection, successive delta
+// overwrites with cached CRC invalidation, and restart/replay integrity.
+TEST_P(object_data_handler_test_t, zero_copy_adopt_edge_cases) {
+  run_async([this] {
+    disable_max_extent_size();
+    enable_delta_based_overwrite();
+
+    auto raw_write = [this](objaddr_t off, bufferlist bl) {
+      auto t = create_mutate_transaction();
+      with_trans_intr(*t, [&](auto &t) {
+        return seastar::do_with(
+          std::move(bl),
+          ObjectDataHandler(MAX_OBJECT_SIZE),
+          [off, this, &t](auto &bl, auto &objhandler) {
+            return objhandler.write(
+              ObjectDataHandler::context_t{*tm, t, *head.onode},
+              off,
+              bl);
+          });
+      }).unsafe_get();
+      submit_transaction(std::move(t));
+    };
+
+    auto raw_read = [this](objaddr_t off, extent_len_t len) {
+      auto t = create_read_transaction();
+      return with_trans_intr(*t, [&](auto &t) {
+        return ObjectDataHandler(MAX_OBJECT_SIZE).read(
+          ObjectDataHandler::context_t{*tm, t, *head.onode},
+          off,
+          len);
+      }).unsafe_get();
+    };
+
+    // 1. Complete seastar_alloc_bytes boundary matrix
+    struct alloc_case_t {
+      extent_len_t raw_len;
+      extent_len_t write_len;
+      bool expect_adopt;
+      char fill;
+    };
+    const alloc_case_t matrix[] = {
+      {4096,  4096,  true,  '1'}, // small_pool exact
+      {8192,  4096,  false, '2'}, // small_pool 8K > 4K
+      {16384, 16384, true,  '3'}, // small_pool max exact
+      {20480, 16384, false, '4'}, // buddy 32K > small_pool 16K
+      {32768, 20480, true,  '5'}, // both round to 32K buddy span
+      {36864, 20480, false, '6'}, // 64K buddy > 32K buddy
+      {65536, 65536, true,  '7'}, // 64K exact
+      {69632, 65536, false, '8'}, // 128K buddy > 64K buddy
+    };
+    objaddr_t cur_off = 0;
+    for (const auto &c : matrix) {
+      auto bp = bufferptr(ceph::buffer::create_page_aligned(c.raw_len));
+      memset(bp.c_str(), c.fill, c.raw_len);
+      bufferlist bl;
+      bl.append(bufferptr(bp, 0, c.write_len));
+      raw_write(cur_off, std::move(bl));
+      if (!is_spdk_dma_active()) {
+        if (c.expect_adopt) {
+          EXPECT_GT(bp.raw_nref(), 1)
+            << "raw=" << c.raw_len << " len=" << c.write_len;
+        } else {
+          EXPECT_EQ(bp.raw_nref(), 1)
+            << "raw=" << c.raw_len << " len=" << c.write_len;
+        }
+      }
+      auto got = raw_read(cur_off, c.write_len).to_str();
+      ASSERT_EQ(got.size(), c.write_len);
+      for (char ch : got) {
+        ASSERT_EQ(ch, c.fill);
+      }
+      cur_off += c.write_len;
+    }
+
+    // 2. raw_claim_buffer (custom deleter) must NOT be adopted
+    {
+      alignas(4096) char ext_buf[8192];
+      memset(ext_buf, 'R', sizeof(ext_buf));
+      bufferlist bl;
+      bl.append(bufferptr(ceph::buffer::claim_buffer(
+        sizeof(ext_buf), ext_buf, deleter())));
+      raw_write(cur_off, std::move(bl));
+      memset(ext_buf, 'X', sizeof(ext_buf));
+      auto got = raw_read(cur_off, sizeof(ext_buf)).to_str();
+      ASSERT_EQ(got.size(), sizeof(ext_buf));
+      for (char ch : got) {
+        ASSERT_EQ(ch, 'R');
+      }
+      cur_off += sizeof(ext_buf);
+    }
+
+    // 3. Successive delta overwrites on an adopted extent: verify cached CRC
+    //    coherency after EVERY overwrite and after restart/replay.
+    {
+      constexpr extent_len_t SZ = 64 << 10;
+      const objaddr_t base = cur_off;
+      auto bp = bufferptr(ceph::buffer::create_page_aligned(SZ));
+      memset(bp.c_str(), 'M', SZ);
+      std::string expected(SZ, 'M');
+      bufferlist init_bl;
+      init_bl.append(bp);
+      (void)init_bl.crc32c(-1);
+      bp = bufferptr(); // release external ref for in-place mutation
+      raw_write(base, std::move(init_bl));
+
+      for (int step = 0; step < 3; ++step) {
+        const extent_len_t delta_off = step * 8192 + 512;
+        const extent_len_t delta_len = 2048;
+        const char ch = static_cast<char>('a' + step);
+        bufferlist d;
+        d.append(std::string(delta_len, ch));
+        raw_write(base + delta_off, std::move(d));
+        expected.replace(delta_off, delta_len, delta_len, ch);
+
+        auto got = raw_read(base, SZ);
+        EXPECT_EQ(got.to_str(), expected);
+        bufferlist fresh;
+        fresh.append(expected);
+        EXPECT_EQ(got.crc32c(-1), fresh.crc32c(-1));
+      }
+      cur_off += SZ;
+
+      // Also test unaligned head + aligned middle + unaligned tail overwrite
+      {
+        const objaddr_t uoff = base + 333;
+        const extent_len_t ulen = 12345;
+        auto ubp = bufferptr(ceph::buffer::create_page_aligned(16384));
+        memset(ubp.c_str(), 'U', 16384);
+        bufferlist ubl;
+        ubl.append(bufferptr(ubp, 0, ulen));
+        raw_write(uoff, std::move(ubl));
+        expected.replace(333, ulen, ulen, 'U');
+        EXPECT_EQ(raw_read(base, SZ).to_str(), expected);
+      }
+
+      restart();
+      EXPECT_EQ(raw_read(base, SZ).to_str(), expected);
+    }
+
+    // 4. Multi-extent splitting (with max_extent_size enabled): verify both a
+    //    single large bufferptr split across extents and multiple exact-sized
+    //    page-aligned bufferptrs.
+    enable_max_extent_size();
+    {
+      constexpr extent_len_t BIG = 64 << 10;
+      const objaddr_t big_off = cur_off;
+      auto big_bp = bufferptr(ceph::buffer::create_page_aligned(BIG));
+      std::string big_exp(BIG, '\0');
+      for (extent_len_t i = 0; i < BIG; ++i) {
+        char ch = static_cast<char>((i * 29 + 5) & 0xff);
+        big_bp.c_str()[i] = ch;
+        big_exp[i] = ch;
+      }
+      bufferlist big_bl;
+      big_bl.append(big_bp);
+      raw_write(big_off, std::move(big_bl));
+      EXPECT_EQ(raw_read(big_off, BIG).to_str(), big_exp);
+
+      // Multi-ptr write of 4 x 8 KiB exact page-aligned buffers
+      const objaddr_t multi_off = big_off + BIG;
+      bufferlist multi_bl;
+      std::string multi_exp;
+      for (int p = 0; p < 4; ++p) {
+        auto part = bufferptr(ceph::buffer::create_page_aligned(8192));
+        char ch = static_cast<char>('K' + p);
+        memset(part.c_str(), ch, 8192);
+        multi_bl.append(part);
+        multi_exp.append(8192, ch);
+      }
+      raw_write(multi_off, std::move(multi_bl));
+      EXPECT_EQ(raw_read(multi_off, 4 * 8192).to_str(), multi_exp);
+
+      restart();
+      EXPECT_EQ(raw_read(big_off, BIG).to_str(), big_exp);
+      EXPECT_EQ(raw_read(multi_off, 4 * 8192).to_str(), multi_exp);
+    }
+
+    // 5. Aborted/conflicted transaction with adopted bufferlist must leave
+    //    source bufferlist intact and allow clean retry.
+    //    Use an already-reserved offset (0) so TestOnode's non-transactional
+    //    object_data reservation is unchanged by the aborted transaction.
+    disable_max_extent_size();
+    {
+      constexpr extent_len_t SZ = 16 << 10;
+      const objaddr_t retry_off = 0;
+      auto retry_bp = bufferptr(ceph::buffer::create_page_aligned(SZ));
+      memset(retry_bp.c_str(), 'T', SZ);
+      bufferlist retry_bl;
+      retry_bl.append(retry_bp);
+
+      {
+        auto aborted_t = create_mutate_transaction();
+        with_trans_intr(*aborted_t, [&](auto &t) {
+          return ObjectDataHandler(MAX_OBJECT_SIZE).write(
+            ObjectDataHandler::context_t{*tm, t, *head.onode},
+            retry_off,
+            retry_bl);
+        }).unsafe_get();
+        // Drop aborted_t without committing (simulating conflict/eagain)
+      }
+      EXPECT_EQ(retry_bl.length(), SZ);
+      raw_write(retry_off, retry_bl);
+      EXPECT_EQ(raw_read(retry_off, SZ).to_str(), std::string(SZ, 'T'));
+      restart();
+      EXPECT_EQ(raw_read(retry_off, SZ).to_str(), std::string(SZ, 'T'));
+    }
+
+    // 6. Same-transaction overwrites (merge_into_mapping &
+    //    merge_into_pending_edge) on an initial_pending adopted extent:
+    //    (a) when externally shared (raw_nref > 1), must CoW and leave the
+    //        external holder untouched;
+    //    (b) when exclusively owned (raw_nref == 1) with a pre-warmed CRC,
+    //        must invalidate the cached buffer::raw CRC.
+    {
+      constexpr extent_len_t SZ = 64 << 10;
+      const objaddr_t shared_off = cur_off;
+      cur_off += SZ + (8 << 10);
+
+      auto ext_bp = bufferptr(ceph::buffer::create_page_aligned(SZ));
+      memset(ext_bp.c_str(), 'I', SZ);
+      bufferlist ext_bl;
+      ext_bl.append(ext_bp);
+      (void)ext_bl.crc32c(-1); // pre-warm cached CRC
+
+      bufferlist mid_bl;
+      mid_bl.append(std::string(256, 'M'));
+      bufferlist edge_bl;
+      edge_bl.append(std::string(1024 + 4096, 'E'));
+
+      {
+        auto t = create_mutate_transaction();
+        with_trans_intr(*t, [&](auto &tx) {
+          ObjectDataHandler handler(MAX_OBJECT_SIZE);
+          ObjectDataHandler::context_t ctx{*tm, tx, *head.onode};
+          return handler.write(ctx, shared_off, ext_bl
+          ).si_then([=, this, &tx, mid_bl = std::move(mid_bl)]() mutable {
+            return ObjectDataHandler(MAX_OBJECT_SIZE).write(
+              ObjectDataHandler::context_t{*tm, tx, *head.onode},
+              shared_off + 4096 + 100,
+              std::move(mid_bl));
+          }).si_then([=, this, &tx, edge_bl = std::move(edge_bl)]() mutable {
+            return ObjectDataHandler(MAX_OBJECT_SIZE).write(
+              ObjectDataHandler::context_t{*tm, tx, *head.onode},
+              shared_off + SZ - 1024,
+              std::move(edge_bl));
+          });
+        }).unsafe_get();
+        submit_transaction(std::move(t));
+      }
+
+      // External holder (simulating in-flight MOSDRepOp) must be untouched.
+      for (extent_len_t i = 0; i < SZ; ++i) {
+        ASSERT_EQ(ext_bp.c_str()[i], 'I') << "shared adopted buffer mutated at " << i;
+      }
+      std::string expected(SZ + 4096, 'I');
+      expected.replace(4096 + 100, 256, 256, 'M');
+      expected.replace(SZ - 1024, 1024 + 4096, 1024 + 4096, 'E');
+      auto got = raw_read(shared_off, SZ + 4096);
+      EXPECT_EQ(got.to_str(), expected);
+      bufferlist ref_bl;
+      ref_bl.append(expected);
+      EXPECT_EQ(got.crc32c(-1), ref_bl.crc32c(-1));
+
+      // (b) Exclusive (raw_nref == 1) initial_pending merge must invalidate
+      //     any pre-warmed CRC cache on the adopted buffer::raw.
+      const objaddr_t excl_off = cur_off;
+      cur_off += SZ;
+      {
+        auto excl_bp = bufferptr(ceph::buffer::create_page_aligned(SZ));
+        memset(excl_bp.c_str(), 'U', SZ);
+        bufferlist excl_bl;
+        excl_bl.append(std::move(excl_bp));
+        (void)excl_bl.crc32c(-1); // pre-warm CRC while exclusively owned
+
+        bufferlist patch_bl;
+        patch_bl.append(std::string(512, 'V'));
+
+        auto t = create_mutate_transaction();
+        with_trans_intr(*t, [&](auto &tx) {
+          return ObjectDataHandler(MAX_OBJECT_SIZE).write(
+            ObjectDataHandler::context_t{*tm, tx, *head.onode},
+            excl_off,
+            std::move(excl_bl)
+          ).si_then([=, this, &tx, patch_bl = std::move(patch_bl)]() mutable {
+            return ObjectDataHandler(MAX_OBJECT_SIZE).write(
+              ObjectDataHandler::context_t{*tm, tx, *head.onode},
+              excl_off + 8192 + 64,
+              std::move(patch_bl));
+          });
+        }).unsafe_get();
+        submit_transaction(std::move(t));
+      }
+      std::string excl_exp(SZ, 'U');
+      excl_exp.replace(8192 + 64, 512, 512, 'V');
+      auto excl_got = raw_read(excl_off, SZ);
+      EXPECT_EQ(excl_got.to_str(), excl_exp);
+      bufferlist excl_ref;
+      excl_ref.append(excl_exp);
+      EXPECT_EQ(excl_got.crc32c(-1), excl_ref.crc32c(-1));
+
+      restart();
+      EXPECT_EQ(raw_read(shared_off, SZ + 4096).to_str(), expected);
+      EXPECT_EQ(raw_read(excl_off, SZ).to_str(), excl_exp);
+    }
+
+    disable_delta_based_overwrite();
+    enable_max_extent_size();
   });
 }
 

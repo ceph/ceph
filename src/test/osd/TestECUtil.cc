@@ -2180,3 +2180,187 @@ TEST(ECUtil, ro_range_to_shard_range)
     }
   }
 }
+
+TEST(ECUtil, shard_extent_map_insert_and_move_edge_cases)
+{
+  stripe_info_t s(2, 1, 8192);
+  shard_extent_map_t dst(&s);
+  bufferlist bl0;
+  bl0.append(std::string(4096, 'a'));
+  dst.insert_in_shard(shard_id_t(0), 0, std::move(bl0));
+  ASSERT_FALSE(dst.empty());
+  const uint64_t orig_ro_start = dst.get_ro_start();
+  const uint64_t orig_ro_end = dst.get_ro_end();
+  const uint64_t orig_start = dst.get_start_offset();
+  const uint64_t orig_end = dst.get_end_offset();
+
+  // Inserting an empty shard_extent_map_t (const& and &&) must not corrupt bounds
+  shard_extent_map_t empty1(&s);
+  dst.insert(empty1);
+  ASSERT_FALSE(dst.empty());
+  EXPECT_EQ(orig_ro_start, dst.get_ro_start());
+  EXPECT_EQ(orig_ro_end, dst.get_ro_end());
+  EXPECT_EQ(orig_start, dst.get_start_offset());
+  EXPECT_EQ(orig_end, dst.get_end_offset());
+
+  shard_extent_map_t empty2(&s);
+  dst.insert(std::move(empty2));
+  ASSERT_FALSE(dst.empty());
+  EXPECT_EQ(orig_ro_start, dst.get_ro_start());
+  EXPECT_EQ(orig_ro_end, dst.get_ro_end());
+  EXPECT_EQ(orig_start, dst.get_start_offset());
+  EXPECT_EQ(orig_end, dst.get_end_offset());
+
+  // Inserting a parity-only shard_extent_map_t (invalid_offset bounds) must not
+  // corrupt dst's ro_end / end_offset with invalid_offset.
+  shard_extent_map_t parity_only(&s);
+  bufferlist pbl;
+  pbl.append(std::string(4096, 'p'));
+  parity_only.insert_in_shard(shard_id_t(2), 0, std::move(pbl));
+  ASSERT_TRUE(parity_only.empty());
+  dst.insert(std::move(parity_only));
+  ASSERT_FALSE(dst.empty());
+  EXPECT_TRUE(dst.contains_shard(shard_id_t(2)));
+  EXPECT_EQ(orig_ro_start, dst.get_ro_start());
+  EXPECT_EQ(orig_ro_end, dst.get_ro_end());
+  EXPECT_EQ(orig_start, dst.get_start_offset());
+  EXPECT_EQ(orig_end, dst.get_end_offset());
+
+  // Self-move must be a safe no-op
+  dst.insert(std::move(dst));
+  ASSERT_FALSE(dst.empty());
+  EXPECT_TRUE(dst.contains_shard(shard_id_t(0)));
+  EXPECT_EQ(orig_ro_end, dst.get_ro_end());
+
+  // Move constructor and move assignment must leave moved-from map empty
+  // while preserving exact shard contents.
+  shard_extent_map_t moved(std::move(dst));
+  EXPECT_TRUE(dst.empty());
+  EXPECT_FALSE(moved.empty());
+  EXPECT_TRUE(moved.contains_shard(shard_id_t(0)));
+  EXPECT_EQ(orig_ro_end, moved.get_ro_end());
+
+  shard_extent_map_t assigned(&s);
+  assigned = std::move(moved);
+  EXPECT_TRUE(moved.empty());
+  EXPECT_FALSE(assigned.empty());
+  bufferlist got0, got2;
+  assigned.get_buffer(shard_id_t(0), 0, 4096, got0);
+  assigned.get_buffer(shard_id_t(2), 0, 4096, got2);
+  EXPECT_EQ(std::string(4096, 'a'), got0.to_str());
+  EXPECT_EQ(std::string(4096, 'p'), got2.to_str());
+
+  // Sub-range get_buffer and slice_map preserve exact byte contents
+  bufferlist sub0;
+  assigned.get_buffer(shard_id_t(0), 100, 500, sub0);
+  EXPECT_EQ(std::string(500, 'a'), sub0.to_str());
+  auto sliced = assigned.slice_map(0, 2048);
+  ASSERT_TRUE(sliced.contains_shard(shard_id_t(0)));
+  bufferlist sliced_bl;
+  sliced.get_buffer(shard_id_t(0), 0, 2048, sliced_bl);
+  EXPECT_EQ(std::string(2048, 'a'), sliced_bl.to_str());
+}
+
+TEST(ECUtil, ro_range_deinterleave_and_get_ro_buffer_roundtrip)
+{
+  auto make_pattern = [](size_t len, uint64_t seed) {
+    std::string s(len, '\0');
+    for (size_t i = 0; i < len; ++i) {
+      s[i] = static_cast<char>((i * 131 + seed * 17 + (i >> 8)) & 0xff);
+    }
+    return s;
+  };
+
+  struct Case {
+    int k;
+    int m;
+    uint64_t chunk_size;
+    std::vector<shard_id_t> mapping;
+    uint64_t off;
+    uint64_t len;
+  };
+
+  std::vector<Case> cases = {
+    // Multi-stripe aligned writes (2+1 and 4+2, including large multi-buffer input)
+    {2, 1, 4096, {}, 0, 256 * 1024},
+    {4, 2, 4096, {}, 0, 256 * 1024},
+    {4, 2, 4096, {shard_id_t(3), shard_id_t(1), shard_id_t(5), shard_id_t(0),
+                  shard_id_t(2), shard_id_t(4)}, 0, 128 * 1024},
+    // Single-chunk & single-stripe (chunk_count <= k)
+    {4, 2, 4096, {}, 0, 4096},
+    {4, 2, 4096, {}, 4096, 12288},
+    {4, 2, 4096, {}, 500, 1500},
+    // Unaligned starts/ends crossing multiple stripes and wrapping past shard k-1
+    {4, 2, 4096, {}, 1000, 20000},
+    {4, 2, 4096, {}, 13000, 20000},
+    {3, 2, 4096, {}, 5000, 15000},
+    {2, 1, 4096, {}, 4095, 4096 * 7 + 3},
+    // Non-zero multi-stripe aligned offset
+    {4, 2, 4096, {}, 64 * 1024, 64 * 1024},
+  };
+
+  uint64_t seed = 1;
+  for (const auto &c : cases) {
+    stripe_info_t sinfo(c.k, c.m, c.k * c.chunk_size, c.mapping);
+    std::string expected = make_pattern(c.len, seed++);
+
+    // Fragment input across multiple bufferptrs of varying sizes to exercise
+    // iterator crossing ptr boundaries.
+    bufferlist in;
+    size_t pos = 0;
+    size_t step = 3000;
+    while (pos < expected.size()) {
+      size_t n = std::min(step, expected.size() - pos);
+      in.append(expected.data() + pos, n);
+      pos += n;
+      step = (step == 3000) ? 16384 : 3000;
+    }
+
+    shard_extent_map_t sem(&sinfo);
+    sinfo.ro_range_to_shard_extent_map(c.off, c.len, in, sem);
+
+    // Multi-stripe aligned writes must produce a single page-aligned bufferptr
+    // per touched data shard.
+    uint64_t chunk_count = (c.off + c.len + c.chunk_size - 1) / c.chunk_size -
+        c.off / c.chunk_size;
+    if (chunk_count > static_cast<uint64_t>(c.k) &&
+        (c.off % c.chunk_size) == 0 && (c.len % c.chunk_size) == 0) {
+      for (const auto &[shard, emap] : sem.get_extent_maps()) {
+        ASSERT_EQ(1u, emap.ext_count());
+        auto it = emap.begin();
+        const auto &sbl = it.get_val();
+        EXPECT_EQ(1u, sbl.get_num_buffers());
+        EXPECT_TRUE(sbl.buffers().begin()->is_page_aligned());
+      }
+    }
+
+    // Full round-trip via get_ro_buffer()
+    bufferlist out = sem.get_ro_buffer(c.off, c.len);
+    ASSERT_EQ(c.len, out.length());
+    EXPECT_EQ(expected, out.to_str());
+
+    // Sub-range reads inside the populated extent
+    if (c.len > 10000) {
+      bufferlist sub = sem.get_ro_buffer(c.off + 1234, c.len - 5678);
+      ASSERT_EQ(c.len - 5678, sub.length());
+      EXPECT_EQ(expected.substr(1234, c.len - 5678), sub.to_str());
+    }
+  }
+
+  // Multi-extent per shard (disjoint extents with a gap) + get_ro_buffer()
+  stripe_info_t sinfo(2, 1, 8192);
+  shard_extent_map_t sem(&sinfo);
+  std::string pat1 = make_pattern(32768, 100);
+  std::string pat2 = make_pattern(32768, 200);
+  bufferlist bl1, bl2;
+  bl1.append(pat1);
+  bl2.append(pat2);
+  sinfo.ro_range_to_shard_extent_map(0, 32768, bl1, sem);
+  sinfo.ro_range_to_shard_extent_map(65536, 32768, bl2, sem);
+  EXPECT_EQ(pat1, sem.get_ro_buffer(0, 32768).to_str());
+  EXPECT_EQ(pat2, sem.get_ro_buffer(65536, 32768).to_str());
+  // Spanning the gap skips the missing middle range just like get_buffer()
+  EXPECT_EQ(pat1 + pat2, sem.get_ro_buffer(0, 98304).to_str());
+  // Zero-length read returns empty bufferlist
+  EXPECT_EQ(0u, sem.get_ro_buffer(0, 0).length());
+}

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <bit>
 #include <unordered_map>
 
 #include "seastar/core/shared_future.hh"
@@ -1382,17 +1383,59 @@ public:
    * alloc_new_data_extents
    *
    * Allocates a fresh extent. if delayed is true, addr will be alloc'd later.
-   * Note that epaddr can only be fed by the btree lba unittest for now
+   * Note that epaddr can only be fed by the btree lba unittest for now.
+   * For OBJECT_DATA_BLOCK, returned extent buffers are uninitialized; callers
+   * must overwrite every byte before committing or computing checksums.
    */
+  static ceph::bufferptr adopt_or_copy_extent_ptr(
+    ceph::bufferlist::const_iterator &iter,
+    extent_len_t len)
+  {
+    assert(is_aligned(len, CEPH_PAGE_SIZE));
+    assert(len > 0);
+    // Match Seastar's allocator span size (small_pool <= 16 KiB, power-of-two
+    // page buddy spans above 16 KiB) so adopting a buffer never amplifies
+    // memory usage relative to create_extent_ptr_rand(len).
+    auto seastar_alloc_bytes = [](uint64_t sz) noexcept -> uint64_t {
+      constexpr uint64_t small_pool_max = 16384;
+      if (sz <= small_pool_max) {
+        return sz;
+      }
+      const uint64_t pages = (sz + CEPH_PAGE_SIZE - 1) / CEPH_PAGE_SIZE;
+      return std::bit_ceil(pages) * CEPH_PAGE_SIZE;
+    };
+    if (!is_spdk_dma_active() && !iter.end()) {
+      auto cur = iter.get_current_ptr();
+      if (cur.length() >= len &&
+          cur.is_page_aligned() &&
+          cur.is_adoptable_local() &&
+          seastar_alloc_bytes(cur.raw_length()) <= seastar_alloc_bytes(len)) {
+        ceph::bufferptr adopted(cur, 0, len);
+        iter += len;
+        return adopted;
+      }
+    }
+    auto bp = create_extent_ptr_rand(len);
+    iter.copy(len, bp.c_str());
+    return bp;
+  }
+
   template <typename T>
   std::vector<TCachedExtentRef<T>> alloc_new_data_extents(
     Transaction &t,         ///< [in, out] current transaction
     extent_len_t length,    ///< [in] length
-    alloc_option_t opt      ///< [in] allocation options
+    alloc_option_t opt,     ///< [in] allocation options
+    const ceph::bufferlist *data_bl = nullptr
   ) {
     LOG_PREFIX(Cache::alloc_new_data_extents);
     SUBTRACET(seastore_cache, "allocate {} 0x{:x}B, hint={}, gen={}",
               t, T::TYPE, length, opt.hint, rewrite_gen_printer_t{opt.gen});
+    const bool adopt_data =
+      (data_bl != nullptr && T::TYPE == extent_types_t::OBJECT_DATA_BLOCK);
+    if (adopt_data) {
+      ceph_assert(data_bl->length() == length);
+      opt.skip_bptr_alloc = true;
+    }
     auto results = epm.alloc_new_data_extents(t, T::TYPE, length, opt);
     if (results.empty()) {
       if (epm.is_full()) {
@@ -1403,8 +1446,16 @@ public:
         std::rethrow_exception(crimson::ct_error::eagain::exception_ptr());
       }
     }
+    std::optional<ceph::bufferlist::const_iterator> data_iter;
+    if (adopt_data) {
+      data_iter.emplace(data_bl->cbegin());
+    }
     std::vector<TCachedExtentRef<T>> extents;
+    extents.reserve(results.size());
     for (auto &result : results) {
+      if (adopt_data) {
+        result.bp = adopt_or_copy_extent_ptr(*data_iter, result.len);
+      }
       auto ret = CachedExtent::make_cached_extent_ref<T>(std::move(result.bp));
       assert(is_rewrite_generation(
 	result.gen,
@@ -1422,6 +1473,7 @@ public:
                 opt.hint, rewrite_gen_printer_t{result.gen}, *ret);
       extents.emplace_back(std::move(ret));
     }
+    assert(!adopt_data || data_iter->end());
     return extents;
   }
 
@@ -2274,6 +2326,10 @@ private:
     auto new_length = extent->get_loaded_length();
     bool extent_fully_loaded = extent->is_fully_loaded();
     assert(new_length > old_length);
+    if (extent_fully_loaded &&
+        extent->get_type() == extent_types_t::OBJECT_DATA_BLOCK) {
+      extent->get_bptr().invalidate_crc();
+    }
     pinboard->increase_cached_size(*extent, new_length - old_length, p_src);
     return seastar::do_with(to_read.ranges, [extent, this, FNAME](auto &read_ranges) {
       return ExtentPlacementManager::read_ertr::parallel_for_each(
@@ -2420,6 +2476,12 @@ private:
 	ranges_to_read.emplace_back(range_to_read_t{range_paddr, range});
       }
       extents_read.back().fully_loaded = extent->is_fully_loaded();
+    }
+    for (auto &ext : extents_read) {
+      if (ext.extent->is_fully_loaded() &&
+          ext.extent->get_type() == extent_types_t::OBJECT_DATA_BLOCK) {
+        ext.extent->get_bptr().invalidate_crc();
+      }
     }
     paddr_t off = P_ADDR_NULL;
     extent_len_t len = 0;
