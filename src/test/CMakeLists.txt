@@ -12,6 +12,12 @@ add_library(unit-main OBJECT unit.cc)
 target_include_directories(unit-main PRIVATE
   $<TARGET_PROPERTY:GTest::GTest,INTERFACE_INCLUDE_DIRECTORIES>)
 
+add_executable(bench_storage EXCLUDE_FROM_ALL
+  bench_bufferlist.cc
+  common/bench_memory.cc
+  $<TARGET_OBJECTS:unit-main>)
+target_link_libraries(bench_storage global ${UNITTEST_LIBS})
+
 add_subdirectory(common)
 add_subdirectory(compressor)
 add_subdirectory(crush)
@@ -73,6 +79,11 @@ if(NOT WIN32)
   add_subdirectory(msgr)
   add_subdirectory(neorados)
   add_subdirectory(objectstore)
+  target_sources(bench_storage PRIVATE objectstore/bench_transaction.cc)
+  target_link_libraries(bench_storage os)
+  if(WITH_BLUESTORE)
+    target_sources(bench_storage PRIVATE objectstore/bench_bluestore_csum.cc)
+  endif()
   add_subdirectory(ObjectMap)
   add_subdirectory(osd)
   add_subdirectory(osdc)
