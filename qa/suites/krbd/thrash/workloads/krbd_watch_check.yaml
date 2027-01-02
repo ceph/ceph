@@ -1,0 +1,7 @@
+tasks:
+- workunit:
+    clients:
+      all:
+        - rbd/krbd_watch_check.sh
+    env:
+      KRBD_WATCH_TIME_LIMIT: "1200"

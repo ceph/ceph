@@ -9,3 +9,4 @@ tasks:
         - rbd/diff_continuous.sh
     env:
       RBD_DEVICE_TYPE: "krbd"
+      RBD_DIFF_TIME_LIMIT: "7200"

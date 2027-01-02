@@ -1,0 +1,54 @@
+tasks:
+- parallel:
+  - fsx_workload
+  - migrate_workload
+fsx_workload:
+  sequential:
+  - rbd_fsx:
+      clients: [client.0]
+      ops: 20000
+      krbd: true
+      readbdy: 512
+      writebdy: 512
+      truncbdy: 512
+      holebdy: 512
+      punch_holes: true
+migrate_workload:
+  sequential:
+  - exec:
+      client.0:
+        - |
+          set -x
+          # Pool migration is experimental: until this is set the monitor refuses
+          # "osd pool migrate", and fsxec would never move.
+          sudo ceph config set global enable_experimental_unrecoverable_data_corrupting_features poolmigration
+          # It also refuses while clients that cannot follow a migration are
+          # admitted.  The kernel under test can; one that is already
+          # connected may not say so in its features, hence the second form.
+          sudo ceph osd set-require-min-compat-client vampire ||
+            sudo ceph osd set-require-min-compat-client vampire --yes-i-really-mean-it
+          id() { sudo ceph osd dump -f json | python3 -c "import json,sys; print(next(p['pool'] for p in json.load(sys.stdin)['pools'] if p['pool_name']=='fsxec'))"; }
+          mig() { sudo ceph osd pool ls detail -f json | python3 -c "import json,sys; p=next(x for x in json.load(sys.stdin) if x['pool_name']=='fsxec'); sys.exit(0 if p.get('migration_src',-1) not in (None,-1) else 1)"; }
+          # Migrate fsxec to a new pool of another pg_num, again and again, for
+          # ~10 min while fsx runs; fsx (20k ops) is the long pole, so the
+          # migrations ending first is fine.  The name stays with the data, so a
+          # finished migration shows as a new pool id under the same name.  A
+          # migration that is refused or does not finish fails the job.
+          end=$((SECONDS + 600)); n=0
+          while (( SECONDS < end )); do
+            for pg in 32 64 48 32 16; do
+              (( SECONDS < end )) || break
+              was=$(id)
+              if ! sudo ceph osd pool migrate fsxec $pg $pg; then
+                # under monitor thrashing the command can go through and its reply be lost
+                sleep 10
+                if [ "$(id)" = "$was" ] && ! mig; then echo "fsxec: migration to pg_num $pg refused"; exit 1; fi
+              fi
+              for _ in $(seq 300); do [ "$(id)" != "$was" ] && ! mig && break; sleep 2; done
+              if [ "$(id)" = "$was" ] || mig; then echo "fsxec: migration to pg_num $pg did not finish"; exit 1; fi
+              n=$((n + 1))
+              sleep 3
+            done
+          done
+          echo "fsxec migrated $n times under fsx"
+          (( n > 0 ))

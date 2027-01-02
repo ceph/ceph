@@ -1,0 +1,9 @@
+overrides:
+  ceph:
+    log-ignorelist:
+    - \(POOL_MIGRATION\)
+tasks:
+- workunit:
+    clients:
+      all:
+        - rbd/krbd_pool_migration_direct_read.sh

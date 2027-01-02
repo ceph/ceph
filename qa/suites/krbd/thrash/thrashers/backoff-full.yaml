@@ -1,0 +1,18 @@
+# backoff.yaml, with the cluster full for a moment more often: writes held
+# by the client for a full cluster meet PG backoffs being lifted
+overrides:
+  ceph:
+    conf:
+      osd:
+        osd backoff on peering: true
+        osd backoff on degraded: true
+    log-ignorelist:
+    - wrongly marked me down
+    - objects unfound and apparently lost
+tasks:
+- thrashosds:
+    timeout: 1200
+    chance_pgnum_grow: 1
+    chance_pgnum_shrink: 1
+    chance_pgpnum_fix: 1
+    chance_thrash_cluster_full: 1

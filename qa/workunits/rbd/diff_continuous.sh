@@ -32,6 +32,9 @@ function check_object_map() {
 
 # RBD_DEVICE_TYPE is intended to be set from yaml, default to krbd
 readonly DEVICE_TYPE="${RBD_DEVICE_TYPE:-krbd}"
+# RBD_DIFF_TIME_LIMIT can be set from yaml: once the workunit has run this
+# many seconds, stop validating snapshots (after at least 30); 0 = no limit
+readonly TIME_LIMIT="${RBD_DIFF_TIME_LIMIT:-0}"
 
 BASE_UUID="$(uuidgen)"
 readonly BASE_UUID
@@ -46,7 +49,10 @@ rbd create -s "${SIZE}" --stripe-unit 64K --stripe-count 8 \
 rbd create -s "${SIZE}" --object-size 512K "${DST}"
 
 dev="$(sudo rbd device map -t "${DEVICE_TYPE}" "${SRC}")"
-sudo mkfs.ext4 "${dev}"
+# zero the inode tables here, before the first snapshot: ext4's lazy
+# init would zero them after mount with write-zeroes requests that hit
+# http://tracker.ceph.com/issues/37876 (see below)
+sudo mkfs.ext4 -E lazy_itable_init=0 "${dev}"
 mkdir "${MOUNT}"
 sudo mount "${dev}" "${MOUNT}"
 sudo chown "$(whoami)" "${MOUNT}"
@@ -86,6 +92,10 @@ fi
 
 # validate
 for ((i = 1; i <= snap_num; i++)); do
+    if ((TIME_LIMIT > 0 && SECONDS >= TIME_LIMIT && i > 30)); then
+        echo "Time limit reached: validated $((i - 1)) of ${snap_num} incrementals"
+        break
+    fi
     rbd import-diff "${BASE_UUID}@snap${i}.diff" "${DST}"
     src_sum="$(rbd export "${SRC}@snap${i}" - | md5sum | awk '{print $1}')"
     dst_sum="$(rbd export "${DST}@snap${i}" - | md5sum | awk '{print $1}')"
