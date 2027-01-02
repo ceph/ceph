@@ -116,7 +116,6 @@ std::ostream& operator<<(std::ostream& out, const cls_user_account_resource& r)
 
 TEST_P(TestClsAccount, add)
 {
-  SKIP_IF_OMAP_NOT_SUPPORTED();
   const std::string oid = __PRETTY_FUNCTION__;
   const auto u1 = cls_user_account_resource{.name = "user1"};
   const auto u2 = cls_user_account_resource{.name = "user2"};
@@ -132,7 +131,6 @@ TEST_P(TestClsAccount, add)
 
 TEST_P(TestClsAccount, get)
 {
-  SKIP_IF_OMAP_NOT_SUPPORTED();
   const std::string oid = __PRETTY_FUNCTION__;
   const auto u1 = cls_user_account_resource{.name = "user1", .path = "A"};
   const auto u2 = cls_user_account_resource{.name = "USER1"};
@@ -147,7 +145,6 @@ TEST_P(TestClsAccount, get)
 
 TEST_P(TestClsAccount, rm)
 {
-  SKIP_IF_OMAP_NOT_SUPPORTED();
   const std::string oid = __PRETTY_FUNCTION__;
   const auto u1 = cls_user_account_resource{.name = "user1"};
   const auto u2 = cls_user_account_resource{.name = "USER1"};
@@ -161,7 +158,6 @@ TEST_P(TestClsAccount, rm)
 
 TEST_P(TestClsAccount, list)
 {
-  SKIP_IF_OMAP_NOT_SUPPORTED();
   const std::string oid = __PRETTY_FUNCTION__;
   const auto u1 = cls_user_account_resource{.name = "user1", .path = ""};
   const auto u2 = cls_user_account_resource{.name = "User2", .path = "A"};

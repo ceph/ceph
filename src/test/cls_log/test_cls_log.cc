@@ -134,7 +134,6 @@ static int log_list(librados::IoCtx& ioctx, const std::string& oid,
 
 TEST_P(TestClsLog, test_log_add_same_time)
 {
-  SKIP_IF_OMAP_NOT_SUPPORTED();
   /* add chains */
   string oid = "obj";
 
@@ -196,7 +195,6 @@ TEST_P(TestClsLog, test_log_add_same_time)
 
 TEST_P(TestClsLog, test_log_add_different_time)
 {
-  SKIP_IF_OMAP_NOT_SUPPORTED();
   /* add chains */
   string oid = "obj";
 
@@ -282,7 +280,6 @@ int do_log_trim(librados::IoCtx& ioctx, const std::string& oid,
 
 TEST_P(TestClsLog, trim_by_time)
 {
-  SKIP_IF_OMAP_NOT_SUPPORTED();
   /* add chains */
   string oid = "obj";
 
@@ -318,7 +315,6 @@ TEST_P(TestClsLog, trim_by_time)
 
 TEST_P(TestClsLog, trim_by_marker)
 {
-  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid = "obj";
   ASSERT_EQ(0, ioctx.create(oid, true));
 
