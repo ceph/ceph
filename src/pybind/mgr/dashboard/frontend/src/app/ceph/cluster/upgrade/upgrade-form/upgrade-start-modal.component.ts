@@ -1,4 +1,4 @@
-import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
+import { ChangeDetectionStrategy, Component, Inject, OnInit, Optional } from '@angular/core';
 import { FormControl, Validators } from '@angular/forms';
 import { Observable } from 'rxjs';
 import { BaseModal } from 'carbon-components-angular';
@@ -26,7 +26,6 @@ export class UpgradeStartModalComponent extends BaseModal implements OnInit {
   upgradeInfo$: Observable<UpgradeInfoInterface>;
   upgradeForm: CdFormGroup;
   icons = Icons;
-  versions: string[];
 
   showImageField = false;
 
@@ -34,7 +33,10 @@ export class UpgradeStartModalComponent extends BaseModal implements OnInit {
     public actionLabels: ActionLabelsI18n,
     private authStorageService: AuthStorageService,
     private upgradeService: UpgradeService,
-    private notificationService: NotificationService
+    private notificationService: NotificationService,
+    @Optional() @Inject('versions') public versions: string[],
+    @Optional() @Inject('healthStatus') public healthStatus: string,
+    @Optional() @Inject('selectedVersion') public selectedVersion: string
   ) {
     super();
     this.permission = this.authStorageService.getPermissions().configOpt;
@@ -46,6 +48,15 @@ export class UpgradeStartModalComponent extends BaseModal implements OnInit {
       useImage: new FormControl(false),
       customImageName: new FormControl(null)
     });
+    if (this.isClusterUnhealthy()) {
+      this.upgradeForm.addControl(
+        'acknowledgeHealth',
+        new FormControl(false, [Validators.requiredTrue])
+      );
+    }
+    if (this.selectedVersion && this.versions?.includes(this.selectedVersion)) {
+      this.upgradeForm.get('availableVersions').setValue(this.selectedVersion);
+    }
     if (this.versions === undefined) {
       const availableVersionsControl = this.upgradeForm.get('availableVersions');
       availableVersionsControl.clearValidators();
@@ -53,6 +64,10 @@ export class UpgradeStartModalComponent extends BaseModal implements OnInit {
       customImageNameControl.setValidators(Validators.required);
       customImageNameControl.updateValueAndValidity();
     }
+  }
+
+  isClusterUnhealthy(): boolean {
+    return !!this.healthStatus && this.healthStatus !== 'HEALTH_OK';
   }
 
   startUpgrade() {
