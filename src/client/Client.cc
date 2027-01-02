@@ -3995,19 +3995,29 @@ void Client::delay_put_inodes(bool wakeup)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
 
-  std::map<Inode*,int> release;
-  {
-    std::scoped_lock dl(delay_i_lock);
-    release.swap(delay_i_release);
+  /*
+   * Deleting an inode can queue further ones: a snapdir inode, for example,
+   * holds a reference on the inode of its directory.  Go on until the queue
+   * is empty, or those would stay until the next tick, and _unmount() with
+   * them.
+   */
+  bool released = false;
+  while (true) {
+    std::map<Inode*,int> release;
+    {
+      std::scoped_lock dl(delay_i_lock);
+      release.swap(delay_i_release);
+    }
+
+    if (release.empty())
+      break;
+
+    for (auto &[in, cnt] : release)
+      _put_inode(in, cnt);
+    released = true;
   }
 
-  if (release.empty())
-    return;
-
-  for (auto &[in, cnt] : release)
-    _put_inode(in, cnt);
-
-  if (wakeup)
+  if (released && wakeup)
     mount_cond.notify_all();
 }
 
@@ -7657,6 +7667,18 @@ void Client::_unmount(bool abort)
     }
   } else {
     flush_caps_sync();
+
+    /*
+     * flush_caps_sync() asks the MDS to flush its journal only along with
+     * the last dirty inode.  Caps that are already being flushed, e.g. since
+     * the unclosed files were released above, are not on the dirty list any
+     * more, and their flushes came after the flush_mdlog_sync() at the start.
+     * Without another one the acks wait for the next tick of the MDS.
+     */
+    for (auto &p : mds_sessions) {
+      if (!p.second->flushing_caps_tids.empty())
+        flush_mdlog(p.second.get());
+    }
     wait_sync_caps(last_flush_tid);
   }
 
@@ -7665,15 +7687,31 @@ void Client::_unmount(bool abort)
 
   delay_put_inodes();
 
-  while (lru.lru_get_size() > 0 ||
-         !inode_map.empty()) {
+  /*
+   * The last refs may be dropped by other threads, e.g. when the data is
+   * written back or by a message handler.  That only queues the inode, maybe
+   * without client_lock and so without a way to wake us up reliably: look at
+   * the queue every now and then instead of leaving it to the next tick.
+   */
+  auto last_report = ceph::coarse_mono_clock::now();
+  if (lru.lru_get_size() > 0 || !inode_map.empty()) {
     ldout(cct, 2) << "cache still has " << lru.lru_get_size()
             << "+" << inode_map.size() << " items"
 	    << ", waiting (for caps to release?)"
             << dendl;
+  }
+  while (lru.lru_get_size() > 0 ||
+         !inode_map.empty()) {
+    mount_cond.wait_for(lock, std::chrono::milliseconds(10));
+    delay_put_inodes();
 
-    if (auto r = mount_cond.wait_for(lock, ceph::make_timespan(5));
-	r == std::cv_status::timeout) {
+    if (auto now = ceph::coarse_mono_clock::now();
+	now - last_report >= std::chrono::seconds(5)) {
+      last_report = now;
+      ldout(cct, 2) << "cache still has " << lru.lru_get_size()
+              << "+" << inode_map.size() << " items"
+              << ", waiting (for caps to release?)"
+              << dendl;
       dump_cache(NULL);
     }
   }
