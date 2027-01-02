@@ -114,6 +114,9 @@ namespace rgw { namespace cksum {
     static constexpr uint16_t FLAG_COMPOSITE =      0x0002;
     static constexpr uint16_t FLAG_FULL_OBJECT =    0x0004;
     static constexpr uint16_t FLAG_COMBINED =       0x0008;
+    /* the checksum type was chosen by RGW (rgw_default_checksum_algorithm),
+     * not requested by the client; set on multipart uploads */
+    static constexpr uint16_t FLAG_SERVER_DEFAULT = 0x0010;
 
     static constexpr uint16_t COMPOSITE_MASK =
       (FLAG_COMBINED|FLAG_COMPOSITE);
@@ -131,11 +134,11 @@ namespace rgw { namespace cksum {
     };
 
     Cksum(Type _type = Type::none)
-      : type(_type), flags(FLAG_V2)
+      : type(_type), digest{}, flags(FLAG_V2)
     {}
 
     Cksum(Type _type, const char* _data, CtorStyle style)
-      : type(_type), flags(FLAG_V2)
+      : type(_type), digest{}, flags(FLAG_V2)
     {
       const auto& ckd = checksums[uint16_t(type)];
       switch (style) {
@@ -422,5 +425,30 @@ namespace rgw { namespace cksum {
       return ChecksumTypeResult(Cksum::FLAG_CKSUM_NONE, "FULL_OBJECT");
     }
   } /* get_part_checksum_type */
+
+  static inline bool is_crc(Type type) {
+    return (Cksum::checksums[uint16_t(type)].flags & FLAG_CRC) != 0;
+  }
+
+  static inline bool equal_digest(const Cksum& a, const Cksum& b) {
+    return a.type == b.type && a.raw() == b.raw();
+  }
+
+  static inline bool is_full_object_cksum(const Cksum& cksum, bool is_multipart) {
+    if (cksum.type == Type::none) {
+      return false;
+    }
+    return std::get<0>(get_checksum_type(cksum, is_multipart)) !=
+           Cksum::FLAG_COMPOSITE;
+  }
+
+  /* true when `cksum` already stores a full-object checksum of `sys_type`,
+   * so a separate RGW_ATTR_SYS_CKSUM attribute would be redundant */
+  static inline bool cksum_satisfies_sys(const Cksum& cksum, Type sys_type,
+                                         bool is_multipart) {
+    return sys_type != Type::none &&
+           cksum.type == sys_type &&
+           is_full_object_cksum(cksum, is_multipart);
+  }
 
 }} /* namespace */

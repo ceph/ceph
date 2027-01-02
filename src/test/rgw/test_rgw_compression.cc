@@ -185,3 +185,385 @@ TEST(Compress, BillionZeros)
 
   ASSERT_EQ(d_sink.get_sink().length() , size*1000);
 }
+
+namespace {
+
+class TestSysCksumDPF : public RGWRecompressDPF {
+  std::string dest_comp;
+  rgw::cksum::Type cksum_type;
+  rgw::cksum::Type sys_cksum_type;
+  std::optional<rgw::cksum::Cksum> verify_sys;
+  bool promote_sys;
+  std::optional<rgw::cksum::Cksum> carry_sys;
+  bool erase_sys;
+  bool src_mp;
+
+protected:
+  int get_decrypt_crypt(const DoutPrefixProvider*, optional_yield,
+                        const rgw::sal::Attrs&,
+                        std::unique_ptr<BlockCrypt>*) override {
+    return 0;
+  }
+  int get_encrypt_crypt(const DoutPrefixProvider*, optional_yield,
+                        rgw::sal::Attrs&,
+                        std::unique_ptr<BlockCrypt>*) override {
+    return 0;
+  }
+  const std::string& get_dest_compression() override { return dest_comp; }
+  bool supports_compress_encrypted() override { return false; }
+  void mark_compressed() override {}
+
+  rgw::cksum::Type get_cksum_type() const override { return cksum_type; }
+  rgw::cksum::Type get_sys_cksum_type() const override { return sys_cksum_type; }
+  const std::optional<rgw::cksum::Cksum>& get_verify_sys_cksum() const override {
+    return verify_sys;
+  }
+  bool should_promote_sys_cksum() const override { return promote_sys; }
+  const std::optional<rgw::cksum::Cksum>& get_carry_sys_cksum() const override {
+    return carry_sys;
+  }
+  bool should_erase_sys_cksum() const override { return erase_sys; }
+  bool is_src_multipart() const override { return src_mp; }
+
+public:
+  TestSysCksumDPF(uint64_t& obj_size,
+                  const rgw::sal::Attrs& src_attrs,
+                  std::string dest_comp_,
+                  rgw::cksum::Type cksum_type_,
+                  rgw::cksum::Type sys_cksum_type_,
+                  std::optional<rgw::cksum::Cksum> verify_sys_,
+                  bool promote_sys_,
+                  std::optional<rgw::cksum::Cksum> carry_sys_,
+                  bool erase_sys_,
+                  bool src_mp_)
+    : RGWRecompressDPF(g_ceph_context, obj_size, src_attrs),
+      dest_comp(std::move(dest_comp_)),
+      cksum_type(cksum_type_),
+      sys_cksum_type(sys_cksum_type_),
+      verify_sys(std::move(verify_sys_)),
+      promote_sys(promote_sys_),
+      carry_sys(std::move(carry_sys_)),
+      erase_sys(erase_sys_),
+      src_mp(src_mp_)
+  {}
+};
+
+rgw::cksum::Cksum compute_cksum(rgw::cksum::Type t, std::string_view data,
+                                uint16_t flags = rgw::cksum::Cksum::FLAG_V2 |
+                                                 rgw::cksum::Cksum::FLAG_FULL_OBJECT) {
+  auto dv = rgw::cksum::digest_factory(t);
+  auto* d = rgw::cksum::get_digest(dv);
+  d->Update(reinterpret_cast<const unsigned char*>(data.data()), data.size());
+  auto ck = rgw::cksum::finalize_digest(d, t);
+  ck.flags = flags;
+  return ck;
+}
+
+bufferlist encode_cksum(const rgw::cksum::Cksum& ck) {
+  bufferlist bl;
+  ck.encode(bl);
+  return bl;
+}
+
+} // namespace
+
+TEST(SysCksumDPF, VerifyRewriteSuccessAndCorruption)
+{
+  const std::string payload(4096, 'A');
+  const auto expected_crc64 = compute_cksum(rgw::cksum::Type::crc64nvme, payload);
+  const auto expected_sha256 = compute_cksum(rgw::cksum::Type::sha256, payload);
+
+  rgw::sal::Attrs src_attrs;
+  src_attrs[RGW_ATTR_CKSUM] = encode_cksum(expected_sha256);
+  src_attrs[RGW_ATTR_SYS_CKSUM] = encode_cksum(expected_crc64);
+
+  // Rewrite copy with intact data verifies sys_cksum and succeeds
+  {
+    uint64_t sz = payload.size();
+    rgw::sal::Attrs dst_attrs = src_attrs;
+    TestSysCksumDPF dpf(sz, src_attrs, "none",
+                        rgw::cksum::Type::none, rgw::cksum::Type::none,
+                        expected_crc64, false, expected_crc64, false, false);
+    ut_put_sink sink;
+    ASSERT_EQ(0, dpf.set_writer(&sink, dst_attrs, nullptr, null_yield));
+    bufferlist in;
+    in.append(payload);
+    ASSERT_GE(dpf.get_filter()->handle_data(in, 0, in.length()), 0);
+    ASSERT_EQ(0, dpf.get_filter()->flush());
+    ASSERT_EQ(0, dpf.finalize_attrs(dst_attrs));
+    ASSERT_TRUE(dpf.was_rewritten());
+
+    auto got_ck = rgw::putobj::decode_attr_cksum(dst_attrs, RGW_ATTR_CKSUM);
+    auto got_sys = rgw::putobj::decode_attr_cksum(dst_attrs, RGW_ATTR_SYS_CKSUM);
+    ASSERT_TRUE(got_ck && rgw::cksum::equal_digest(*got_ck, expected_sha256));
+    ASSERT_TRUE(got_sys && rgw::cksum::equal_digest(*got_sys, expected_crc64));
+  }
+
+  // Rewrite copy with 1-bit corruption fails finalize_attrs with -EIO
+  {
+    std::string corrupt = payload;
+    corrupt[1024] ^= 0x01;
+    uint64_t sz = corrupt.size();
+    rgw::sal::Attrs dst_attrs = src_attrs;
+    TestSysCksumDPF dpf(sz, src_attrs, "none",
+                        rgw::cksum::Type::none, rgw::cksum::Type::none,
+                        expected_crc64, false, expected_crc64, false, false);
+    ut_put_sink sink;
+    ASSERT_EQ(0, dpf.set_writer(&sink, dst_attrs, nullptr, null_yield));
+    bufferlist in;
+    in.append(corrupt);
+    ASSERT_GE(dpf.get_filter()->handle_data(in, 0, in.length()), 0);
+    ASSERT_EQ(0, dpf.get_filter()->flush());
+    ASSERT_EQ(-EIO, dpf.finalize_attrs(dst_attrs));
+  }
+}
+
+TEST(SysCksumDPF, PromoteWithoutReadAndCarryOnAlgorithmChange)
+{
+  const std::string payload(2048, 'B');
+  const auto expected_crc32c = compute_cksum(rgw::cksum::Type::crc32c, payload);
+  const auto expected_sha256 = compute_cksum(rgw::cksum::Type::sha256, payload);
+
+  // Promote sys_cksum -> RGW_ATTR_CKSUM with zero read
+  {
+    rgw::sal::Attrs src_attrs;
+    src_attrs[RGW_ATTR_CKSUM] = encode_cksum(expected_sha256);
+    src_attrs[RGW_ATTR_SYS_CKSUM] = encode_cksum(expected_crc32c);
+    rgw::sal::Attrs dst_attrs = src_attrs;
+    uint64_t sz = payload.size();
+
+    TestSysCksumDPF dpf(sz, src_attrs, "none",
+                        rgw::cksum::Type::none, rgw::cksum::Type::none,
+                        expected_crc32c, /*promote=*/true, std::nullopt,
+                        /*erase_sys=*/true, false);
+    ASSERT_FALSE(dpf.need_read_data());
+    ASSERT_EQ(0, dpf.finalize_attrs(dst_attrs));
+    ASSERT_FALSE(dpf.was_rewritten());
+
+    auto got_ck = rgw::putobj::decode_attr_cksum(dst_attrs, RGW_ATTR_CKSUM);
+    ASSERT_TRUE(got_ck && rgw::cksum::equal_digest(*got_ck, expected_crc32c));
+    ASSERT_EQ(0u, dst_attrs.count(RGW_ATTR_SYS_CKSUM));
+  }
+
+  // Change CRC32C -> SHA256 on shared-tail reader: compute SHA256, carry CRC32C into sys_cksum
+  {
+    rgw::sal::Attrs src_attrs;
+    src_attrs[RGW_ATTR_CKSUM] = encode_cksum(expected_crc32c);
+    rgw::sal::Attrs dst_attrs = src_attrs;
+    uint64_t sz = payload.size();
+
+    TestSysCksumDPF dpf(sz, src_attrs, "none",
+                        rgw::cksum::Type::sha256, rgw::cksum::Type::none,
+                        expected_crc32c, false, expected_crc32c, false, false);
+    ASSERT_TRUE(dpf.need_read_data());
+    ASSERT_EQ(0, dpf.set_reader(nullptr, null_yield));
+    bufferlist in;
+    in.append(payload);
+    ASSERT_GE(dpf.get_filter()->handle_data(in, 0, in.length()), 0);
+    ASSERT_EQ(0, dpf.get_filter()->flush());
+    ASSERT_EQ(0, dpf.finalize_attrs(dst_attrs));
+
+    auto got_ck = rgw::putobj::decode_attr_cksum(dst_attrs, RGW_ATTR_CKSUM);
+    auto got_sys = rgw::putobj::decode_attr_cksum(dst_attrs, RGW_ATTR_SYS_CKSUM);
+    ASSERT_TRUE(got_ck && rgw::cksum::equal_digest(*got_ck, expected_sha256));
+    ASSERT_TRUE(got_sys && rgw::cksum::equal_digest(*got_sys, expected_crc32c));
+  }
+}
+
+TEST(SysCksumDPF, CompositeMultipartUpgradeOnRewrite)
+{
+  const std::string payload(2048, 'C');
+  const auto full_sha256 = compute_cksum(rgw::cksum::Type::sha256, payload);
+  const auto full_crc64 = compute_cksum(rgw::cksum::Type::crc64nvme, payload);
+  // Fake a composite SHA256 (different digest bytes + COMPOSITE_MASK)
+  auto comp_sha256 = compute_cksum(rgw::cksum::Type::sha256, "composite-input",
+                                   rgw::cksum::Cksum::FLAG_V2 |
+                                   rgw::cksum::Cksum::COMPOSITE_MASK);
+
+  rgw::sal::Attrs src_attrs;
+  src_attrs[RGW_ATTR_CKSUM] = encode_cksum(comp_sha256);
+  src_attrs[RGW_ATTR_SYS_CKSUM] = encode_cksum(full_crc64);
+  rgw::sal::Attrs dst_attrs = src_attrs;
+  uint64_t sz = payload.size();
+
+  TestSysCksumDPF dpf(sz, src_attrs, "none",
+                      rgw::cksum::Type::none, rgw::cksum::Type::none,
+                      full_crc64, false, full_crc64, false, /*src_mp=*/true);
+  ut_put_sink sink;
+  ASSERT_EQ(0, dpf.set_writer(&sink, dst_attrs, nullptr, null_yield));
+  bufferlist in;
+  in.append(payload);
+  ASSERT_GE(dpf.get_filter()->handle_data(in, 0, in.length()), 0);
+  ASSERT_EQ(0, dpf.get_filter()->flush());
+  ASSERT_EQ(0, dpf.finalize_attrs(dst_attrs));
+
+  // Destination was flattened by rewrite, so SHA256 is upgraded to FULL_OBJECT
+  auto got_ck = rgw::putobj::decode_attr_cksum(dst_attrs, RGW_ATTR_CKSUM);
+  auto got_sys = rgw::putobj::decode_attr_cksum(dst_attrs, RGW_ATTR_SYS_CKSUM);
+  ASSERT_TRUE(got_ck && rgw::cksum::equal_digest(*got_ck, full_sha256));
+  ASSERT_TRUE(rgw::cksum::is_full_object_cksum(*got_ck, false));
+  ASSERT_TRUE(got_sys && rgw::cksum::equal_digest(*got_sys, full_crc64));
+}
+
+TEST(SysCksumDPF, StaleAndDuplicateSysCksumClearedOnCompositeUpgrade)
+{
+  const std::string payload(2048, 'D');
+  const auto full_crc32c = compute_cksum(rgw::cksum::Type::crc32c, payload);
+  const auto full_crc64 = compute_cksum(rgw::cksum::Type::crc64nvme, payload);
+  auto comp_crc32c = compute_cksum(rgw::cksum::Type::crc32c, "composite-input",
+                                   rgw::cksum::Cksum::FLAG_V2 |
+                                   rgw::cksum::Cksum::COMPOSITE_MASK);
+
+  // Case 1: config switched crc64nvme -> crc32c; rewrite upgrades COMPOSITE CRC32C
+  // to FULL_OBJECT CRC32C and must drop stale CRC64NVME RGW_ATTR_SYS_CKSUM
+  {
+    rgw::sal::Attrs src_attrs;
+    src_attrs[RGW_ATTR_CKSUM] = encode_cksum(comp_crc32c);
+    src_attrs[RGW_ATTR_SYS_CKSUM] = encode_cksum(full_crc64);
+    rgw::sal::Attrs dst_attrs = src_attrs;
+    uint64_t sz = payload.size();
+
+    TestSysCksumDPF dpf(sz, src_attrs, "none",
+                        rgw::cksum::Type::none, rgw::cksum::Type::crc32c,
+                        full_crc64, false, std::nullopt, false, /*src_mp=*/true);
+    ut_put_sink sink;
+    ASSERT_EQ(0, dpf.set_writer(&sink, dst_attrs, nullptr, null_yield));
+    bufferlist in;
+    in.append(payload);
+    ASSERT_GE(dpf.get_filter()->handle_data(in, 0, in.length()), 0);
+    ASSERT_EQ(0, dpf.get_filter()->flush());
+    ASSERT_EQ(0, dpf.finalize_attrs(dst_attrs));
+
+    auto got_ck = rgw::putobj::decode_attr_cksum(dst_attrs, RGW_ATTR_CKSUM);
+    ASSERT_TRUE(got_ck && rgw::cksum::equal_digest(*got_ck, full_crc32c));
+    ASSERT_EQ(0u, dst_attrs.count(RGW_ATTR_SYS_CKSUM));
+  }
+
+  // Case 2: default = none; rewrite upgrades COMPOSITE CRC32C to FULL_OBJECT CRC32C
+  // and must drop duplicate CRC32C RGW_ATTR_SYS_CKSUM
+  {
+    rgw::sal::Attrs src_attrs;
+    src_attrs[RGW_ATTR_CKSUM] = encode_cksum(comp_crc32c);
+    src_attrs[RGW_ATTR_SYS_CKSUM] = encode_cksum(full_crc32c);
+    rgw::sal::Attrs dst_attrs = src_attrs;
+    uint64_t sz = payload.size();
+
+    TestSysCksumDPF dpf(sz, src_attrs, "none",
+                        rgw::cksum::Type::none, rgw::cksum::Type::none,
+                        full_crc32c, false, std::nullopt, false, /*src_mp=*/true);
+    ut_put_sink sink;
+    ASSERT_EQ(0, dpf.set_writer(&sink, dst_attrs, nullptr, null_yield));
+    bufferlist in;
+    in.append(payload);
+    ASSERT_GE(dpf.get_filter()->handle_data(in, 0, in.length()), 0);
+    ASSERT_EQ(0, dpf.get_filter()->flush());
+    ASSERT_EQ(0, dpf.finalize_attrs(dst_attrs));
+
+    auto got_ck = rgw::putobj::decode_attr_cksum(dst_attrs, RGW_ATTR_CKSUM);
+    ASSERT_TRUE(got_ck && rgw::cksum::equal_digest(*got_ck, full_crc32c));
+    ASSERT_EQ(0u, dst_attrs.count(RGW_ATTR_SYS_CKSUM));
+  }
+}
+
+TEST(SysCksumDPF, CompressedRewriteVerifySuccessAndCorruption)
+{
+  CompressorRef plugin = Compressor::create(g_ceph_context, Compressor::COMP_ALG_ZLIB);
+  ASSERT_NE(plugin.get(), nullptr);
+
+  const std::string payload(8192, 'Z');
+  const auto expected_crc64 = compute_cksum(rgw::cksum::Type::crc64nvme, payload);
+
+  ut_put_sink c_sink;
+  RGWPutObj_Compress compressor(g_ceph_context, plugin, &c_sink);
+  bufferlist raw_bl;
+  raw_bl.append(payload);
+  ASSERT_EQ(0, compressor.process(std::move(raw_bl), 0));
+  ASSERT_EQ(0, compressor.process({}, payload.size()));
+  ASSERT_TRUE(compressor.is_compressed());
+
+  RGWCompressionInfo cs_info;
+  cs_info.compression_type = plugin->get_type_name();
+  cs_info.orig_size = payload.size();
+  cs_info.compressor_message = compressor.get_compressor_message();
+  cs_info.blocks = std::move(compressor.get_compression_blocks());
+  bufferlist cs_bl;
+  encode(cs_info, cs_bl);
+
+  rgw::sal::Attrs src_attrs;
+  src_attrs[RGW_ATTR_COMPRESSION] = cs_bl;
+  src_attrs[RGW_ATTR_CKSUM] = encode_cksum(expected_crc64);
+
+  // Intact compressed data passes plaintext sys_cksum verification
+  {
+    uint64_t sz = c_sink.get_sink().length();
+    rgw::sal::Attrs dst_attrs = src_attrs;
+    TestSysCksumDPF dpf(sz, src_attrs, "zlib",
+                        rgw::cksum::Type::none, rgw::cksum::Type::none,
+                        expected_crc64, false, std::nullopt, true, false);
+    ut_put_sink out_sink;
+    ASSERT_EQ(0, dpf.set_writer(&out_sink, dst_attrs, nullptr, null_yield));
+    bufferlist comp_in = c_sink.get_sink();
+    ASSERT_GE(dpf.get_filter()->handle_data(comp_in, 0, comp_in.length()), 0);
+    ASSERT_EQ(0, dpf.get_filter()->flush());
+    ASSERT_EQ(0, dpf.finalize_attrs(dst_attrs));
+    ASSERT_EQ(1u, dst_attrs.count(RGW_ATTR_COMPRESSION));
+    ASSERT_EQ(0u, dst_attrs.count(RGW_ATTR_SYS_CKSUM));
+  }
+
+  // Wrong expected sys_cksum fails compressed rewrite with -EIO
+  {
+    const auto wrong_crc64 = compute_cksum(rgw::cksum::Type::crc64nvme, "different");
+    uint64_t sz = c_sink.get_sink().length();
+    rgw::sal::Attrs dst_attrs = src_attrs;
+    TestSysCksumDPF dpf(sz, src_attrs, "zlib",
+                        rgw::cksum::Type::none, rgw::cksum::Type::none,
+                        wrong_crc64, false, std::nullopt, true, false);
+    ut_put_sink out_sink;
+    ASSERT_EQ(0, dpf.set_writer(&out_sink, dst_attrs, nullptr, null_yield));
+    bufferlist comp_in = c_sink.get_sink();
+    ASSERT_GE(dpf.get_filter()->handle_data(comp_in, 0, comp_in.length()), 0);
+    ASSERT_EQ(0, dpf.get_filter()->flush());
+    ASSERT_EQ(-EIO, dpf.finalize_attrs(dst_attrs));
+  }
+}
+
+TEST(SysCksumDPF, EmptyObjectWriterAndReader)
+{
+  const auto empty_crc64 = compute_cksum(rgw::cksum::Type::crc64nvme, "");
+  const auto empty_sha256 = compute_cksum(rgw::cksum::Type::sha256, "");
+
+  // set_writer on 0-byte object
+  {
+    rgw::sal::Attrs src_attrs;
+    rgw::sal::Attrs dst_attrs;
+    uint64_t sz = 0;
+    TestSysCksumDPF dpf(sz, src_attrs, "none",
+                        rgw::cksum::Type::sha256, rgw::cksum::Type::crc64nvme,
+                        std::nullopt, false, std::nullopt, false, false);
+    ut_put_sink sink;
+    ASSERT_EQ(0, dpf.set_writer(&sink, dst_attrs, nullptr, null_yield));
+    ASSERT_EQ(0, dpf.get_filter()->flush());
+    ASSERT_EQ(0, dpf.finalize_attrs(dst_attrs));
+    auto got_ck = rgw::putobj::decode_attr_cksum(dst_attrs, RGW_ATTR_CKSUM);
+    auto got_sys = rgw::putobj::decode_attr_cksum(dst_attrs, RGW_ATTR_SYS_CKSUM);
+    ASSERT_TRUE(got_ck && rgw::cksum::equal_digest(*got_ck, empty_sha256));
+    ASSERT_TRUE(got_sys && rgw::cksum::equal_digest(*got_sys, empty_crc64));
+  }
+
+  // set_reader on 0-byte object
+  {
+    rgw::sal::Attrs src_attrs;
+    rgw::sal::Attrs dst_attrs;
+    uint64_t sz = 0;
+    TestSysCksumDPF dpf(sz, src_attrs, "none",
+                        rgw::cksum::Type::sha256, rgw::cksum::Type::crc64nvme,
+                        std::nullopt, false, std::nullopt, false, false);
+    ASSERT_EQ(0, dpf.set_reader(nullptr, null_yield));
+    ASSERT_EQ(0, dpf.get_filter()->flush());
+    ASSERT_EQ(0, dpf.finalize_attrs(dst_attrs));
+    auto got_ck = rgw::putobj::decode_attr_cksum(dst_attrs, RGW_ATTR_CKSUM);
+    auto got_sys = rgw::putobj::decode_attr_cksum(dst_attrs, RGW_ATTR_SYS_CKSUM);
+    ASSERT_TRUE(got_ck && rgw::cksum::equal_digest(*got_ck, empty_sha256));
+    ASSERT_TRUE(got_sys && rgw::cksum::equal_digest(*got_sys, empty_crc64));
+  }
+}
