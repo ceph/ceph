@@ -3,7 +3,9 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
+import rados
 
+from ceph.deployment.hostspec import SpecValidationError
 from ceph.deployment.service_spec import (
     PlacementSpec,
     ServiceSpec,
@@ -19,7 +21,7 @@ from ceph.deployment.service_spec import (
 from ceph.utils import datetime_to_str, datetime_now
 from cephadm import CephadmOrchestrator
 from cephadm.inventory import HOST_CACHE_PREFIX, SPEC_STORE_PREFIX
-from cephadm.migrations import LAST_MIGRATION
+from cephadm.migrations import LAST_MIGRATION, Migrations
 from cephadm.tests.fixtures import _run_cephadm, wait, with_host, receive_agent_metadata_all_hosts
 from cephadm.serve import CephadmServe
 from orchestrator import DaemonDescription, OrchestratorError
@@ -1058,3 +1060,720 @@ def test_migrate_jaeger_stops_daemons_missing_from_host_cache(cephadm_module: Ce
         assert sorted(rec.cmds) == sorted(
             ('host1', action, unit)
             for unit in _legacy_units('host1') for action in ('stop', 'disable'))
+
+
+@mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
+def test_migrate_jaeger_ignores_unparseable_spec(cephadm_module: CephadmOrchestrator):
+    """A spec store entry that is not valid JSON is skipped, not a failure."""
+    with with_host(cephadm_module, 'host1'):
+        cephadm_module.set_store(SPEC_STORE_PREFIX + 'broken', 'not json')
+        _migrate_jaeger(cephadm_module)
+        assert cephadm_module.migration_current == LAST_MIGRATION
+        assert 'CEPHADM_MIGRATION_FAILURE' not in cephadm_module.health_checks
+
+
+# The tests below use a plain MagicMock as the mgr instead of a full
+# CephadmOrchestrator, so that every branch of Migrations can be reached
+# without building up real inventory, cache and spec store state.
+
+ALL_MIGRATION_STEPS = [f'migrate_{i}_{i + 1}' for i in range(LAST_MIGRATION)]
+
+
+def _migrations(migration_current=LAST_MIGRATION) -> Migrations:
+    mgr = mock.MagicMock()
+    # Migrations.__init__ already runs the startup migrations, so create it
+    # in the final state and only then move to the state a test wants.
+    mgr.migration_current = LAST_MIGRATION
+    mgr.get_store.return_value = None
+    m = Migrations(mgr)
+    mgr.reset_mock()
+    mgr.migration_current = migration_current
+    return m
+
+
+def _daemon(daemon_type: str, daemon_id: str, hostname: str = 'host1') -> DaemonDescription:
+    return DaemonDescription(daemon_type, daemon_id, hostname)
+
+
+class TestMigrationState:
+
+    @pytest.mark.parametrize('current, ongoing', [
+        (0, True),
+        (LAST_MIGRATION - 1, True),
+        (LAST_MIGRATION, False),
+    ])
+    def test_is_migration_ongoing(self, current, ongoing):
+        m = _migrations(current)
+        assert m.is_migration_ongoing() is ongoing
+
+    def test_is_migration_ongoing_resets_too_high_value(self):
+        m = _migrations()
+        m.mgr.migration_current = LAST_MIGRATION + 1
+        # an impossible value is set back to 0, so migrations must run again
+        assert m.is_migration_ongoing() is True
+        assert m.mgr.migration_current == 0
+
+    def test_verify_no_migration_raises_while_ongoing(self):
+        m = _migrations(3)
+        with pytest.raises(OrchestratorError, match='migration still ongoing'):
+            m.verify_no_migration()
+
+    def test_verify_no_migration_passes_when_done(self):
+        m = _migrations()
+        m.verify_no_migration()
+
+    def test_set_updates_option_and_attribute(self):
+        m = _migrations()
+        m.set(5)
+        m.mgr.set_module_option.assert_called_with('migration_current', 5)
+        assert m.mgr.migration_current == 5
+
+    def test_init_loads_queues_from_store(self):
+        mgr = mock.MagicMock()
+        mgr.migration_current = LAST_MIGRATION
+        stores = {
+            'nfs_migration_queue': json.dumps([['foo', 'pool', 'ns']]),
+            'rgw_migration_queue': json.dumps([{'spec': {}}]),
+        }
+        mgr.get_store.side_effect = stores.get
+        m = Migrations(mgr)
+        assert m.nfs_migration_queue == [['foo', 'pool', 'ns']]
+        assert m.rgw_migration_queue == [{'spec': {}}]
+
+
+class TestMigrateChain:
+
+    @staticmethod
+    def _patch_steps(m: Migrations, result=True):
+        patchers = {
+            name: mock.patch.object(m, name, return_value=result)
+            for name in ALL_MIGRATION_STEPS
+        }
+        return {name: p.start() for name, p in patchers.items()}, list(patchers.values())
+
+    @pytest.mark.parametrize('start, startup, expected_final', [
+        (0, False, LAST_MIGRATION),
+        # on startup, only the steps that do not need a running cluster are run
+        (0, True, 2),
+        (3, True, 8),
+        (9, True, 10),
+        (8, False, LAST_MIGRATION),
+        (LAST_MIGRATION, False, LAST_MIGRATION),
+    ])
+    def test_steps_run_in_order(self, start, startup, expected_final):
+        m = _migrations(start)
+        steps, patchers = self._patch_steps(m)
+        try:
+            m.migrate(startup)
+        finally:
+            for p in patchers:
+                p.stop()
+
+        assert m.mgr.migration_current == expected_final
+        for i, name in enumerate(ALL_MIGRATION_STEPS):
+            if start <= i < expected_final:
+                steps[name].assert_called_once_with()
+            else:
+                steps[name].assert_not_called()
+
+    @pytest.mark.parametrize('failing', range(LAST_MIGRATION))
+    def test_failed_step_stops_the_chain(self, failing):
+        m = _migrations(failing)
+        steps, patchers = self._patch_steps(m, result=False)
+        try:
+            m.migrate()
+        finally:
+            for p in patchers:
+                p.stop()
+
+        assert m.mgr.migration_current == failing
+        steps[ALL_MIGRATION_STEPS[failing]].assert_called_once_with()
+        for i, name in enumerate(ALL_MIGRATION_STEPS):
+            if i != failing:
+                steps[name].assert_not_called()
+
+
+class TestMigrate0To1:
+
+    @staticmethod
+    def _spec(service_type='mon', **placement) -> ServiceSpec:
+        return ServiceSpec(service_type, placement=PlacementSpec(**placement))
+
+    def test_nothing_interesting_is_shortcut(self):
+        m = _migrations()
+        unmanaged = ServiceSpec('mgr', unmanaged=True,
+                                placement=PlacementSpec(count=1, label='foo'))
+        no_placement = ServiceSpec('mon')
+        no_placement.placement = None
+        no_count = self._spec('node-exporter', label='foo')
+        no_selector = self._spec('crash', count=2)
+        m.mgr.spec_store.all_specs = {
+            'mgr': unmanaged,
+            'mon': no_placement,
+            'node-exporter': no_count,
+            'crash': no_selector,
+        }
+
+        assert m.migrate_0_1() is True
+        m.mgr.cache.daemon_cache_filled.assert_not_called()
+        m.mgr.spec_store.save.assert_not_called()
+
+    def test_incomplete_daemon_cache_delays_migration(self):
+        m = _migrations()
+        m.mgr.spec_store.all_specs = {'mon': self._spec(count=1, label='foo')}
+        m.mgr.cache.daemon_cache_filled.return_value = False
+
+        assert m.migrate_0_1() is False
+        m.mgr.spec_store.save.assert_not_called()
+
+    @mock.patch('cephadm.migrations.HostAssignment')
+    def test_scheduler_would_remove_daemons_converts_to_explicit(self, host_assignment):
+        m = _migrations()
+        spec = self._spec(
+            count=1,
+            hosts=[HostPlacementSpec('host1', '10.0.0.1', 'a')],
+        )
+        m.mgr.spec_store.all_specs = {'mon': spec}
+        m.mgr.cache.daemon_cache_filled.return_value = True
+        m.mgr.cache.get_daemons_by_service.return_value = [
+            _daemon('mon', 'a', 'host1'),
+            _daemon('mon', 'b', 'host2'),
+        ]
+        # the new scheduler would only keep one of the two existing daemons
+        host_assignment.return_value.place.return_value = ([mock.MagicMock()], [], [])
+
+        assert m.migrate_0_1() is True
+
+        m.mgr.spec_store.save.assert_called_once()
+        saved = m.mgr.spec_store.save.call_args.args[0]
+        assert saved.placement.count == 1
+        by_host = {h.hostname: h for h in saved.placement.hosts}
+        assert set(by_host) == {'host1', 'host2'}
+        # a host that was already in the placement keeps its network and name
+        assert by_host['host1'].network == '10.0.0.1'
+        assert by_host['host1'].name == 'a'
+        assert by_host['host2'].network == ''
+        assert by_host['host2'].name == ''
+
+    @mock.patch('cephadm.migrations.HostAssignment')
+    def test_scheduler_keeping_all_daemons_leaves_spec_alone(self, host_assignment):
+        m = _migrations()
+        m.mgr.spec_store.all_specs = {'mon': self._spec(count=2, label='foo')}
+        m.mgr.cache.daemon_cache_filled.return_value = True
+        m.mgr.cache.get_daemons_by_service.return_value = [_daemon('mon', 'a')]
+        host_assignment.return_value.place.return_value = ([mock.MagicMock()], [], [])
+
+        assert m.migrate_0_1() is True
+        m.mgr.spec_store.save.assert_not_called()
+
+
+class TestMigrate2To3:
+
+    def test_empty_queue_does_nothing(self):
+        m = _migrations()
+        with mock.patch('nfs.cluster.create_ganesha_pool') as create_pool, \
+                mock.patch.object(m, 'migrate_nfs_spec') as migrate_spec:
+            assert m.migrate_2_3() is True
+        create_pool.assert_not_called()
+        migrate_spec.assert_not_called()
+
+    def test_queue_is_migrated_and_cleared(self):
+        m = _migrations()
+        m.nfs_migration_queue = [
+            ['foo', 'legacy-pool', 'foo'],
+            ['bar', '.nfs', 'bar'],  # already in the new pool: nothing to do
+        ]
+        with mock.patch('nfs.cluster.create_ganesha_pool') as create_pool, \
+                mock.patch.object(m, 'migrate_nfs_spec') as migrate_spec:
+            assert m.migrate_2_3() is True
+
+        create_pool.assert_called_once_with(m.mgr)
+        migrate_spec.assert_called_once_with('foo', 'legacy-pool', 'foo')
+        assert m.nfs_migration_queue == []
+
+
+class TestMigrateNfsSpec:
+
+    EXPORT = (
+        'EXPORT {\n'
+        '    export_id = 1;\n'
+        '        user_id = "foo";\n'
+        '        secret_access_key = "secret";\n'
+        '        name = "RGW";\n'
+        '}\n'
+    )
+    FILTERED_EXPORT = (
+        'EXPORT {\n'
+        '    export_id = 1;\n'
+        '        name = "RGW";\n'
+        '}\n'
+    )
+
+    @staticmethod
+    def _obj(key: str, data: bytes = b''):
+        o = mock.MagicMock()
+        o.key = key
+        o.read.return_value = data
+        return o
+
+    def _setup(self, objects=None):
+        m = _migrations()
+        self.ioctx = mock.MagicMock()
+        self.ioctx.list_objects.return_value = iter(
+            objects if objects is not None else
+            [self._obj('export-1', self.EXPORT.encode()), self._obj('conf-foo', b'ignored')]
+        )
+        self.new_ioctx = mock.MagicMock()
+        m.mgr.rados.open_ioctx.side_effect = lambda pool: (
+            self.new_ioctx if pool == '.nfs' else self.ioctx)
+        m.mgr.mon_command.return_value = (0, '', '')
+        m.mgr.cache.get_daemons_by_service.return_value = [_daemon('nfs', 'foo.a')]
+        return m
+
+    def test_exports_are_imported_without_credentials(self):
+        m = self._setup()
+        m.migrate_nfs_spec('foo', 'legacy-pool', 'foo')
+
+        # only export-* objects are read
+        self.ioctx.set_namespace.assert_called_once_with('foo')
+        m.mgr.mon_command.assert_called_once_with(
+            {'prefix': 'nfs export apply', 'cluster_id': 'foo'},
+            inbuf=self.FILTERED_EXPORT)
+        # old daemons are removed so they get redeployed, spec saved again
+        m.mgr.remove_daemons.assert_called_once_with(['nfs.foo.a'])
+        m.mgr.spec_store.save.assert_called_once_with(m.mgr.spec_store['nfs.foo'].spec)
+        # namespace equals service id: grace file is not copied
+        self.ioctx.read.assert_not_called()
+
+    def test_no_namespace(self):
+        m = self._setup(objects=[])
+        m.migrate_nfs_spec('foo', 'legacy-pool', None)
+        self.ioctx.set_namespace.assert_not_called()
+        m.mgr.mon_command.assert_not_called()
+
+    def test_failed_export_import_only_warns(self):
+        m = self._setup()
+        m.mgr.mon_command.return_value = (-22, '', 'bad export')
+        m.migrate_nfs_spec('foo', 'legacy-pool', 'foo')
+        m.mgr.log.warning.assert_called_once()
+        assert 'bad export' in m.mgr.log.warning.call_args.args[0]
+
+    def test_grace_file_is_copied_to_new_pool(self):
+        m = self._setup(objects=[])
+        self.ioctx.read.return_value = b'grace-data'
+
+        m.migrate_nfs_spec('foo', 'legacy-pool', 'legacy-ns')
+
+        self.ioctx.read.assert_called_once_with('grace')
+        self.new_ioctx.set_namespace.assert_called_once_with('foo')
+        self.new_ioctx.write_full.assert_called_once_with('grace', b'grace-data')
+
+    def test_missing_grace_file_is_skipped(self):
+        m = self._setup(objects=[])
+        self.ioctx.read.side_effect = rados.ObjectNotFound('no grace')
+
+        m.migrate_nfs_spec('foo', 'legacy-pool', 'legacy-ns')
+
+        self.new_ioctx.write_full.assert_not_called()
+        # the rest of the migration still happens
+        m.mgr.remove_daemons.assert_called_once_with(['nfs.foo.a'])
+
+    def test_ganesha_prefix_is_renamed(self):
+        m = self._setup(objects=[])
+        m.mgr.spec_store.__contains__.side_effect = lambda n: n == 'nfs.ganesha-foo'
+        stored = mock.MagicMock()
+        m.mgr.spec_store.__getitem__.side_effect = lambda n: stored
+
+        m.migrate_nfs_spec('ganesha-foo', 'legacy-pool', 'foo')
+
+        m.mgr.spec_store.rm.assert_called_once_with('nfs.ganesha-foo')
+        assert stored.spec.service_id == 'foo'
+        m.mgr.spec_store.save.assert_called_once_with(stored.spec, True)
+        m.mgr.cache.get_daemons_by_service.assert_called_once_with('nfs.ganesha-foo')
+        m.mgr.remove_daemons.assert_called_once_with(['nfs.foo.a'])
+
+    def test_ganesha_prefix_without_old_spec_is_treated_as_normal(self):
+        m = self._setup(objects=[])
+        m.mgr.spec_store.__contains__.return_value = False
+
+        m.migrate_nfs_spec('ganesha-foo', 'legacy-pool', 'foo')
+
+        m.mgr.spec_store.rm.assert_not_called()
+        m.mgr.cache.get_daemons_by_service.assert_called_once_with('nfs.foo')
+        m.mgr.spec_store.save.assert_called_once_with(m.mgr.spec_store['nfs.foo'].spec)
+
+
+class TestMigrate3To4:
+
+    def test_client_admin_keyring_already_present(self):
+        m = _migrations()
+        m.mgr.keys.keys = {'client.admin': mock.MagicMock()}
+        assert m.migrate_3_4() is True
+        m.mgr._client_keyring_set.assert_not_called()
+
+    def test_client_admin_keyring_is_added(self):
+        m = _migrations()
+        m.mgr.keys.keys = {}
+        assert m.migrate_3_4() is True
+        m.mgr._client_keyring_set.assert_called_once_with(
+            entity='client.admin', placement='label:_admin')
+
+
+class TestMigrate4To5:
+
+    @staticmethod
+    def _options(m: Migrations, **opts):
+        m.mgr.get_module_option.side_effect = lambda name: opts.get(name)
+
+    def test_credentials_are_moved_to_store(self):
+        m = _migrations()
+        self._options(m, registry_url='quay.io', registry_username='u',
+                      registry_password='p')
+
+        assert m.migrate_4_5() is True
+
+        m.mgr.set_store.assert_called_once_with(
+            'registry_credentials',
+            json.dumps({'url': 'quay.io', 'username': 'u', 'password': 'p'}))
+        assert m.mgr.set_module_option.call_args_list == [
+            mock.call('registry_url', None),
+            mock.call('registry_username', None),
+            mock.call('registry_password', None),
+        ]
+        assert m.mgr.check_mon_command.call_args_list == [
+            mock.call({'prefix': 'config rm', 'who': 'mgr',
+                       'key': f'mgr/cephadm/registry_{k}'})
+            for k in ('url', 'username', 'password')
+        ]
+
+    @pytest.mark.parametrize('missing', ['registry_url', 'registry_username',
+                                         'registry_password'])
+    def test_incomplete_credentials_are_left_alone(self, missing):
+        m = _migrations()
+        opts = {'registry_url': 'quay.io', 'registry_username': 'u',
+                'registry_password': 'p'}
+        del opts[missing]
+        self._options(m, **opts)
+
+        assert m.migrate_4_5() is True
+
+        m.mgr.set_store.assert_not_called()
+        m.mgr.set_module_option.assert_not_called()
+        m.mgr.check_mon_command.assert_not_called()
+
+
+class TestRgwSpecMigration:
+
+    @staticmethod
+    def _rgw_dict(frontend_type):
+        return {
+            'service_type': 'rgw',
+            'service_id': 'foo',
+            'placement': {'count': 1},
+            'spec': {'rgw_frontend_type': frontend_type},
+        }
+
+    @pytest.mark.parametrize('spec, needed', [
+        ({'service_type': 'rgw'}, False),  # no "spec" section
+        ({'spec': {}}, False),
+        ({'spec': {'rgw_frontend_type': None}}, False),
+        ({'spec': {'rgw_frontend_type': 'beast'}}, False),
+        ({'spec': {'rgw_frontend_type': ' civetweb '}}, False),
+        ({'spec': {'rgw_frontend_type': 'beast port=80'}}, True),
+        ({'spec': {'rgw_frontend_type': 'something else'}}, True),
+    ])
+    def test_rgw_spec_needs_migration(self, spec, needed):
+        m = _migrations()
+        assert m.rgw_spec_needs_migration(spec) is needed
+
+    def test_migrate_beast_with_extra_args(self):
+        m = _migrations()
+        new = m.migrate_rgw_spec(self._rgw_dict('beast  port=80   tcp_nodelay=1'))
+        assert new.rgw_frontend_type == 'beast'
+        assert new.rgw_frontend_extra_args == ['port=80', 'tcp_nodelay=1']
+
+    def test_migrate_civetweb_with_extra_args(self):
+        m = _migrations()
+        new = m.migrate_rgw_spec(self._rgw_dict('civetweb port=80'))
+        assert new.rgw_frontend_type == 'civetweb'
+        assert new.rgw_frontend_extra_args == ['port=80']
+
+    def test_migrate_unknown_frontend_type_logs_error(self):
+        m = _migrations()
+        # the spec is not rewritten, so building the RGWSpec is rejected
+        with pytest.raises(SpecValidationError):
+            m.migrate_rgw_spec(self._rgw_dict('foo port=80'))
+        m.mgr.log.error.assert_called_once()
+
+    def test_migrate_5_6_only_saves_specs_that_need_it(self):
+        m = _migrations()
+        m.rgw_migration_queue = [
+            {'spec': self._rgw_dict('beast')},
+            {'spec': self._rgw_dict('beast port=80')},
+        ]
+
+        assert m.migrate_5_6() is True
+
+        m.mgr.spec_store.save.assert_called_once()
+        saved = m.mgr.spec_store.save.call_args.args[0]
+        assert saved.rgw_frontend_type == 'beast'
+        assert saved.rgw_frontend_extra_args == ['port=80']
+        assert m.rgw_migration_queue == []
+
+
+class TestMigrate7To8:
+
+    @staticmethod
+    def _setup(promtail_spec=None, digests=((), ())):
+        m = _migrations()
+        target, active = digests
+        m.mgr.upgrade.upgrade_state.target_digests = list(target)
+        m.mgr.get_active_mgr_digests.return_value = list(active)
+        m.mgr.spec_store.active_specs = {'promtail': promtail_spec} if promtail_spec else {}
+        return m
+
+    def test_mgr_still_upgrading_delays_migration(self):
+        m = self._setup(promtail_spec=mock.MagicMock(),
+                        digests=(['sha-new'], ['sha-old']))
+        assert m.migrate_7_8() is False
+        m.mgr.apply_alloy.assert_not_called()
+        m.mgr.remove_daemons.assert_not_called()
+
+    def test_upgraded_mgr_allows_migration(self):
+        m = self._setup(digests=(['sha-new'], ['sha-new']))
+        # no promtail: nothing to do, but not blocked by the digest check
+        assert m.migrate_7_8() is True
+
+    def test_no_promtail_service(self):
+        m = self._setup()
+        assert m.migrate_7_8() is True
+        m.mgr.apply_alloy.assert_not_called()
+        m.mgr.remove_service.assert_not_called()
+
+    def test_promtail_is_replaced_by_alloy(self):
+        placement = PlacementSpec(host_pattern='*')
+        promtail = mock.MagicMock(unmanaged=False, placement=placement)
+        m = self._setup(promtail_spec=promtail)
+        m.mgr.cache.get_daemons.side_effect = [
+            [_daemon('promtail', 'host1'), _daemon('crash', 'host1')],
+            [_daemon('crash', 'host1')],
+        ]
+
+        assert m.migrate_7_8() is True
+
+        m.mgr.spec_store.set_unmanaged.assert_called_once_with('promtail', True)
+        m.mgr.remove_daemons.assert_called_once_with(['promtail.host1'])
+        m.mgr.apply_alloy.assert_called_once()
+        alloy = m.mgr.apply_alloy.call_args.args[0]
+        assert alloy.service_type == 'alloy'
+        assert alloy.placement is placement
+        m.mgr.remove_service.assert_called_once_with('promtail')
+
+    def test_already_unmanaged_promtail_without_daemons(self):
+        promtail = mock.MagicMock(unmanaged=True, placement=PlacementSpec(count=1))
+        m = self._setup(promtail_spec=promtail)
+        m.mgr.cache.get_daemons.return_value = []
+
+        assert m.migrate_7_8() is True
+
+        m.mgr.spec_store.set_unmanaged.assert_not_called()
+        m.mgr.remove_daemons.assert_not_called()
+        m.mgr.apply_alloy.assert_called_once()
+        m.mgr.remove_service.assert_called_once_with('promtail')
+
+    def test_promtail_daemons_still_present_delays_alloy(self):
+        promtail = mock.MagicMock(unmanaged=True, placement=PlacementSpec(count=1))
+        m = self._setup(promtail_spec=promtail)
+        m.mgr.cache.get_daemons.return_value = [_daemon('promtail', 'host1')]
+
+        assert m.migrate_7_8() is False
+
+        m.mgr.remove_daemons.assert_called_once_with(['promtail.host1'])
+        m.mgr.apply_alloy.assert_not_called()
+        m.mgr.remove_service.assert_not_called()
+
+    def test_error_is_caught(self):
+        promtail = mock.MagicMock(unmanaged=True, placement=PlacementSpec(count=1))
+        m = self._setup(promtail_spec=promtail)
+        m.mgr.cache.get_daemons.return_value = []
+        m.mgr.apply_alloy.side_effect = RuntimeError('boom')
+
+        assert m.migrate_7_8() is False
+        m.mgr.remove_service.assert_not_called()
+
+
+class TestMigrate8To9:
+
+    @staticmethod
+    def _setup(grace_out='', specs=None):
+        m = _migrations()
+        m.mgr.spec_store.get_specs_by_type.return_value = (
+            specs if specs is not None else {'nfs.foo': mock.MagicMock()})
+        nfs_service = mock.MagicMock()
+        if isinstance(grace_out, Exception):
+            nfs_service.run_grace_tool.side_effect = grace_out
+        else:
+            nfs_service.run_grace_tool.return_value = grace_out
+        return m, nfs_service
+
+    def test_old_node_ids_are_recorded(self):
+        m, nfs_service = self._setup(grace_out='cur=1 rec=0\nnfs.foo.0\n')
+        with mock.patch('cephadm.migrations.service_registry') as registry:
+            registry.get_service.return_value = nfs_service
+            assert m.migrate_8_9() is True
+
+        m.mgr.set_store.assert_called_once_with('nfs_services_with_old_nodeid', 'nfs.foo')
+        m.mgr.remove_health_warning.assert_called_once_with('CEPHADM_MIGRATION_FAILURE')
+
+    def test_new_node_ids_are_not_recorded(self):
+        m, nfs_service = self._setup(grace_out='cur=1 rec=0\n')
+        with mock.patch('cephadm.migrations.service_registry') as registry:
+            registry.get_service.return_value = nfs_service
+            assert m.migrate_8_9() is True
+
+        m.mgr.set_store.assert_not_called()
+        m.mgr.remove_health_warning.assert_called_once_with('CEPHADM_MIGRATION_FAILURE')
+
+    def test_no_nfs_services(self):
+        m, nfs_service = self._setup(specs={})
+        with mock.patch('cephadm.migrations.service_registry') as registry:
+            registry.get_service.return_value = nfs_service
+            assert m.migrate_8_9() is True
+
+        nfs_service.run_grace_tool.assert_not_called()
+        m.mgr.set_store.assert_not_called()
+
+    def test_grace_tool_failure_sets_health_warning(self):
+        m, nfs_service = self._setup(grace_out=RuntimeError('grace failed'))
+        with mock.patch('cephadm.migrations.service_registry') as registry:
+            registry.get_service.return_value = nfs_service
+            assert m.migrate_8_9() is False
+
+        m.mgr.set_health_warning.assert_called_once_with(
+            'CEPHADM_MIGRATION_FAILURE',
+            'Cephadm migration failed: grace failed',
+            1, ['grace failed'])
+        m.mgr.set_store.assert_not_called()
+        m.mgr.remove_health_warning.assert_not_called()
+
+
+class TestMigrate9To10:
+
+    @staticmethod
+    def _setup(stored, pattern='X'):
+        m = _migrations()
+        spec = mock.MagicMock()
+        spec.placement.host_pattern.pattern = pattern
+        spec.service_name.return_value = 'mon'
+        m.mgr.spec_store.all_specs = {'mon': spec}
+        m.mgr.get_store.return_value = (
+            json.dumps(stored) if stored is not None else None)
+        return m
+
+    def test_spec_without_host_pattern_is_skipped(self):
+        m = _migrations()
+        spec = mock.MagicMock()
+        spec.placement.host_pattern = None
+        empty = mock.MagicMock()
+        empty.placement.host_pattern.pattern = ''
+        m.mgr.spec_store.all_specs = {'a': spec, 'b': empty}
+
+        assert m.migrate_9_10() is True
+        m.mgr.get_store.assert_not_called()
+        m.mgr.set_store.assert_not_called()
+
+    def test_nothing_stored_is_skipped(self):
+        m = self._setup(None)
+        assert m.migrate_9_10() is True
+        m.mgr.set_store.assert_not_called()
+
+    def test_stored_spec_without_host_pattern_is_skipped(self):
+        m = self._setup({'spec': {'placement': {'count': 1}}})
+        assert m.migrate_9_10() is True
+        m.mgr.set_store.assert_not_called()
+
+    def test_stored_pattern_of_unexpected_type_is_skipped(self):
+        m = self._setup({'spec': {'placement': {'host_pattern': 5}}})
+        assert m.migrate_9_10() is True
+        m.mgr.set_store.assert_not_called()
+
+    def test_string_pattern_is_lowercased(self):
+        m = self._setup({'spec': {'placement': {'host_pattern': 'MYHOST-*'}}})
+        assert m.migrate_9_10() is True
+        m.mgr.set_store.assert_called_once_with(
+            SPEC_STORE_PREFIX + 'mon',
+            json.dumps({'spec': {'placement': {'host_pattern': 'myhost-*'}}},
+                       sort_keys=True))
+
+    def test_dict_pattern_is_lowercased(self):
+        stored = {'spec': {'placement': {'host_pattern': {
+            'pattern': 'MYHOST-*', 'pattern_type': 'fnmatch'}}}}
+        m = self._setup(stored)
+        assert m.migrate_9_10() is True
+
+        key, value = m.mgr.set_store.call_args.args
+        assert key == SPEC_STORE_PREFIX + 'mon'
+        assert json.loads(value)['spec']['placement']['host_pattern'] == {
+            'pattern': 'myhost-*', 'pattern_type': 'fnmatch'}
+
+    def test_dict_pattern_already_lowercase_is_untouched(self):
+        stored = {'spec': {'placement': {'host_pattern': {
+            'pattern': 'myhost-*', 'pattern_type': 'fnmatch'}}}}
+        m = self._setup(stored)
+        assert m.migrate_9_10() is True
+        m.mgr.set_store.assert_not_called()
+
+
+class TestMigrate10To11:
+
+    @staticmethod
+    def _setup(mon_command_result=(0, '', '')):
+        m = _migrations()
+        m.mgr.spec_store.get_specs_by_type.return_value = {'nfs.foo': mock.MagicMock()}
+        m.mgr.cache.get_daemons_by_service.return_value = [
+            DaemonDescription('nfs', 'foo.0.host1.abc', 'host1'),
+        ]
+        if isinstance(mon_command_result, Exception):
+            m.mgr.mon_command.side_effect = mon_command_result
+        else:
+            m.mgr.mon_command.return_value = mon_command_result
+        return m
+
+    def test_no_nfs_services_skips_auth_ls(self):
+        m = _migrations()
+        m.mgr.spec_store.get_specs_by_type.return_value = {}
+        assert m.migrate_10_11() is True
+        m.mgr.mon_command.assert_not_called()
+        m.mgr.set_store.assert_not_called()
+
+    def test_auth_ls_failure_sets_health_warning(self):
+        m = self._setup((-1, '', 'permission denied'))
+
+        assert m.migrate_10_11() is False
+
+        m.mgr.set_health_warning.assert_called_once()
+        args = m.mgr.set_health_warning.call_args.args
+        assert args[0] == 'CEPHADM_MIGRATION_FAILURE'
+        assert 'auth ls failed: permission denied' in args[1]
+        m.mgr.set_store.assert_not_called()
+        m.mgr.remove_health_warning.assert_not_called()
+
+    def test_mon_command_exception_sets_health_warning(self):
+        m = self._setup(RuntimeError('mon down'))
+        assert m.migrate_10_11() is False
+        m.mgr.set_health_warning.assert_called_once()
+        m.mgr.set_store.assert_not_called()
+
+    def test_empty_auth_output_records_nothing(self):
+        m = self._setup((0, None, ''))
+        assert m.migrate_10_11() is True
+        m.mgr.set_store.assert_not_called()
+        m.mgr.remove_health_warning.assert_called_once_with('CEPHADM_MIGRATION_FAILURE')
+
+    def test_daemon_without_id_is_ignored(self):
+        m = self._setup((0, '[client.nfs.None]\n', ''))
+        m.mgr.cache.get_daemons_by_service.return_value = [
+            DaemonDescription('nfs', None, 'host1'),
+        ]
+        assert m.migrate_10_11() is True
+        m.mgr.set_store.assert_not_called()
