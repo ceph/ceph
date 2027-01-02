@@ -25,6 +25,7 @@
 #include "osd_types.h"
 #include "os/ObjectStore.h"
 
+#include <algorithm>
 #include <iosfwd>
 #include <map>
 #include <memory>
@@ -134,6 +135,15 @@ struct PGLog : DoutPrefixProvider {
   }
   CephContext *get_cct() const override {
     return cct;
+  }
+
+  /// Bound a PG's log length share: at most max, then at least min.
+  /// min may be set above max and then wins, so not std::clamp().
+  static unsigned bound_target_log_entries(uint64_t per_pg,
+                                           uint64_t min_entries,
+                                           uint64_t max_entries) {
+    return std::max<unsigned>(std::min<unsigned>(per_pg, max_entries),
+                              min_entries);
   }
 
   enum NonPrimary : bool {

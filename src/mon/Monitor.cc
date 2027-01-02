@@ -6926,6 +6926,9 @@ void Monitor::ms_handle_accept(Connection *con)
     std::lock_guard l(session_map_lock);
     if (state == STATE_SHUTDOWN) {
       dout(10) << __func__ << " ignoring new con " << con << " (shutdown)" << dendl;
+      // no ms_handle_reset() after a local mark_down(): drop the session
+      // See: https://tracker.ceph.com/issues/84619
+      con->set_priv(nullptr);
       con->mark_down();
       return;
     }
