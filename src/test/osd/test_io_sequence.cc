@@ -120,6 +120,7 @@ TEST(IoSequence, NoReadWhileWholeObjectWriteInFlight) {
             break;
           case OpType::Create:
           case OpType::Remove:
+          case OpType::RemoveCreate:
           case OpType::Truncate:
           case OpType::TruncateWrite:
           case OpType::TruncateWrite2:
@@ -135,6 +136,7 @@ TEST(IoSequence, NoReadWhileWholeObjectWriteInFlight) {
           case OpType::Read3:
           case OpType::SparseRead:
           case OpType::Consistency:
+          case OpType::AssertNotExists:
             EXPECT_FALSE(in_flight[primary])
                 << seq << " seed " << seed << " step " << step;
             break;
@@ -150,6 +152,7 @@ TEST(IoSequence, NoReadWhileWholeObjectWriteInFlight) {
           case OpType::InjectWriteError:
           case OpType::ClearReadErrorInject:
           case OpType::ClearWriteErrorInject:
+          case OpType::CompactOsds:
             break;
         }
       }

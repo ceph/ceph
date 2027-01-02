@@ -72,6 +72,18 @@ def _validate_pool_config(config):
             "erasure_code_crush specified but ec_pool is not true"
         )
 
+def io_sequence_pool_args(pool_dump):
+    """
+    --disable_pool_ec_optimizations for an erasure coded pool without EC
+    optimizations: ceph_test_rados_io_sequence turns allow_ec_optimizations
+    on for the pool unless told not to, which would undo a legacy EC facet.
+    """
+    flags = pool_dump.get('flags_names', '').split(',')
+    if pool_dump.get('erasure_code_profile') and 'ec_optimizations' not in flags:
+        return ['--disable_pool_ec_optimizations']
+    return []
+
+
 @contextlib.contextmanager
 def task(ctx, config):
     """
@@ -100,6 +112,15 @@ def task(ctx, config):
                                   Let osd backend don't keep data in cache.
           pct_update_delay: delay before primary propogates pct on write pause,
                             defaults to 5s if balance_reads is set
+          final_verify: after the run, read every object and compare the pool
+                        listing with the model
+          io_sequence: run ceph_test_rados_io_sequence on the pool instead of
+                       ceph_test_rados, with io_sequence['args'] (the op and
+                       object options above are ignored)
+          compact_before_verify: compact every OSD before the final
+                                 verification; set bluestore async db
+                                 compaction to false so that it is done
+                                 when the OSD answers
           use-pool-config: if true, read pool configuration from overrides/ceph/pool-config
                           instead of from tasks/rados (default: false)
 
@@ -320,6 +341,10 @@ def task(ctx, config):
     migration_interval = config.get('migration_interval')
     if migration_interval is not None:
         args.extend(['--migration-interval', str(migration_interval)])
+    if config.get('compact_before_verify', False):
+        args.extend(['--compact-before-verify'])
+    elif config.get('final_verify', False):
+        args.extend(['--final-verify'])
 
     args.extend([
         '--max-ops', str(config.get('ops', 10000)),
@@ -361,7 +386,9 @@ def task(ctx, config):
         "tier_promote",
         "tier_evict",
         "tier_promote",
-        "tier_flush"
+        "tier_flush",
+        "remove_create",
+        "writesame",
         ]:
         if field in op_weights:
             weights[field] = op_weights[field]
@@ -379,6 +406,18 @@ def task(ctx, config):
         args.extend([
             '--op', op, str(weight)
         ])
+
+    io_sequence = config.get('io_sequence')
+    if io_sequence is not None:
+        # same pools, runs and watchdog; the allow flags stop the tool
+        # changing cluster-wide settings under the thrasher
+        args = args[:args.index('ceph_test_rados')] + [
+            'ceph_test_rados_io_sequence',
+            '--allow_pool_autoscaling',
+            '--allow_pool_balancer',
+            '--allow_pool_scrubbing',
+            '--allow_pool_deep_scrubbing',
+        ] + [str(a) for a in io_sequence.get('args', [])]
         
 
     def thread():
@@ -456,10 +495,13 @@ def task(ctx, config):
                         manager.raw_cluster_cmd(
                             'osd', 'pool', 'set', pool, 'min_size', str(min_size))
 
+                pool_args = ["--pool", pool]
+                if io_sequence is not None:
+                    pool_args += io_sequence_pool_args(manager.get_pool_dump(pool))
                 (remote,) = ctx.cluster.only(role).remotes.keys()
                 proc = remote.run(
                     args=["CEPH_CLIENT_ID={id_}".format(id_=id_)] + args +
-                    ["--pool", pool],
+                    pool_args,
                     logger=log.getChild("rados.{id}".format(id=id_)),
                     stdin=run.PIPE,
                     wait=False
