@@ -4001,6 +4001,10 @@ void PeeringState::proc_master_log(
   ceph_assert(cct->_conf->osd_find_best_info_ignore_history_les ||
 	 info.last_epoch_started >= info.history.last_epoch_started);
 
+  // If peering started again in the same interval, the other missing sets were
+  // made for a log that may have been longer than this one. GetMissing asks the
+  // acting shards again, and discover_all_missing() the strays.
+  peer_missing.clear();
   peer_missing[from].claim(std::move(omissing));
 }
 

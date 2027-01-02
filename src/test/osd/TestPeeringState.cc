@@ -40,6 +40,7 @@
 #include "crush/CrushWrapper.h"
 #include "global/global_init.h"
 #include "log/Log.h"
+#include "messages/MOSDPGInfo2.h"
 #include "messages/MOSDPeeringOp.h"
 #include "msg/Connection.h"
 #include "os/ObjectStore.h"
@@ -853,6 +854,25 @@ protected:
         get_listener(acting_primary)->first_write_in_interval = false;
       }
     }
+    std::vector<int> to;
+    for (auto osd : osds) {
+      // Skips OSDs that are not written
+      if (!written.empty() && !written.contains(osd)) {
+        continue;
+      }
+      to.push_back(int(osd));
+    }
+    return append_log_entry_to_osds(written, to, update_only, do_trim);
+  }
+
+  // Helper - as test_append_log_entry, but to the given OSDs, whichever
+  // shards they hold (test_append_log_entry takes shards as OSD ids)
+  eversion_t append_log_entry_to_osds(
+    const shard_id_set& written,
+    const std::vector<int>& osds,
+    bool update_only = false,
+    bool do_trim = false)
+  {
     object_t oid("foo");
     hobject_t soid(oid, oid.name, 0, 1234, pool_id, "");
     ++reqid.tid;
@@ -871,11 +891,7 @@ protected:
     pg_log_entry_t entry(pg_log_entry_t::MODIFY, soid, v, pv, uv, reqid, utime_t(), 0);
     entry.written_shards = written;
 
-    for (auto osd : osds) {
-      // Skips OSDs that are not written
-      if (!written.empty() && !written.contains(osd)) {
-        continue;
-      }
+    for (int osd : osds) {
       std::vector<pg_log_entry_t> entries;
       ObjectStore::Transaction t;
       entries.push_back(entry);
@@ -884,7 +900,7 @@ protected:
       if (do_trim) {
         trim = pv;
       }
-      get_ps(int(osd))->append_log(
+      get_ps(osd)->append_log(
         std::move(entries),
         trim, // trim_to
         trim, // roll_forward_to
@@ -894,7 +910,7 @@ protected:
         false);
       if (!update_only) {
         std::vector<pg_log_entry_t> empty;
-        get_ps(int(osd))->append_log(
+        get_ps(osd)->append_log(
           std::move(empty),
           trim, // trim_to
           v, // roll_forward_to
@@ -2697,6 +2713,229 @@ TEST_F(PeeringStateTest, Issue74218) {
   verify_no_missing_or_unfound(acting[3], 3, true);
   verify_log_state(acting[3], expected2, expected2, expected2, eversion_t());
   verify_logs();
+}
+
+TEST_F(PeeringStateTest, StrayInfoAfterPwlcRollback) {
+  // Scenario:
+  // OSDs 4, 5 and 7 backfill shards 0, 1 and 3 while OSDs 0, 1 and 3 stay
+  //   in the acting set
+  // Partial write that skips shard 1 reaches OSDs 0, 2, 4 and 7 but not 3,
+  //   and OSD 0 (the primary) goes down
+  // OSD 4 becomes primary and peers to OSD 1's log (OSD 1 is now a stray),
+  //   keeps the write and waits for up_thru
+  // OSD 0 comes back up and peering restarts in the same interval: OSD 3's
+  //   log rolls the write back, and OSD 4 asks OSD 1 for the object the
+  //   rollback left missing
+  //   without the fix the info sent to OSD 1 still says it has the write
+  //   and OSD 1 asserts in Stray::react(MInfoRec)
+  dout(0) << "== StrayInfoAfterPwlcRollback ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_append_log_entry();
+  test_append_log_entry();
+  eversion_t backfilled = test_append_log_entry(shard_id_set(), shard_id_set(), false, true);
+  test_peering();
+
+  const std::vector<std::pair<int, int>> targets = {{4, 0}, {5, 1}, {7, 3}};
+  up = {4, 5, 2, 7};
+  up_primary = 4;
+  for (const auto& [osd, shard] : targets) {
+    up_acting.push_back(osd);
+  }
+  new_epoch(true);
+  for (const auto& [osd, shard] : targets) {
+    test_create_peering_state(osd, shard);
+    test_init(osd);
+    test_event_initialize(osd);
+  }
+  test_peering();
+  verify_primary_active_backfilling(0);
+  for (const auto& [osd, shard] : targets) {
+    test_prepare_backfill_for_missing(osd, shard, backfilled);
+    test_begin_peer_recover(osd, shard);
+    test_on_peer_recover(osd, shard, backfilled);
+    test_recover_got(osd, backfilled);
+  }
+  test_object_recovered();
+  for (const auto& [osd, shard] : targets) {
+    test_update_peer_last_backfill(osd, shard, hobject_t::get_max());
+    test_update_backfill_progress(osd, hobject_t::get_max());
+    test_event_recovery_done(osd);
+  }
+  test_event_backfilled();
+  dispatch_all();
+
+  eversion_t full = append_log_entry_to_osds(shard_id_set(), {0, 1, 2, 3, 4, 5, 7});
+  eversion_t partial = append_log_entry_to_osds(ss({0, 2, 3}), {0, 2, 4, 7}, true);
+
+  // OSD 0 down, OSD 4 peers to WaitUpThru
+  {
+    OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+    pending_inc.fsid = osdmap->get_fsid();
+    pending_inc.pending_osd_state_set(0, CEPH_OSD_UP);
+    apply_incremental(pending_inc);
+  }
+  up_acting.erase(remove(up_acting.begin(), up_acting.end(), 0), up_acting.end());
+  acting = up;
+  acting_primary = 4;
+  test_event_advance_map();
+  test_event_activate_map();
+  dispatch_all();
+  ASSERT_EQ(get_listener(4)->last_state_entered, "Started/Primary/Peering/WaitUpThru");
+  ASSERT_TRUE(get_ps(4)->get_peer_missing().contains(pg_shard_t(1, shard_id_t(1))));
+  ASSERT_EQ(get_ps(4)->get_info().partial_writes_last_complete.at(shard_id_t(1)),
+            std::pair(full, partial));
+
+  // OSD 0 up with up_thru for OSD 4, peering restarts
+  {
+    OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+    pending_inc.fsid = osdmap->get_fsid();
+    pending_inc.pending_osd_state_set(0, CEPH_OSD_UP);
+    pending_inc.new_up_thru[4] = osdmap->get_epoch();
+    apply_incremental(pending_inc);
+  }
+  up_acting.push_back(0);
+  test_event_advance_map();
+  test_event_activate_map();
+  // Hold back what OSD 4 sends OSD 1 until OSD 4 is active
+  bool did_work;
+  do {
+    did_work = false;
+    for (auto from : up_acting) {
+      for (auto to : up_acting) {
+        if (from != 4 || to != 1) {
+          did_work |= dispatch_peering_messages(from, to);
+        }
+      }
+    }
+    did_work |= dispatch_all_cluster_messages();
+    did_work |= dispatch_all_events();
+  } while (did_work);
+  auto *primary = get_ps(4);
+  ASSERT_TRUE(primary->is_active());
+  ASSERT_EQ(primary->get_info().last_update, full);
+  ASSERT_TRUE(primary->get_pg_log().get_missing().have_missing());
+  const eversion_t stray_last_update = get_ps(1)->get_info().last_update;
+  ASSERT_EQ(stray_last_update, full);
+  int infos = 0;
+  for (const auto& m : get_ctx(4)->message_map[1]) {
+    if (m->get_type() != MSG_OSD_PG_INFO2) {
+      continue;
+    }
+    const pg_info_t& sent = static_cast<const MOSDPGInfo2*>(m.get())->info;
+    const auto pwlc = sent.partial_writes_last_complete.find(shard_id_t(1));
+    ASSERT_TRUE(sent.last_update == stray_last_update ||
+                (pwlc != sent.partial_writes_last_complete.end() &&
+                 pwlc->second.first <= stray_last_update &&
+                 pwlc->second.second == sent.last_update))
+      << "OSD 1 is at " << stray_last_update << " but is told "
+      << sent.last_update << " with pwlc "
+      << sent.partial_writes_last_complete;
+    infos++;
+  }
+  // OSD 4 took another log after the restart: it asks OSD 1 again first
+  ASSERT_EQ(infos, 0);
+  dispatch_all();
+  EXPECT_EQ(get_listener(1)->last_state_entered, "Started/ReplicaActive/RepNotRecovering");
+  EXPECT_EQ(get_ps(1)->get_info().last_update, full);
+  verify_primary_active_recovering(4);
+}
+
+TEST_F(PeeringStateTest, StrayUndoesWriteAfterSecondGetLog) {
+  // Scenario:
+  // OSDs 4 to 7 backfill shards 0 to 3 while OSDs 0 to 3 are the acting set
+  // Write "undone" does not reach OSD 3, write "last" not OSD 2 either, and
+  //   OSDs 0 and 3 go down
+  // OSD 4 becomes primary, takes the log of OSD 2 (now a stray, at "undone")
+  //   and waits for up_thru
+  // OSD 3 comes back up and peering restarts in the same interval: its log
+  //   rolls "undone" back
+  //   without the fix OSD 2 still counts as a shard that misses nothing. It
+  //   keeps "undone" and is a source for the object that OSD 4 needs without it
+  dout(0) << "== StrayUndoesWriteAfterSecondGetLog ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_append_log_entry();
+  test_append_log_entry();
+  eversion_t backfilled = test_append_log_entry(shard_id_set(), shard_id_set(), false, true);
+  test_peering();
+
+  up = {4, 5, 6, 7};
+  up_primary = 4;
+  for (int osd : up) {
+    up_acting.push_back(osd);
+  }
+  new_epoch(true);
+  for (int shard = 0; shard < 4; shard++) {
+    test_create_peering_state(up[shard], shard);
+    test_init(up[shard]);
+    test_event_initialize(up[shard]);
+  }
+  test_peering();
+  verify_primary_active_backfilling(0);
+  for (int shard = 0; shard < 4; shard++) {
+    test_prepare_backfill_for_missing(up[shard], shard, backfilled);
+    test_begin_peer_recover(up[shard], shard);
+    test_on_peer_recover(up[shard], shard, backfilled);
+    test_recover_got(up[shard], backfilled);
+  }
+  test_object_recovered();
+  for (int shard = 0; shard < 4; shard++) {
+    test_update_peer_last_backfill(up[shard], shard, hobject_t::get_max());
+    test_update_backfill_progress(up[shard], hobject_t::get_max());
+    test_event_recovery_done(up[shard]);
+  }
+  test_event_backfilled();
+  dispatch_all();
+
+  eversion_t kept = append_log_entry_to_osds(shard_id_set(), {0, 1, 2, 3, 4, 5, 6, 7});
+  eversion_t undone = append_log_entry_to_osds(shard_id_set(), {0, 1, 2, 4, 5, 6, 7}, true);
+  append_log_entry_to_osds(shard_id_set(), {0, 1, 4, 5, 6, 7}, true);
+
+  // OSDs 0 and 3 down, OSD 4 peers to WaitUpThru
+  {
+    OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+    pending_inc.fsid = osdmap->get_fsid();
+    for (int osd : {0, 3}) {
+      pending_inc.pending_osd_state_set(osd, CEPH_OSD_UP);
+      up_acting.erase(remove(up_acting.begin(), up_acting.end(), osd), up_acting.end());
+    }
+    apply_incremental(pending_inc);
+  }
+  acting = up;
+  acting_primary = 4;
+  test_event_advance_map();
+  test_event_activate_map();
+  dispatch_all();
+  ASSERT_EQ(get_listener(4)->last_state_entered, "Started/Primary/Peering/WaitUpThru");
+  ASSERT_EQ(get_ps(4)->get_info().last_update, undone);
+  ASSERT_TRUE(get_ps(4)->get_peer_missing().contains(pg_shard_t(2, shard_id_t(2))));
+
+  // OSD 3 up with up_thru for OSD 4, peering restarts
+  {
+    OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+    pending_inc.fsid = osdmap->get_fsid();
+    pending_inc.pending_osd_state_set(3, CEPH_OSD_UP);
+    pending_inc.new_up_thru[4] = osdmap->get_epoch();
+    apply_incremental(pending_inc);
+  }
+  up_acting.push_back(3);
+  test_event_advance_map();
+  test_event_activate_map();
+  dispatch_all();
+  auto *primary = get_ps(4);
+  ASSERT_TRUE(primary->is_active());
+  ASSERT_EQ(primary->get_info().last_update, kept);
+  ASSERT_EQ(primary->get_pg_log().get_missing().num_missing(), 1u);
+  const auto &loc = primary->get_missing_loc();
+  const auto &[foo, item] = *loc.get_needs_recovery().begin();
+  EXPECT_EQ(item.need, kept);
+  ASSERT_TRUE(loc.get_locations(foo).contains(pg_shard_t(2, shard_id_t(2))));
+  EXPECT_EQ(get_ps(2)->get_info().last_update, kept)
+    << "OSD 2 is a source for version " << item.need << " but is at "
+    << get_ps(2)->get_info().last_update;
 }
 
 
