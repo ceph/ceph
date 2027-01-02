@@ -170,6 +170,7 @@ void RGWCreateGroup_IAM::execute(optional_yield y)
     if (op_ret < 0) {
       ldpp_dout(this, 4) << "failed to load iam account "
           << info.account_id << ": " << cpp_strerror(op_ret) << dendl;
+      return;
     }
 
     if (account.max_groups >= 0) { // max_groups < 0 means unlimited

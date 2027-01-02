@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include <limits>
+
 #include <boost/algorithm/string.hpp>
 
 #include "svc_user.h"
@@ -189,6 +191,7 @@ class PutOperation
   RGWObjVersionTracker ot;
   string err_msg;
   optional_yield y;
+  bool account_link_reserved = false;
 
   void set_err_msg(string msg) {
     if (!err_msg.empty()) {
@@ -262,32 +265,86 @@ public:
             "can't be empty in an account" << dendl;
         return -EINVAL;
       }
-
-      const RGWZoneParams& zone = svc.zone->get_zone_params();
-      const auto& users = rgwrados::account::get_users_obj(zone, info.account_id);
-      std::string existing_uid;
-      int r = rgwrados::users::get(dpp, y, rados, users,
-                                   info.display_name, existing_uid);
-      if (r >= 0 && existing_uid != info.user_id.id) {
-        ldpp_dout(dpp, 0) << "WARNING: can't store user info, display name "
-            "already exists in account" << dendl;
-        return -EEXIST;
-      }
     }
 
     return 0;
   }
 
+  bool same_account_display_name() const {
+    return old_info &&
+        old_info->account_id == info.account_id &&
+        boost::iequals(old_info->display_name, info.display_name);
+  }
+
+  int link_account_exclusive(const DoutPrefixProvider *dpp) {
+    if (!account_users_link(&info) || same_account_display_name()) {
+      return 0;
+    }
+
+    const RGWZoneParams& zone = svc.zone->get_zone_params();
+    uint32_t limit = std::numeric_limits<uint32_t>::max();
+    if (exclusive && !old_info && info.type != TYPE_ROOT) {
+      RGWAccountInfo account;
+      std::map<std::string, bufferlist> account_attrs;
+      ceph::real_time account_mtime;
+      RGWObjVersionTracker account_objv;
+      int ar = rgwrados::account::read(dpp, y, *svc.sysobj, zone, info.account_id,
+                                       account, account_attrs, account_mtime,
+                                       account_objv);
+      if (ar < 0) {
+        ldpp_dout(dpp, 4) << "failed to load iam account "
+            << info.account_id << ": " << cpp_strerror(ar) << dendl;
+        return ar;
+      }
+      if (account.max_users >= 0) {
+        limit = static_cast<uint32_t>(account.max_users);
+      }
+    }
+
+    const auto& users = rgwrados::account::get_users_obj(zone, info.account_id);
+    const bool add_exclusive = exclusive || (old_info != nullptr);
+    int r = rgwrados::users::add(dpp, y, rados, users, info,
+                                 add_exclusive, limit);
+    if (r == -EUSERS) {
+      ldpp_dout(dpp, 4) << "user limit " << limit << " exceeded for account "
+          << info.account_id << dendl;
+      return -ERR_LIMIT_EXCEEDED;
+    }
+    if (r < 0) {
+      ldpp_dout(dpp, 0) << "WARNING: failed to add user " << info.display_name
+          << " to account " << info.account_id << ": " << cpp_strerror(r) << dendl;
+      return r;
+    }
+    account_link_reserved = true;
+    return 0;
+  }
+
+  void rollback_account_link(const DoutPrefixProvider *dpp) {
+    if (!account_link_reserved) {
+      return;
+    }
+    const RGWZoneParams& zone = svc.zone->get_zone_params();
+    const auto& users = rgwrados::account::get_users_obj(zone, info.account_id);
+    std::ignore = rgwrados::users::remove(dpp, y, rados, users, info.display_name);
+    account_link_reserved = false;
+  }
+
   int put(const DoutPrefixProvider *dpp) {
+    int r = link_account_exclusive(dpp);
+    if (r < 0) {
+      return r;
+    }
+
     bufferlist data_bl;
     encode(ui, data_bl);
     encode(info, data_bl);
 
     const rgw_pool& pool = svc.zone->get_zone_params().user_uid_pool;
     const std::string key = RGWSI_User::get_meta_key(info.user_id);
-    int r = rgw_put_system_obj(dpp, svc.sysobj, pool, key, data_bl,
-                               exclusive, &ot, mtime, y, pattrs);
+    r = rgw_put_system_obj(dpp, svc.sysobj, pool, key, data_bl,
+                           exclusive, &ot, mtime, y, pattrs);
     if (r < 0) {
+      rollback_account_link(dpp);
       return r;
     }
     return svc.mdlog->complete_entry(dpp, y, "user", key, &ot);
@@ -344,9 +401,10 @@ public:
       }
     }
 
-    if (account_users_link(&info) &&
+    if (!account_link_reserved &&
+        account_users_link(&info) &&
         account_users_link(&info) != account_users_link(old_info)) {
-      // link the user to its account
+      // update existing account entry (e.g. path-only change)
       const RGWZoneParams& zone = svc.zone->get_zone_params();
       const auto& users = rgwrados::account::get_users_obj(zone, info.account_id);
       ret = rgwrados::users::add(dpp, y, rados, users, info, false,
@@ -429,7 +487,8 @@ public:
     }
 
     if (account_users_link(&old_info) &&
-        account_users_link(&old_info) != account_users_link(&info)) {
+        account_users_link(&old_info) != account_users_link(&info) &&
+        !same_account_display_name()) {
       // unlink the old name from its account
       const RGWZoneParams& zone = svc.zone->get_zone_params();
       const auto& users = rgwrados::account::get_users_obj(zone, old_info.account_id);
