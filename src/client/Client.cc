@@ -237,6 +237,7 @@ int Client::CommandHook::call(
   std::ostream& errss,
   bufferlist& out)
 {
+  int r = 0;
   f->open_object_section("result");
   {
     std::scoped_lock l{m_client->client_lock};
@@ -254,11 +255,22 @@ int Client::CommandHook::call(
       m_client->dump_status(f);
     else if (command == "dump_subvolume_metrics_aggr")
       m_client->dump_subvolume_metrics(f);
+    else if (command == "getattr") {
+      std::string path;
+      int64_t mask = 0;
+      if (!cmd_getval(cmdmap, "path", path) ||
+	  !cmd_getval(cmdmap, "mask", mask)) {
+	errss << "path and mask are required";
+	r = -EINVAL;
+      } else {
+	r = m_client->asok_getattr(path, mask, f);
+      }
+    }
     else
       ceph_abort_msg("bad command registered");
   }
   f->close_section();
-  return 0;
+  return r;
 }
 
 
@@ -828,6 +840,13 @@ void Client::_finish_init()
   ret = admin_socket->register_command("status",
 				       &m_command_hook,
 				       "show overall client status");
+  if (ret < 0) {
+    lderr(cct) << "error registering admin socket command: "
+	       << cpp_strerror(-ret) << dendl;
+  }
+  ret = admin_socket->register_command("getattr name=path,type=CephString name=mask,type=CephInt",
+                                       &m_command_hook,
+                                       "getattr path requesting the given cap mask (decimal)");
   if (ret < 0) {
     lderr(cct) << "error registering admin socket command: "
 	       << cpp_strerror(-ret) << dendl;
@@ -2292,6 +2311,85 @@ void Client::dump_mds_requests(Formatter *f)
     f->close_section();
   }
   f->close_section();
+}
+
+int Client::asok_getattr(const std::string& relpath, int mask, Formatter *f)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+
+  filepath path(relpath);
+  InodeRef in;
+  UserPerm perms = pick_my_perms();
+
+  ldout(cct, 10) << __func__ << " path " << relpath
+		 << " mask " << ccap_string(mask) << dendl;
+
+  int r = path_walk(cwd, path, &in, perms, {});
+  if (r < 0) {
+    f->dump_string("path", relpath);
+    f->dump_string("requested_caps", ccap_string(mask));
+    f->dump_int("return_code", r);
+    f->dump_string("error", cpp_strerror(r));
+    return r;
+  }
+
+  // Getattr covers Fs/Fr/etc. Bits like Fl are granted from wanted caps
+  // (open mode), not from CEPH_MDS_OP_GETATTR alone.
+  r = _getattr(in, mask, perms, true);
+  if (r < 0) {
+    f->dump_string("path", relpath);
+    f->dump_stream("ino") << in->ino;
+    f->dump_string("requested_caps", ccap_string(mask));
+    f->dump_unsigned("requested_caps_hex", (unsigned)mask);
+    f->dump_int("return_code", r);
+    f->dump_string("error", cpp_strerror(r));
+    return r;
+  }
+
+  if (!in->caps_issued_mask(mask, true)) {
+    int mode = 0;
+    if (mask & (CEPH_CAP_FILE_RD | CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_SHARED))
+      mode |= CEPH_FILE_MODE_RD;
+    if (mask & (CEPH_CAP_FILE_WR | CEPH_CAP_FILE_BUFFER |
+		CEPH_CAP_FILE_EXCL | CEPH_CAP_FILE_WREXTEND))
+      mode |= CEPH_FILE_MODE_WR;
+    if (mask & CEPH_CAP_FILE_LAZYIO)
+      mode |= CEPH_FILE_MODE_LAZY;
+    if (!mode)
+      mode = CEPH_FILE_MODE_RD;
+
+    // Pin wanted caps via a synthetic open ref (kept so Fl stays issued
+    // for multi-client tests). Skip if file_wanted already covers mask.
+    if ((in->caps_file_wanted() & mask) != mask) {
+      in->get_open_ref(mode);
+    }
+    check_caps(in, CHECK_CAPS_NODELAY);
+    while (!in->caps_issued_mask(mask, true)) {
+      ldout(cct, 10) << __func__ << " waiting for caps "
+		     << ccap_string(mask) << " on " << *in << dendl;
+      wait_on_context_list(in->waitfor_caps);
+    }
+  }
+
+  int issued = in->caps_issued();
+  f->dump_string("path", relpath);
+  f->dump_stream("ino") << in->ino;
+  f->dump_string("requested_caps", ccap_string(mask));
+  f->dump_unsigned("requested_caps_hex", (unsigned)mask);
+  f->dump_string("issued_caps", ccap_string(issued));
+  f->dump_unsigned("issued_caps_hex", (unsigned)issued);
+  f->dump_bool("satisfied", in->caps_issued_mask(mask, true));
+  f->dump_int("return_code", r);
+
+  f->open_array_section("caps");
+  for (const auto &pair : in->caps) {
+    f->open_object_section("cap");
+    pair.second.dump(f);
+    f->close_section();
+  }
+  f->close_section();
+
+  return r;
 }
 
 int Client::verify_reply_trace(int r, MetaSession *session,
