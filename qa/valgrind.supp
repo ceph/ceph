@@ -883,7 +883,7 @@
   obj:*libcrypto*
   ...
   fun:EVP_DecryptFinal_ex
-  fun:*ceph*crypto*onwire*AES128GCM_OnWireRxHandler*authenticated_decrypt_update_final*
+  fun:*ceph*crypto*onwire*AESGCM_OnWireRxHandler*authenticated_decrypt_update_final*
   ...
 }
 {
@@ -1083,5 +1083,15 @@
    obj:*/librgw_lancedb.so*
    ...
    fun:call_init*
+   ...
+}
+{
+   OpenSSL reachable leak via the msgr2 key exchange
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   ...
+   obj:*libcrypto*
+   ...
+   fun:*ceph*crypto*onwire*KeyExchange*
    ...
 }

@@ -18,10 +18,11 @@
 #include "CephxProtocol.h"
 #include "CephxKeyServer.h"
 #include <errno.h>
+#include <openssl/crypto.h>
+#include <algorithm>
 #include <sstream>
 #include <shared_mutex>
 
-#include "include/random.h"
 #include "common/Clock.h" // for ceph_clock_now()
 #include "common/config.h"
 #include "common/debug.h"
@@ -51,6 +52,44 @@ bool CephxServiceHandler::cipher_is_allowed(int cipher)
   return key_server->is_cipher_allowed(cipher);
 }
 
+bool CephxServiceHandler::full_response_required() const
+{
+  return cephx_full_response_required(cct, entity_name.get_type());
+}
+
+bool CephxServiceHandler::check_challenge_response(
+  CryptoKey& key,
+  CephXAuthenticate& req,
+  bool require_proof,
+  std::string& error)
+{
+  if (req.proof.length() == 0) {
+    if (require_proof) {
+      error = "no full-length response and cephx_require_version >= 3";
+      return false;
+    }
+    // the 64-bit response of older clients
+    uint64_t expected_key;
+    cephx_calc_client_server_challenge(cct, key, server_challenge,
+				       req.client_challenge, &expected_key,
+				       error);
+    return error.empty() && req.key == expected_key;
+  }
+
+  if (server_challenge_ext && !req.client_challenge_ext) {
+    error = "no 128-bit client challenge";
+    return false;
+  }
+  bufferlist expected;
+  cephx_calc_client_server_proof(cct, key, server_challenge,
+				 req.client_challenge, &expected,
+				 server_challenge_ext,
+				 req.client_challenge_ext);
+  return expected.length() == req.proof.length() &&
+    CRYPTO_memcmp(expected.c_str(), req.proof.c_str(),
+		  expected.length()) == 0;
+}
+
 int CephxServiceHandler::do_start_session(
   bool is_new_global_id,
   bufferlist *result_bl,
@@ -59,14 +98,28 @@ int CephxServiceHandler::do_start_session(
   global_id_status = is_new_global_id ? global_id_status_t::NEW_PENDING :
 					global_id_status_t::RECLAIM_PENDING;
 
-  uint64_t min = 1; // always non-zero
-  uint64_t max = std::numeric_limits<uint64_t>::max();
-  server_challenge = ceph::util::generate_random_number<uint64_t>(min, max);
+  // always non-zero
+  do {
+    cct->random()->get_bytes(reinterpret_cast<char*>(&server_challenge),
+			     sizeof(server_challenge));
+  } while (!server_challenge);
+  // cephx_require_version 3: a 128-bit challenge (BSI TR-02102-1
+  // asks for at least 120 bits).  Only clients that send the full-length
+  // response pass 3, and they all take the longer challenge.
+  server_challenge_ext = 0;
+  if (full_response_required()) {
+    do {
+      cct->random()->get_bytes(reinterpret_cast<char*>(&server_challenge_ext),
+			       sizeof(server_challenge_ext));
+    } while (!server_challenge_ext);
+  }
   ldout(cct, 10) << "start_session server_challenge "
-		 << hex << server_challenge << dec << dendl;
+		 << hex << server_challenge << " " << server_challenge_ext
+		 << dec << dendl;
 
   CephXServerChallenge ch;
   ch.server_challenge = server_challenge;
+  ch.server_challenge_ext = server_challenge_ext;
   encode(ch, *result_bl);
   return 0;
 }
@@ -218,41 +271,37 @@ int CephxServiceHandler::handle_request(
 	break;
       }      
 
-      uint64_t expected_key;
+      // a 128-bit challenge needs the full-length response, even if
+      // cephx_require_version was lowered since it was sent
+      const bool require_proof =
+	full_response_required() || server_challenge_ext;
       CryptoKey *used_key = &eauth.key;
       std::string error;
-      cephx_calc_client_server_challenge(cct, eauth.key, server_challenge,
-					 req.client_challenge, &expected_key, error);
-      if ((!cipher_is_allowed(eauth.key.get_type()) || !error.empty() ||
-	   req.key != expected_key) &&
-	  !eauth.pending_key.empty() &&
+      bool ok = cipher_is_allowed(eauth.key.get_type()) &&
+	check_challenge_response(eauth.key, req, require_proof, error);
+      if (!ok && !eauth.pending_key.empty() &&
 	  cipher_is_allowed(eauth.pending_key.get_type())) {
 	ldout(cct, 10) << "normal key failed for " << entity_name
 		       << ", trying pending_key" << dendl;
 	// try pending_key instead
 	error.clear();
-	cephx_calc_client_server_challenge(cct, eauth.pending_key,
-					   server_challenge,
-					   req.client_challenge, &expected_key,
-					   error);
-	if (error.empty()) {
+	ok = check_challenge_response(eauth.pending_key, req, require_proof,
+				      error);
+	if (ok) {
 	  used_key = &eauth.pending_key;
 	}
       }
-      if (!error.empty()) {
-	ldout(cct, 0) << " cephx_calc_client_server_challenge error: " << error << dendl;
+      if (!ok) {
+	if (!error.empty()) {
+	  ldout(cct, 0) << " challenge response from " << entity_name
+			<< " not accepted: " << error << dendl;
+	} else {
+	  ldout(cct, 0) << " unexpected key from " << entity_name << dendl;
+	}
 	ret = -EACCES;
 	break;
       }
 
-      ldout(cct, 20) << " checking key: req.key=" << hex << req.key
-	       << " expected_key=" << expected_key << dec << dendl;
-      if (req.key != expected_key) {
-        ldout(cct, 0) << " unexpected key: req.key=" << hex << req.key
-		<< " expected_key=" << expected_key << dec << dendl;
-        ret = -EACCES;
-	break;
-      }
       if (used_key == &eauth.pending_key) {
 	key_server->note_used_pending_key(entity_name, eauth.pending_key);
       }

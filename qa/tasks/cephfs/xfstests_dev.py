@@ -50,7 +50,19 @@ class XFSTestsDev(CephFSTestCase):
     def tearDown(self):
         self.del_users_and_groups()
         self.del_repos()
+        self.cleanup_unmounted_mntpts()
         super(XFSTestsDev, self).tearDown()
+
+    def cleanup_unmounted_mntpts(self):
+        """
+        xfstests-dev unmounts $TEST_DEV by its name, which is "ceph-fuse" for
+        every ceph-fuse mount, so it can unmount the mounts of this test too.
+        Whoever unwinds later skips a mount that is gone already. Remove its
+        mount point here, or teuthology can't remove its test directory.
+        """
+        for m in self.mounts:
+            if not m.is_mounted():
+                m.cleanup()
 
     def del_users_and_groups(self):
         self.mount_a.client_remote.run(args=['sudo', 'userdel', '--force',
@@ -93,16 +105,19 @@ class XFSTestsDev(CephFSTestCase):
 
         src = join(self.xfstests_repo_path, self.RESULTS_DIR)
 
-        if self.mount_a.run_shell(f'sudo stat {src}',
-                check_status=False, omit_sudo=False).returncode != 0:
+        # Don't use mount_a.run_shell() here, it runs in the mount point and
+        # xfstests-dev can have unmounted mount_a.
+        remote = self.mount_a.client_remote
+        if remote.run(args=f'sudo stat {src}', check_status=False,
+                      omit_sudo=False).returncode != 0:
             log.info(f'xfstests-dev repo contains not directory named '
                      f'"{self.RESULTS_DIR}". repo location: {self.xfstests_repo_path}')
             return
 
         std_loc = '/var/log/ceph' # standard location
         dst = join(std_loc, 'xfstests-dev-results')
-        self.mount_a.run_shell(f'sudo mkdir -p {dst}', omit_sudo=False)
-        self.mount_a.run_shell(f'sudo cp -r {src} {dst}', omit_sudo=False)
+        remote.run(args=f'sudo mkdir -p {dst}', omit_sudo=False)
+        remote.run(args=f'sudo cp -r {src} {dst}', omit_sudo=False)
         log.info(f'results dir from xfstests-dev has been saved; it was '
                  f'copied from {self.xfstests_repo_path} to {std_loc}.')
 
@@ -306,7 +321,12 @@ class XFSTestsDev(CephFSTestCase):
         """
         Generate local.config for CephFS FUSE client.
         """
-        mon_sock = self.fs.mon_manager.get_msgrv1_mon_socks()[0]
+        # a cluster can have msgr2 addresses only
+        v2_socks = self.fs.mon_manager.get_msgrv2_mon_socks()
+        if v2_socks:
+            mon_sock = 'v2:' + v2_socks[0]
+        else:
+            mon_sock = self.fs.mon_manager.get_msgrv1_mon_socks()[0]
         test_dev = 'ceph-fuse'
         scratch_dev = ''
         # XXX: Please note that ceph_fuse_bin_path is not ideally required

@@ -28,6 +28,7 @@ class CephxClientHandler : public AuthClientHandler {
 
   /* envelope protocol parameters */
   uint64_t server_challenge = 0;
+  uint64_t server_challenge_ext = 0;  // 128-bit challenge if not 0
 
   CephXTicketManager tickets;
   CephXTicketHandler* ticket_handler = nullptr;

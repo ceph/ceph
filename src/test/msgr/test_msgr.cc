@@ -52,6 +52,7 @@ typedef boost::mt11213b gen_type;
 #include "include/ceph_assert.h"
 
 #include "auth/DummyAuth.h"
+#include "msg/async/crypto_onwire.h"
 
 #define dout_subsys ceph_subsys_ms
 #undef dout_prefix
@@ -69,11 +70,18 @@ typedef boost::mt11213b gen_type;
 
 using namespace std;
 
+// A test parameter is a messenger type, optionally followed by
+// SECURE_SUFFIX: the connections then use secure-aes256 mode.  main() sets
+// ms_pfs = prefer, so secure connections also do the msgr2 key exchange
+// (SecP384r1MLKEM1024 if OpenSSL supports it), see ConnectionModeTest.
+static const std::string SECURE_SUFFIX = "/secure";
+
 class MessengerTest : public ::testing::TestWithParam<const char*> {
  public:
   DummyAuthClientServer dummy_auth;
   Messenger *server_msgr;
   Messenger *client_msgr;
+  bool secure = false;
 
   MessengerTest() : dummy_auth(g_ceph_context),
 		    server_msgr(NULL), client_msgr(NULL) {
@@ -81,7 +89,14 @@ class MessengerTest : public ::testing::TestWithParam<const char*> {
   }
   void SetUp() override {
     std::string msgr_type = GetParam();
-    lderr(g_ceph_context) << __func__ << " start set up " << msgr_type << dendl;
+    if (msgr_type.size() > SECURE_SUFFIX.size() &&
+        msgr_type.ends_with(SECURE_SUFFIX)) {
+      msgr_type.resize(msgr_type.size() - SECURE_SUFFIX.size());
+      secure = true;
+      dummy_auth.set_con_modes({CEPH_CON_MODE_SECURE_AES256});
+    }
+    lderr(g_ceph_context) << __func__ << " start set up " << msgr_type
+                          << (secure ? " (secure)" : "") << dendl;
     server_msgr = Messenger::create(g_ceph_context, msgr_type, entity_name_t::OSD(0), "server", getpid());
     client_msgr = Messenger::create(g_ceph_context, msgr_type, entity_name_t::CLIENT(-1), "client", getpid());
     server_msgr->set_default_policy(Messenger::Policy::stateless_server(0));
@@ -1020,6 +1035,237 @@ TEST(MessengerTest, AdminSocketHookLifecycle) {
   delete server_msgr;
 }
 
+// In the secure variant, both ends of a connection use secure-aes256
+// with the expected key exchange; in the default one, crc without it.
+TEST_P(MessengerTest, ConnectionModeTest) {
+  using ceph::crypto::onwire::KeyExchange;
+  FakeDispatcher cli_dispatcher(false), srv_dispatcher(true);
+  entity_addr_t bind_addr;
+  bind_addr.parse("v2:127.0.0.1");
+  server_msgr->bind(bind_addr);
+  server_msgr->add_dispatcher_head(&srv_dispatcher);
+  server_msgr->start();
+  client_msgr->add_dispatcher_head(&cli_dispatcher);
+  client_msgr->start();
+
+  ConnectionRef conn = client_msgr->connect_to(server_msgr->get_mytype(),
+                                               server_msgr->get_myaddrs());
+  {
+    ASSERT_EQ(conn->send_message(new MPing()), 0);
+    std::unique_lock l{cli_dispatcher.lock};
+    cli_dispatcher.cond.wait(l, [&] { return cli_dispatcher.got_new; });
+    cli_dispatcher.got_new = false;
+  }
+  ASSERT_TRUE(conn->is_connected());
+
+  const std::string want_mode = secure ? "secure-aes256" : "crc";
+  const std::string want_cipher = secure ? "AES-256-GCM" : "PLAIN";
+  const std::string want_kex = !secure ? "none" :
+    KeyExchange::is_group_supported(KeyExchange::GROUP_SECP384R1MLKEM1024) ?
+    "SecP384r1MLKEM1024" : "none";
+  for (auto msgr : {server_msgr, client_msgr}) {
+    std::unique_ptr<Formatter> f(Formatter::create("json"));
+    msgr->dump(f.get());
+    std::ostringstream os;
+    f->flush(os);
+    const auto dump = os.str();
+    EXPECT_THAT(dump, ::testing::HasSubstr(
+                  "\"con_mode\":\"" + want_mode + "\"")) << dump;
+    EXPECT_THAT(dump, ::testing::HasSubstr(
+                  "\"rx\":\"" + want_cipher + "\"")) << dump;
+    EXPECT_THAT(dump, ::testing::HasSubstr(
+                  "\"key_exchange\":\"" + want_kex + "\"")) << dump;
+  }
+
+  server_msgr->shutdown();
+  client_msgr->shutdown();
+  server_msgr->wait();
+  client_msgr->wait();
+}
+
+// Two messengers with their own ms_pfs settings.
+struct KexPeer {
+  boost::intrusive_ptr<CephContext> cct;
+  DummyAuthClientServer auth;
+  FakeDispatcher dispatcher;
+  std::unique_ptr<Messenger> msgr;
+
+  static CephContext* make_cct(const std::string& pfs,
+                               const std::string& groups) {
+    auto cct = new CephContext(CEPH_ENTITY_TYPE_CLIENT);
+    cct->_conf.set_val_or_die("ms_pfs", pfs);
+    cct->_conf.set_val_or_die("ms_pfs_groups", groups);
+    cct->_conf.apply_changes(nullptr);
+    common_init_finish(cct);
+    return cct;
+  }
+
+  KexPeer(bool server, const std::string& pfs, const std::string& groups)
+    : cct(make_cct(pfs, groups), false), auth(cct.get()), dispatcher(server) {
+    auth.set_con_modes({CEPH_CON_MODE_SECURE_AES256});
+    msgr.reset(Messenger::create(
+      cct.get(), "async+posix",
+      server ? entity_name_t::OSD(0) : entity_name_t::CLIENT(-1),
+      server ? "server" : "client", getpid()));
+    msgr->set_default_policy(server ? Messenger::Policy::stateless_server(0) :
+                             Messenger::Policy::lossy_client(0));
+    msgr->set_auth_client(&auth);
+    msgr->set_auth_server(&auth);
+    if (server) {
+      entity_addr_t addr;
+      addr.parse("v2:127.0.0.1");
+      msgr->bind(addr);
+    }
+    msgr->add_dispatcher_head(&dispatcher);
+    msgr->start();
+  }
+  ~KexPeer() {
+    msgr->shutdown();
+    msgr->wait();
+  }
+  std::string dump() {
+    std::unique_ptr<Formatter> f(Formatter::create("json"));
+    msgr->dump(f.get());
+    std::ostringstream os;
+    f->flush(os);
+    return os.str();
+  }
+};
+
+// Which key exchange a pair of ms_pfs settings ends up with, above all
+// that "require" on either end never ends in a connection without one.
+TEST(KeyExchangePolicyTest, OffPreferRequire) {
+  using ceph::crypto::onwire::KeyExchange;
+  for (uint16_t g : {KeyExchange::GROUP_SECP384R1MLKEM1024,
+                     KeyExchange::GROUP_MLKEM1024}) {
+    if (!KeyExchange::is_group_supported(g)) {
+      GTEST_SKIP() << "no " << KeyExchange::group_name(g);
+    }
+  }
+  const std::string hybrid = "secp384r1mlkem1024", mlkem = "mlkem1024";
+  const std::string both = mlkem + " " + hybrid;
+  struct {
+    std::string srv_pfs, srv_groups, cli_pfs, cli_groups;
+    std::string want;  // the key exchange, or "" if refused
+  } cases[] = {
+    {"off", hybrid, "off", hybrid, "none"},
+    {"off", hybrid, "prefer", hybrid, "none"},
+    {"prefer", hybrid, "off", hybrid, "none"},
+    {"prefer", hybrid, "prefer", hybrid, "SecP384r1MLKEM1024"},
+    {"prefer", hybrid, "prefer", mlkem, "none"},
+    {"prefer", both, "prefer", hybrid + " " + mlkem, "ML-KEM-1024"},
+    {"require", hybrid, "prefer", hybrid, "SecP384r1MLKEM1024"},
+    {"prefer", hybrid, "require", hybrid, "SecP384r1MLKEM1024"},
+    {"require", hybrid, "require", both, "SecP384r1MLKEM1024"},
+    // refused by the server
+    {"require", hybrid, "off", hybrid, ""},
+    {"require", hybrid, "prefer", mlkem, ""},
+    // refused by the client
+    {"off", hybrid, "require", hybrid, ""},
+    {"prefer", hybrid, "require", mlkem, ""},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE("server " + c.srv_pfs + " " + c.srv_groups + ", client " +
+                 c.cli_pfs + " " + c.cli_groups);
+    KexPeer srv(true, c.srv_pfs, c.srv_groups);
+    KexPeer cli(false, c.cli_pfs, c.cli_groups);
+    auto conn = cli.msgr->connect_to(srv.msgr->get_mytype(),
+                                     srv.msgr->get_myaddrs());
+    ASSERT_EQ(conn->send_message(new MPing()), 0);
+    std::unique_lock l{cli.dispatcher.lock};
+    const bool answered = cli.dispatcher.cond.wait_for(
+      l, c.want.empty() ? 500ms : 30s, [&] { return cli.dispatcher.got_new; });
+    l.unlock();
+    ASSERT_EQ(!c.want.empty(), answered);
+    if (answered) {
+      const auto want = "\"key_exchange\":\"" + c.want + "\"";
+      EXPECT_THAT(srv.dump(), ::testing::HasSubstr(want));
+      EXPECT_THAT(cli.dump(), ::testing::HasSubstr(want));
+    }
+    conn->mark_down();
+  }
+}
+
+// AUTH_DONE is not authenticated yet when the client uses it: one without
+// a connection secret must fail the connection, not the process.
+TEST(KeyExchangePolicyTest, NoConnectionSecret) {
+  for (const std::string pfs : {"off", "prefer"}) {
+    KexPeer srv(true, pfs, "secp384r1mlkem1024");
+    KexPeer cli(false, pfs, "secp384r1mlkem1024");
+    srv.auth.set_send_secret(false);
+    auto conn = cli.msgr->connect_to(srv.msgr->get_mytype(),
+                                     srv.msgr->get_myaddrs());
+    ASSERT_EQ(conn->send_message(new MPing()), 0);
+    std::unique_lock l{cli.dispatcher.lock};
+    EXPECT_FALSE(cli.dispatcher.cond.wait_for(
+      l, 500ms, [&] { return cli.dispatcher.got_new; }));
+    l.unlock();
+    conn->mark_down();
+  }
+}
+
+// In the secure variant main() sets a small ms_key_update_bytes, so the
+// stream keys are replaced many times; both ends must agree on the key
+// period of each direction.  The last KEY_UPDATE may still be in flight,
+// so the receiver can be one period behind.
+TEST_P(MessengerTest, KeyUpdateTest) {
+  FakeDispatcher cli_dispatcher(false), srv_dispatcher(true);
+  entity_addr_t bind_addr;
+  bind_addr.parse("v2:127.0.0.1");
+  server_msgr->bind(bind_addr);
+  server_msgr->add_dispatcher_head(&srv_dispatcher);
+  server_msgr->start();
+  client_msgr->add_dispatcher_head(&cli_dispatcher);
+  client_msgr->start();
+
+  ConnectionRef conn = client_msgr->connect_to(server_msgr->get_mytype(),
+                                               server_msgr->get_myaddrs());
+  bufferlist data;
+  data.append(std::string(4096, 'k'));
+  for (int i = 0; i < 100; i++) {
+    MPing *m = new MPing();
+    m->set_data(data);
+    ASSERT_EQ(conn->send_message(m), 0);
+    std::unique_lock l{cli_dispatcher.lock};
+    cli_dispatcher.cond.wait(l, [&] { return cli_dispatcher.got_new; });
+    cli_dispatcher.got_new = false;
+  }
+  ASSERT_TRUE(conn->is_connected());
+
+  auto periods = [](Messenger* msgr) {
+    std::unique_ptr<Formatter> f(Formatter::create("json"));
+    msgr->dump(f.get());
+    std::ostringstream os;
+    f->flush(os);
+    const auto dump = os.str();
+    auto get = [&dump](const std::string& key) -> int64_t {
+      const auto k = "\"" + key + "\":";
+      const auto pos = dump.find(k);
+      return pos == std::string::npos ? -1 :
+        std::stoll(dump.substr(pos + k.size()));
+    };
+    return std::make_pair(get("rx_key_period"), get("tx_key_period"));
+  };
+  const auto [srv_rx, srv_tx] = periods(server_msgr);
+  const auto [cli_rx, cli_tx] = periods(client_msgr);
+  if (!secure) {
+    EXPECT_EQ(-1, cli_tx);  // no encryption, no key periods
+    EXPECT_EQ(-1, srv_rx);
+  } else {
+    // 100 x 4 KiB from the client with a 16 KiB limit
+    EXPECT_GE(cli_tx, 20);
+    EXPECT_LE(srv_rx, cli_tx);
+    EXPECT_GE(srv_rx + 1, cli_tx);
+    EXPECT_LE(cli_rx, srv_tx);
+    EXPECT_GE(cli_rx + 1, srv_tx);
+  }
+
+  server_msgr->shutdown();
+  client_msgr->shutdown();
+  server_msgr->wait();
+  client_msgr->wait();
+}
+
 TEST_P(MessengerTest, SimpleTest) {
   FakeDispatcher cli_dispatcher(false), srv_dispatcher(true);
   entity_addr_t bind_addr;
@@ -1281,6 +1527,51 @@ TEST_P(MessengerTest, TimeoutTest) {
   client_msgr->shutdown();
   client_msgr->wait();
   g_ceph_context->_conf.set_val("ms_connection_idle_timeout", "900");
+}
+
+// A connection that takes over the socket of a new one from the same peer
+// must also take over its connection mode, on whichever worker thread the
+// two run.
+TEST_P(MessengerTest, ReplacedConnectionModeTest) {
+  FakeDispatcher cli_dispatcher(false), srv_dispatcher(true);
+  entity_addr_t bind_addr;
+  bind_addr.parse("v2:127.0.0.1");
+  server_msgr->set_policy(entity_name_t::TYPE_CLIENT,
+                          Messenger::Policy::stateful_server(0));
+  client_msgr->set_policy(entity_name_t::TYPE_OSD,
+                          Messenger::Policy::lossless_client(0));
+  server_msgr->bind(bind_addr);
+  server_msgr->add_dispatcher_head(&srv_dispatcher);
+  server_msgr->start();
+  client_msgr->add_dispatcher_head(&cli_dispatcher);
+  client_msgr->start();
+
+  ConnectionRef first;
+  for (int i = 0; i < 10; i++) {
+    ConnectionRef conn = client_msgr->connect_to(server_msgr->get_mytype(),
+                                                 server_msgr->get_myaddrs());
+    ASSERT_EQ(conn->send_message(new MPing()), 0);
+    {
+      std::unique_lock l{cli_dispatcher.lock};
+      cli_dispatcher.cond.wait(l, [&] { return cli_dispatcher.got_new; });
+      cli_dispatcher.got_new = false;
+    }
+    ConnectionRef server_conn = server_msgr->connect_to(
+      client_msgr->get_mytype(), srv_dispatcher.last_accept);
+    if (!first) {
+      first = server_conn;
+    }
+    // the server keeps the connection and only swaps its socket
+    ASSERT_EQ(first, server_conn);
+    ASSERT_NE(CEPH_CON_MODE_UNKNOWN, conn->get_con_mode());
+    EXPECT_EQ(conn->get_con_mode(), server_conn->get_con_mode()) << i;
+    conn->mark_down();
+  }
+
+  server_msgr->shutdown();
+  client_msgr->shutdown();
+  server_msgr->wait();
+  client_msgr->wait();
 }
 
 TEST_P(MessengerTest, StatefulTest) {
@@ -2816,7 +3107,7 @@ TEST_P(MessengerTest, MarkdownTest) {
 INSTANTIATE_TEST_SUITE_P(
   Messenger,
   MessengerTest,
-  ::testing::Values("async+posix")
+  ::testing::Values("async+posix", "async+posix/secure")
 );
 
 int main(int argc, char **argv) {
@@ -2833,6 +3124,11 @@ int main(int argc, char **argv) {
   g_ceph_context->_conf.set_val("ms_die_on_bad_msg", "true");
   g_ceph_context->_conf.set_val("ms_die_on_old_message", "true");
   g_ceph_context->_conf.set_val("ms_max_backoff", "1");
+  // a startup option: the key exchange of the secure test variant
+  g_ceph_context->_conf.set_val("ms_pfs", "prefer");
+  // replace the stream keys often in the secure variant, so that every
+  // test also runs across key updates, see KeyUpdateTest
+  g_ceph_context->_conf.set_val_or_die("ms_key_update_bytes", "16K");
   common_init_finish(g_ceph_context);
 
   ::testing::InitGoogleTest(&argc, argv);
