@@ -1348,11 +1348,32 @@ int _create_auth(
   return 0;
 }
 
+static string _lockbox_mon_cap(const uuid_d& uuid,
+                               bool has_dmcrypt_key,
+                               bool has_dmcrypt_management_key)
+{
+  auto grant = [&uuid](const char* name) {
+    return "allow command \"config-key get\" with key=\"dm-crypt/osd/" +
+           stringify(uuid) + "/" + name + "\"";
+  };
+  // LUKS-only stays byte-identical to the historical lockbox cap so
+  // `osd new` replay still matches existing client.osd-lockbox entities.
+  if (has_dmcrypt_key && has_dmcrypt_management_key) {
+    return grant("luks") + ", " + grant("management");
+  }
+  if (has_dmcrypt_key) {
+    return grant("luks");
+  }
+  return grant("management");
+}
+
 int AuthMonitor::validate_osd_new(
     int32_t id,
     const uuid_d& uuid,
     const string& cephx_secret,
     const string& lockbox_secret,
+    bool has_dmcrypt_key,
+    bool has_dmcrypt_management_key,
     auth_entity_t& cephx_entity,
     auth_entity_t& lockbox_entity,
     stringstream& ss)
@@ -1365,12 +1386,14 @@ int AuthMonitor::validate_osd_new(
     { "mon", _encode_cap("allow profile osd") },
     { "mgr", _encode_cap("allow profile osd") }
   };
-  map<string,bufferlist> lockbox_caps = {
-    { "mon", _encode_cap("allow command \"config-key get\" "
-        "with key=\"dm-crypt/osd/" +
-        stringify(uuid) +
-        "/luks\"") }
-  };
+  map<string,bufferlist> lockbox_caps;
+  if (!lockbox_secret.empty()) {
+    ceph_assert(has_dmcrypt_key || has_dmcrypt_management_key);
+    lockbox_caps = {
+      { "mon", _encode_cap(_lockbox_mon_cap(uuid, has_dmcrypt_key,
+                                            has_dmcrypt_management_key)) }
+    };
+  }
 
   bool has_lockbox = !lockbox_secret.empty();
 
