@@ -112,7 +112,7 @@ NetworkStack::NetworkStack(CephContext *c)
 
 void NetworkStack::start()
 {
-  std::unique_lock<decltype(pool_spin)> lk(pool_spin);
+  std::unique_lock lk(pool_lock);
 
   if (started) {
     return ;
@@ -139,7 +139,7 @@ Worker* NetworkStack::get_worker()
   unsigned min_load = std::numeric_limits<int>::max();
   Worker* current_best = nullptr;
 
-  std::lock_guard lk(pool_spin);
+  std::lock_guard lk(pool_lock);
   // find worker with least references
   // tempting case is returning on references == 0, but in reality
   // this will happen so rarely that there's no need for special case.
@@ -152,7 +152,7 @@ Worker* NetworkStack::get_worker()
   }
 
   ceph_assert(current_best);
-  // take the reference before dropping pool_spin: otherwise a concurrent
+  // take the reference before dropping pool_lock: otherwise a concurrent
   // caller can still see the old count and pick the same worker, leaving
   // the connections unevenly spread across the workers.
   ++current_best->references;
@@ -161,7 +161,7 @@ Worker* NetworkStack::get_worker()
 
 void NetworkStack::stop()
 {
-  std::lock_guard lk(pool_spin);
+  std::lock_guard lk(pool_lock);
   unsigned i = 0;
   for (Worker* worker : workers) {
     worker->done.store(true, std::memory_order_relaxed);
@@ -194,13 +194,13 @@ void NetworkStack::drain()
 {
   ldout(cct, 30) << __func__ << " started." << dendl;
   pthread_t cur = pthread_self();
-  pool_spin.lock();
+  pool_lock.lock();
   C_drain drain(get_num_worker());
   for (Worker* worker : workers) {
     ceph_assert(cur != worker->center.get_owner());
     worker->center.dispatch_event_external(EventCallbackRef(&drain));
   }
-  pool_spin.unlock();
+  pool_lock.unlock();
   drain.wait();
   ldout(cct, 30) << __func__ << " end." << dendl;
 }

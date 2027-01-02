@@ -1066,6 +1066,25 @@ TEST_P(NetworkWorkerTest, GetWorkerBalanceTest) {
   }
 }
 
+TEST_P(NetworkWorkerTest, ConcurrentDrainTest) {
+  // a daemon that shuts down drains the stack from two threads at once:
+  // Messenger::shutdown() in one, Messenger::wait() in the other. Neither
+  // may keep the other from running, also when only one thread can run at
+  // a time (valgrind).
+  const unsigned rounds = 200;
+  auto start = ceph::coarse_mono_clock::now();
+  std::vector<std::thread> threads;
+  for (unsigned i = 0; i < 2; ++i) {
+    threads.emplace_back([this] {
+      for (unsigned round = 0; round < rounds; ++round)
+        stack->drain();
+    });
+  }
+  for (auto &t : threads)
+    t.join();
+  ASSERT_LT(ceph::coarse_mono_clock::now() - start, std::chrono::seconds(60));
+}
+
 TEST_P(NetworkWorkerTest, StressTest) {
   StressFactory factory(stack, get_addr(), 16, 16, 10000, 1024);
   StressFactory *f = &factory;
