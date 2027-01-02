@@ -744,6 +744,8 @@ Description: debugging symbols for ceph-mgr
 Package: ceph-exporter
 Architecture: linux-any
 Depends: ceph-base (= ${binary:Version}),
+         ${misc:Depends},
+         ${shlibs:Depends},
 Description: metrics exporter for the ceph distributed storage system
  Ceph is a massively scalable, open-source, distributed
  storage system that runs on commodity hardware and delivers object,
@@ -1435,6 +1437,7 @@ Package: libcephfs-daemon
 Architecture: linux-any
 Depends: libcephfs2 (= ${binary:Version}),
          ${misc:Depends},
+         ${shlibs:Depends},
 Description: Libcephfs proxy daemon
  Ceph is a massively scalable, open-source, distributed
  storage system that runs on commodity hardware and delivers object,
