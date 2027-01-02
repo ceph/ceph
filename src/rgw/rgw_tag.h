@@ -59,7 +59,9 @@ protected:
       } catch (buffer::error&) {
         throw e;
       }
-      if (raw.empty() || set_from_string(raw) < 0) {
+      // These strings were stored verbatim from x-amz-tagging, which may
+      // repeat a key: keep such objects readable.
+      if (raw.empty() || set_from_string(raw, true) < 0) {
         throw e;
       }
     }
@@ -69,9 +71,11 @@ protected:
   static std::list<RGWObjTags> generate_test_instances();
   void add_tag(const std::string& key, const std::string& val="");
   void emplace_tag(std::string&& key, std::string&& val);
-  int check_and_add_tag(const std::string& key, const std::string& val="");
+  int check_and_add_tag(const std::string& key, const std::string& val="",
+                        bool allow_duplicate_key=false);
   size_t count() const {return tag_map.size();}
-  int set_from_string(const std::string& input);
+  int set_from_string(const std::string& input,
+                      bool allow_duplicate_keys=false);
   void clear() { tag_map.clear(); }
   bool empty() const noexcept { return tag_map.empty(); }
   const tag_map_t& get_tags() const {return tag_map;}
