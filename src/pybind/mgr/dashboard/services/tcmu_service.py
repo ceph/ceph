@@ -4,10 +4,7 @@ from dashboard.services.ceph_service import CephService
 
 from .. import mgr
 
-try:
-    from typing import Dict
-except ImportError:
-    pass  # Just for type checking
+from typing import Dict
 
 
 SERVICE_TYPE = 'tcmu-runner'

@@ -235,12 +235,6 @@ class AnnotatedDataTextOutputFormatter(OutputFormatter):
 
         return not isinstance(value[0], primitives)
 
-    def _select_list_field(self, data: Dict) -> Optional[str]:
-        for key, value in data.items():
-            if self._is_list_of_complex_type(value):
-                return key
-        return None
-
     def is_namedtuple_type(self, obj):
         return isinstance(obj, type) and issubclass(obj, tuple) and hasattr(obj, '_fields')
 

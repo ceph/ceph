@@ -6,10 +6,7 @@ import logging
 
 from requests.auth import HTTPBasicAuth
 
-try:
-    from urlparse import urlparse
-except ImportError:
-    from urllib.parse import urlparse
+from urllib.parse import urlparse
 
 from ..rest_client import RestClient
 from ..settings import Settings

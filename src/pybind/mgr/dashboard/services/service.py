@@ -3,10 +3,7 @@ import logging
 import time
 from subprocess import SubprocessError
 
-try:
-    from typing import Optional, Tuple
-except ImportError:
-    pass  # For typing only
+from typing import Optional, Tuple
 
 from .. import mgr
 from ..exceptions import DashboardException
