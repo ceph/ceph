@@ -418,7 +418,10 @@ void RGWPSCreateTopicOp::execute(optional_yield y) {
   // if we already have an existing persistent queue - do nothing - resharding not supported
   // if we don't have a persistent queue already, just make shards or a single based on dest's num_shards from config
 
-  const bool already_persistent = topic && topic_needs_queue(topic->dest); 
+  // a topic keeps a persistent queue only if it is its own: an
+  // auto-generated topic carries the queue of the topic it was generated from
+  const bool already_persistent = topic && topic_needs_queue(topic->dest) &&
+      topic_owns_queue(get_account_or_tenant(s->owner.id), *topic);
   if (!already_persistent && topic_needs_queue(dest)) {
     // initialize the persistent queue's location, using ':' as the namespace
     // delimiter because its inclusion in a TopicName would break ARNs
@@ -905,8 +908,11 @@ void RGWPSSetTopicAttributesOp::execute(optional_yield y) {
       return;
     }
   }
-  // don't add a persistent queue if we already have one
-  const bool already_persistent = topic_needs_queue(result.dest);
+  // don't add a persistent queue if we already have one. a topic removes or
+  // keeps a persistent queue only if it is its own: an auto-generated topic
+  // carries the queue of the topic it was generated from
+  const bool already_persistent = topic_needs_queue(result.dest) &&
+      topic_owns_queue(topic_arn.account, result);
   if (!already_persistent && topic_needs_queue(dest)) {
     // initialize the persistent queue's location, using ':' as the namespace
     // delimiter because its inclusion in a TopicName would break ARNs
@@ -1134,12 +1140,13 @@ int RGWHandler_REST_PSTopic_AWS::authorize(const DoutPrefixProvider* dpp, option
   return 0;
 }
 
-int remove_notification_by_topic(const DoutPrefixProvider *dpp, const std::string& topic_name, const RGWPubSub::Bucket& b, optional_yield y, const RGWPubSub& ps) {
+int remove_notification_by_topic(const DoutPrefixProvider *dpp, const rgw_pubsub_topic& generated, const RGWPubSub::Bucket& b, optional_yield y, const RGWPubSub& ps) {
+  const std::string& topic_name = generated.name;
   int op_ret = b.remove_notification(dpp, topic_name, y);
   if (op_ret < 0) {
     ldpp_dout(dpp, 1) << "failed to remove notification of topic '" << topic_name << "', ret=" << op_ret << dendl;
   }
-  op_ret = ps.remove_topic(dpp, topic_name, y);
+  op_ret = ps.remove_topic(dpp, topic_name, y, &generated);
   if (op_ret < 0) {
     ldpp_dout(dpp, 1) << "failed to remove auto-generated topic '" << topic_name << "', ret=" << op_ret << dendl;
   }
@@ -1149,7 +1156,7 @@ int remove_notification_by_topic(const DoutPrefixProvider *dpp, const std::strin
 int delete_all_notifications(const DoutPrefixProvider *dpp, const rgw_pubsub_bucket_topics& bucket_topics, const RGWPubSub::Bucket& b, optional_yield y, const RGWPubSub& ps) {
   // delete all notifications of on a bucket
   for (const auto& topic : bucket_topics.topics) {
-    const auto op_ret = remove_notification_by_topic(dpp, topic.first, b, y, ps);
+    const auto op_ret = remove_notification_by_topic(dpp, topic.second.topic, b, y, ps);
     if (op_ret < 0) {
       return op_ret;
     }
@@ -1335,6 +1342,36 @@ void RGWPSCreateNotifOp::execute(optional_yield y) {
     return;
   }
 
+  const auto refuse = [this] (const std::string& unique_topic_name,
+                              const std::string& notif_name) {
+    s->err.message = fmt::format(
+        "Topic '{}' exists: the topic of notification '{}' would replace it, "
+        "use another notification Id", unique_topic_name, notif_name);
+    op_ret = -EINVAL;
+  };
+  // refuse before anything is written when a topic to be generated has the
+  // name of a topic that was not auto-generated. create_topic() checks again
+  // under its write
+  rgw_pubsub_topics existing_topics;
+  op_ret = ps.get_topics_v1(this, existing_topics, y);
+  if (op_ret < 0 && op_ret != -ENOENT) {
+    ldpp_dout(this, 1) << "failed to read topics, ret=" << op_ret << dendl;
+    return;
+  }
+  op_ret = 0;
+  for (const auto& c : configurations.list) {
+    const auto arn = rgw::ARN::parse(c.topic_arn);
+    if (!arn) { // already validated above
+      continue;
+    }
+    const auto unique_topic_name = topic_to_unique(arn->resource, c.id);
+    if (const auto t = existing_topics.topics.find(unique_topic_name);
+        t != existing_topics.topics.end() && !is_auto_generated_topic(t->second)) {
+      refuse(unique_topic_name, c.id);
+      return;
+    }
+  }
+
   for (const auto& c : configurations.list) {
     const auto& notif_name = c.id;
 
@@ -1362,7 +1399,12 @@ void RGWPSCreateNotifOp::execute(optional_yield y) {
     // ARN is cached to make the "GET" method faster
     op_ret = ps.create_topic(this, unique_topic_name, topic_info.dest,
                              topic_info.arn, topic_info.opaque_data,
-                             s->owner.id, topic_info.policy_text, y);
+                             s->owner.id, topic_info.policy_text, y,
+                             /*auto_generated=*/true);
+    if (op_ret == -EEXIST) {
+      refuse(unique_topic_name, notif_name);
+      return;
+    }
     if (op_ret < 0) {
       ldpp_dout(this, 1) << "failed to auto-generate unique topic '" << unique_topic_name << 
         "', ret=" << op_ret << dendl;
@@ -1538,8 +1580,7 @@ void RGWPSDeleteNotifOp::execute(optional_yield y) {
     // delete a specific notification
     const auto unique_topic = find_unique_topic(bucket_topics, notif_name);
     if (unique_topic) {
-      const auto unique_topic_name = unique_topic->topic.name;
-      op_ret = remove_notification_by_topic(this, unique_topic_name, b, y, ps);
+      op_ret = remove_notification_by_topic(this, unique_topic->topic, b, y, ps);
       return;
     }
     // notification to be removed is not found - considered success

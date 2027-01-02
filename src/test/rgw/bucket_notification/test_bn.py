@@ -738,18 +738,18 @@ def connection2():
     return conn
 
 
-def another_user(user=None, tenant=None, account=None):
+def another_user(user=None, tenant=None, account=None, display_name='Superman'):
     access_key = str(time.time())
     secret_key = str(time.time())
     uid = user or UID_PREFIX + str(time.time())
-    cmd = ['user', 'create', '--uid', uid, '--access-key', access_key, '--secret-key', secret_key, '--display-name', 'Superman']
+    cmd = ['user', 'create', '--uid', uid, '--access-key', access_key, '--secret-key', secret_key, '--display-name', display_name]
     arn = f'arn:aws:iam:::user/{uid}'
     if tenant:
         cmd += ['--tenant', tenant]
         arn = f'arn:aws:iam::{tenant}:user/{uid}'
     if account:
         cmd += ['--account-id', account, '--account-root']
-        arn = f'arn:aws:iam::{account}:user/Superman'
+        arn = f'arn:aws:iam::{account}:user/{display_name}'
 
     _, rc = admin(cmd, get_config_cluster())
     assert rc == 0
@@ -4801,6 +4801,201 @@ def test_list_topics_v1():
         tenant_topic_conf.del_config(tenant_topic_arn2)
 
 
+@pytest.mark.basic_test
+def test_notification_v1_keeps_existing_topic():
+    """ test that a v1 notification does not overwrite a topic named like its auto-generated topic """
+    if get_config_cluster() == 'noname':
+        pytest.skip('realm is needed')
+    conn1 = connection()
+    conn2, _ = another_user()
+    zonegroup = get_config_zonegroup()
+    bucket_name = gen_bucket_name()
+    topic_name = bucket_name + TOPIC_SUFFIX
+    notification_name = bucket_name + NOTIFICATION_SUFFIX
+    # a v1 notification generates a topic named <notification id>_<topic name>
+    existing_topic_name = notification_name + '_' + topic_name
+    endpoint_address1 = 'http://127.0.0.1:9001'
+    endpoint_address2 = 'http://127.0.0.1:9002'
+
+    zonegroup_modify_feature(enable=False, feature_name=zonegroup_feature_notification_v2)
+
+    topic_conf1 = PSTopicS3(conn1, existing_topic_name, zonegroup,
+                            endpoint_args='push-endpoint=' + endpoint_address1)
+    topic_arn1 = topic_conf1.set_config()
+    topic_conf2 = PSTopicS3(conn2, topic_name, zonegroup,
+                            endpoint_args='push-endpoint=' + endpoint_address2)
+    topic_arn2 = topic_conf2.set_config()
+    conn2.create_bucket(bucket_name)
+    s3_notification_conf = PSNotificationS3(conn2, bucket_name, [{'Id': notification_name,
+                                                                  'TopicArn': topic_arn2,
+                                                                  'Events': []}])
+    try:
+        try:
+            s3_notification_conf.set_config()
+            assert False, "'InvalidArgument' error is expected"
+        except ClientError as err:
+            assert err.response['Error']['Code'] == 'InvalidArgument'
+
+        # the existing topic keeps its owner and its endpoint
+        result, status = topic_conf1.get_config()
+        assert status == 200
+        assert endpoint_address1 == result['GetTopicResponse']['GetTopicResult']['Topic']['EndPoint']['EndpointAddress']
+
+        # another notification Id is accepted
+        s3_notification_conf = PSNotificationS3(conn2, bucket_name, [{'Id': notification_name + '2',
+                                                                      'TopicArn': topic_arn2,
+                                                                      'Events': []}])
+        _, status = s3_notification_conf.set_config()
+        assert status == 200
+    finally:
+        s3_notification_conf.del_config()
+        topic_conf2.del_config()
+        topic_conf1.del_config()
+        conn2.delete_bucket(bucket_name)
+
+
+@pytest.mark.basic_test
+def test_notification_v1_removal_keeps_other_topic():
+    """ test that removing a v1 notification does not remove a topic created over its generated topic """
+    if get_config_cluster() == 'noname':
+        pytest.skip('realm is needed')
+    conn1 = connection()
+    conn2, _ = another_user()
+    zonegroup = get_config_zonegroup()
+    bucket_name = gen_bucket_name()
+    topic_name = bucket_name + TOPIC_SUFFIX
+    notification_name = bucket_name + NOTIFICATION_SUFFIX
+    generated_topic_name = notification_name + '_' + topic_name
+    endpoint_address1 = 'http://127.0.0.1:9001'
+    endpoint_address2 = 'http://127.0.0.1:9002'
+
+    zonegroup_modify_feature(enable=False, feature_name=zonegroup_feature_notification_v2)
+
+    # the generated topic copies this policy, which lets anyone update it
+    topic_conf2 = PSTopicS3(conn2, topic_name, zonegroup,
+                            endpoint_args='push-endpoint=' + endpoint_address2,
+                            policy_text=allow_topic_action('*', 'sns:CreateTopic', generated_topic_name))
+    topic_arn2 = topic_conf2.set_config()
+    conn2.create_bucket(bucket_name)
+    s3_notification_conf = PSNotificationS3(conn2, bucket_name, [{'Id': notification_name,
+                                                                  'TopicArn': topic_arn2,
+                                                                  'Events': []}])
+    _, status = s3_notification_conf.set_config()
+    assert status == 200
+    # the first user creates a topic of the generated topic's name over it
+    topic_conf1 = PSTopicS3(conn1, generated_topic_name, zonegroup,
+                            endpoint_args='push-endpoint=' + endpoint_address1)
+    topic_conf1.set_config()
+    try:
+        # removing the notification leaves the first user's topic
+        s3_notification_conf.del_config()
+        result, status = topic_conf1.get_config()
+        assert status == 200
+        assert endpoint_address1 == result['GetTopicResponse']['GetTopicResult']['Topic']['EndPoint']['EndpointAddress']
+    finally:
+        topic_conf1.del_config()
+        topic_conf2.del_config()
+        conn2.delete_bucket(bucket_name)
+
+
+@pytest.mark.basic_test
+def test_notification_v1_removal_keeps_queue():
+    """ test that removing a v1 notification does not remove the queue of the persistent topic it names """
+    if get_config_cluster() == 'noname':
+        pytest.skip('realm is needed')
+    conn1 = connection()
+    conn2, _ = another_user()
+    zonegroup = get_config_zonegroup()
+    bucket_name = gen_bucket_name()
+    topic_name = bucket_name + TOPIC_SUFFIX
+    notification_name = bucket_name + NOTIFICATION_SUFFIX
+
+    zonegroup_modify_feature(enable=False, feature_name=zonegroup_feature_notification_v2)
+
+    topic_conf = PSTopicS3(conn1, topic_name, zonegroup,
+                           endpoint_args='push-endpoint=http://127.0.0.1:9001&persistent=true')
+    topic_arn = topic_conf.set_config()
+    # another user configures, then removes, a notification on its own bucket
+    # that names the first user's topic
+    conn2.create_bucket(bucket_name)
+    s3_notification_conf = PSNotificationS3(conn2, bucket_name, [{'Id': notification_name,
+                                                                  'TopicArn': topic_arn,
+                                                                  'Events': []}])
+    _, status = s3_notification_conf.set_config()
+    assert status == 200
+    try:
+        s3_notification_conf.del_config()
+        # the topic's queue is still there
+        get_stats_persistent_topic(topic_name)
+    finally:
+        topic_conf.del_config()
+        conn2.delete_bucket(bucket_name)
+
+
+def notification_v1_generated_topic_keeps_queue(change):
+    """ a user changes the topic its v1 notification generated: the persistent
+    queue of the topic the notification names stays """
+    if get_config_cluster() == 'noname':
+        pytest.skip('realm is needed')
+    conn1 = connection()
+    conn2, _ = another_user()
+    zonegroup = get_config_zonegroup()
+    bucket_name = gen_bucket_name()
+    topic_name = bucket_name + TOPIC_SUFFIX
+    notification_name = bucket_name + NOTIFICATION_SUFFIX
+    generated_topic_name = notification_name + '_' + topic_name
+    generated_topic_arn = 'arn:aws:sns:' + zonegroup + '::' + generated_topic_name
+
+    zonegroup_modify_feature(enable=False, feature_name=zonegroup_feature_notification_v2)
+
+    topic_conf = PSTopicS3(conn1, topic_name, zonegroup,
+                           endpoint_args='push-endpoint=http://127.0.0.1:9001&persistent=true')
+    topic_arn = topic_conf.set_config()
+    conn2.create_bucket(bucket_name)
+    s3_notification_conf = PSNotificationS3(conn2, bucket_name, [{'Id': notification_name,
+                                                                  'TopicArn': topic_arn,
+                                                                  'Events': []}])
+    _, status = s3_notification_conf.set_config()
+    assert status == 200
+    generated_topic_conf = PSTopicS3(conn2, generated_topic_name, zonegroup,
+                                     endpoint_args='push-endpoint=http://127.0.0.1:9002&persistent=true')
+    try:
+        if change == 'persistent':
+            generated_topic_conf.set_attributes(attribute_name='persistent', attribute_val='false',
+                                                topic_arn=generated_topic_arn)
+        elif change == 'endpoint':
+            generated_topic_conf.set_attributes(attribute_name='push-endpoint', attribute_val='',
+                                                topic_arn=generated_topic_arn)
+        else:
+            # a topic created over the generated one, then deleted
+            generated_topic_conf.set_config()
+            generated_topic_conf.del_config(topic_arn=generated_topic_arn)
+        # the first user's topic still has its queue
+        get_stats_persistent_topic(topic_name)
+    finally:
+        s3_notification_conf.del_config()
+        topic_conf.del_config()
+        conn2.delete_bucket(bucket_name)
+
+
+@pytest.mark.basic_test
+def test_notification_v1_generated_topic_not_persistent_keeps_queue():
+    """ test that making a v1 notification's generated topic non-persistent keeps the named topic's queue """
+    notification_v1_generated_topic_keeps_queue('persistent')
+
+
+@pytest.mark.basic_test
+def test_notification_v1_generated_topic_no_endpoint_keeps_queue():
+    """ test that clearing a v1 notification's generated topic's endpoint keeps the named topic's queue """
+    notification_v1_generated_topic_keeps_queue('endpoint')
+
+
+@pytest.mark.basic_test
+def test_notification_v1_topic_over_generated_topic_keeps_queue():
+    """ test that a topic created over a v1 notification's generated topic, then deleted, keeps the named topic's queue """
+    notification_v1_generated_topic_keeps_queue('create')
+
+
 def topic_permissions(another_tenant=""):
     """ test topic set/get/delete permissions """
     conn1 = connection()
@@ -4997,6 +5192,267 @@ def test_topic_no_permissions():
     topic_conf.del_config()
     # delete the bucket
     conn2.delete_bucket(bucket_name)
+
+
+def http_receiver():
+    """ start an http server on a random port, return it and its address """
+    host = get_ip()
+    port = random.randint(10000, 20000)
+    http_server = HTTPServerWithEvents((host, port))
+    return http_server, 'http://'+host+':'+str(port)
+
+
+def http_topic_and_notification(conn, bucket_name, topic_policy=None):
+    """ create a bucket, an http topic and a notification of the bucket with the topic """
+    zonegroup = get_config_zonegroup()
+    bucket = conn.create_bucket(bucket_name)
+    topic_name = bucket_name + TOPIC_SUFFIX
+    http_server, endpoint_address = http_receiver()
+    topic_conf = PSTopicS3(conn, topic_name, zonegroup, endpoint_args='push-endpoint='+endpoint_address,
+                           policy_text=topic_policy)
+    topic_arn = topic_conf.set_config()
+    notification_name = bucket_name + NOTIFICATION_SUFFIX
+    topic_conf_list = [{'Id': notification_name, 'TopicArn': topic_arn,
+                        'Events': ['s3:ObjectCreated:*']
+                       }]
+    s3_notification_conf = PSNotificationS3(conn, bucket_name, topic_conf_list)
+    _, status = s3_notification_conf.set_config()
+    assert status/100 == 2
+    return bucket, topic_conf, s3_notification_conf, http_server
+
+
+def put_object_and_wait(bucket, key_name):
+    """ upload an object and wait for its notification to be pushed """
+    key = bucket.new_key(key_name)
+    key.set_contents_from_string('bar')
+    print('wait for 5sec for the messages...')
+    time.sleep(5)
+    return key
+
+
+def allow_topic_action(principal_arn, action, topic_name):
+    """ topic policy that allows a principal one action on the topic """
+    return json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "Statement",
+                "Effect": "Allow",
+                "Principal": {"AWS": principal_arn},
+                "Action": [action],
+                "Resource": f"arn:aws:sns:{get_config_zonegroup()}::{topic_name}"
+            }
+        ]
+    })
+
+
+@pytest.mark.http_test
+def test_notification_topic_recreated_by_owner_http():
+    """ test that a notification keeps delivering after the owner of its topic
+    deletes the topic and creates it again """
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    bucket, topic_conf, s3_notification_conf, http_server = \
+        http_topic_and_notification(conn, bucket_name)
+
+    key = put_object_and_wait(bucket, 'before')
+    http_server.verify_s3_events([key], exact_match=True)
+
+    topic_conf.del_config()
+    topic_conf.set_config()
+
+    key = put_object_and_wait(bucket, 'after')
+    http_server.verify_s3_events([key], exact_match=True)
+
+    # cleanup
+    s3_notification_conf.del_config()
+    topic_conf.del_config()
+    delete_all_objects(conn, bucket_name)
+    conn.delete_bucket(bucket_name)
+    http_server.close()
+
+
+@pytest.mark.http_test
+def test_notification_topic_recreated_in_account_http():
+    """ test that a notification keeps delivering after another user of the
+    account that owns its topic deletes the topic and creates it again """
+    bucket_name = gen_bucket_name()
+    account = 'RGW' + ''.join(random.choice(string.digits) for _ in range(17))
+    _, rc = admin(['account', 'create', '--account-id', account, '--account-name', bucket_name],
+                  get_config_cluster())
+    assert rc == 0
+    conn1, _ = another_user(account=account)
+    conn2, _ = another_user(account=account, display_name='Superwoman')
+    bucket, topic_conf, s3_notification_conf, http_server = \
+        http_topic_and_notification(conn1, bucket_name)
+
+    key = put_object_and_wait(bucket, 'before')
+    http_server.verify_s3_events([key], exact_match=True)
+
+    # the other user of the account deletes the topic and creates it again
+    topic_conf2 = PSTopicS3(conn2, topic_conf.topic_name, get_config_zonegroup(),
+                            endpoint_args='push-endpoint='+topic_conf.attributes['push-endpoint'])
+    topic_conf2.del_config(topic_arn=topic_conf.topic_arn)
+    assert topic_conf2.set_config() == topic_conf.topic_arn
+    assert get_topic(topic_conf.topic_name, account)['owner'] == account
+
+    key = put_object_and_wait(bucket, 'after')
+    http_server.verify_s3_events([key], exact_match=True)
+
+    # cleanup
+    s3_notification_conf.del_config()
+    topic_conf.del_config()
+    delete_all_objects(conn1, bucket_name)
+    conn1.delete_bucket(bucket_name)
+    http_server.close()
+
+
+@pytest.mark.http_test
+def test_notification_topic_recreated_by_another_user_http():
+    """ test that a notification does not deliver to a topic of the same name
+    that another user creates after the topic was deleted, until the
+    notification is configured again """
+    conn1 = connection()
+    conn2, _ = another_user()
+    bucket_name = gen_bucket_name()
+    bucket, topic_conf, s3_notification_conf, http_server = \
+        http_topic_and_notification(conn1, bucket_name)
+
+    key = put_object_and_wait(bucket, 'before')
+    http_server.verify_s3_events([key], exact_match=True)
+
+    topic_conf.del_config()
+    http_server2, endpoint_address2 = http_receiver()
+    topic_conf2 = PSTopicS3(conn2, topic_conf.topic_name, get_config_zonegroup(),
+                            endpoint_args='push-endpoint='+endpoint_address2)
+    assert topic_conf2.set_config() == topic_conf.topic_arn
+
+    put_object_and_wait(bucket, 'after_recreation')
+    assert http_server.get_and_reset_events() == []
+    assert http_server2.get_and_reset_events() == []
+
+    # once configured again, the notification delivers to the new topic
+    _, status = s3_notification_conf.set_config()
+    assert status/100 == 2
+    key = put_object_and_wait(bucket, 'after_configuration')
+    http_server2.verify_s3_events([key], exact_match=True)
+    assert http_server.get_and_reset_events() == []
+
+    # cleanup
+    s3_notification_conf.del_config()
+    topic_conf2.del_config()
+    delete_all_objects(conn1, bucket_name)
+    conn1.delete_bucket(bucket_name)
+    http_server.close()
+    http_server2.close()
+
+
+@pytest.mark.http_test
+def test_notification_topic_updated_by_owner_http():
+    """ test that a notification delivers to the new endpoint after the owner
+    of its topic updates the topic with CreateTopic """
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    bucket, topic_conf, s3_notification_conf, http_server = \
+        http_topic_and_notification(conn, bucket_name)
+
+    http_server2, endpoint_address2 = http_receiver()
+    topic_conf2 = PSTopicS3(conn, topic_conf.topic_name, get_config_zonegroup(),
+                            endpoint_args='push-endpoint='+endpoint_address2)
+    assert topic_conf2.set_config() == topic_conf.topic_arn
+
+    key = put_object_and_wait(bucket, 'after_update')
+    http_server2.verify_s3_events([key], exact_match=True)
+    assert http_server.get_and_reset_events() == []
+
+    # cleanup
+    s3_notification_conf.del_config()
+    topic_conf2.del_config()
+    delete_all_objects(conn, bucket_name)
+    conn.delete_bucket(bucket_name)
+    http_server.close()
+    http_server2.close()
+
+
+@pytest.mark.http_test
+def test_notification_topic_updated_by_another_user_http():
+    """ test that a CreateTopic update by another user that the topic's policy
+    allows makes that user the owner, and that the notifications configured
+    with the topic stop delivering to it until they are configured again """
+    conn1 = connection()
+    conn2, arn2 = another_user()
+    bucket_name = gen_bucket_name()
+    topic_name = bucket_name + TOPIC_SUFFIX
+    topic_policy = allow_topic_action(arn2, 'sns:CreateTopic', topic_name)
+    bucket, topic_conf, s3_notification_conf, http_server = \
+        http_topic_and_notification(conn1, bucket_name, topic_policy)
+
+    http_server2, endpoint_address2 = http_receiver()
+    topic_conf2 = PSTopicS3(conn2, topic_name, get_config_zonegroup(),
+                            endpoint_args='push-endpoint='+endpoint_address2)
+    assert topic_conf2.set_config() == topic_conf.topic_arn
+    assert get_topic(topic_name)['owner'] == arn2.split('/')[-1]
+
+    # the earlier owner no longer controls the topic
+    try:
+        topic_conf.set_attributes(attribute_name='push-endpoint',
+                                  attribute_val=topic_conf.attributes['push-endpoint'])
+        assert False, "'AuthorizationError' error is expected"
+    except ClientError as err:
+        assert err.response['Error']['Code'] == 'AuthorizationError'
+
+    put_object_and_wait(bucket, 'after_update')
+    assert http_server.get_and_reset_events() == []
+    assert http_server2.get_and_reset_events() == []
+
+    # once configured again, the notification delivers to the topic of its new owner
+    _, status = s3_notification_conf.set_config()
+    assert status/100 == 2
+    key = put_object_and_wait(bucket, 'after_configuration')
+    http_server2.verify_s3_events([key], exact_match=True)
+
+    # cleanup
+    s3_notification_conf.del_config()
+    topic_conf2.del_config()
+    delete_all_objects(conn1, bucket_name)
+    conn1.delete_bucket(bucket_name)
+    http_server.close()
+    http_server2.close()
+
+
+@pytest.mark.http_test
+def test_notification_topic_attributes_set_by_another_user_http():
+    """ test that SetTopicAttributes by another user that the topic's policy
+    allows keeps the topic's owner, and that the notification delivers to the
+    new endpoint """
+    conn1 = connection()
+    conn2, arn2 = another_user()
+    bucket_name = gen_bucket_name()
+    topic_name = bucket_name + TOPIC_SUFFIX
+    topic_policy = allow_topic_action(arn2, 'sns:SetTopicAttributes', topic_name)
+    bucket, topic_conf, s3_notification_conf, http_server = \
+        http_topic_and_notification(conn1, bucket_name, topic_policy)
+    owner = get_topic(topic_name)['owner']
+
+    http_server2, endpoint_address2 = http_receiver()
+    topic_conf2 = PSTopicS3(conn2, topic_name, get_config_zonegroup())
+    status = topic_conf2.set_attributes(attribute_name='push-endpoint',
+                                        attribute_val=endpoint_address2,
+                                        topic_arn=topic_conf.topic_arn)
+    assert status == 200
+    assert get_topic(topic_name)['owner'] == owner
+
+    key = put_object_and_wait(bucket, 'after_set_attributes')
+    http_server2.verify_s3_events([key], exact_match=True)
+    assert http_server.get_and_reset_events() == []
+
+    # cleanup
+    s3_notification_conf.del_config()
+    topic_conf.del_config()
+    delete_all_objects(conn1, bucket_name)
+    conn1.delete_bucket(bucket_name)
+    http_server.close()
+    http_server2.close()
 
 
 def kafka_security(security_type, mechanism='PLAIN', use_topic_attrs_for_creds=False,

@@ -605,14 +605,22 @@ public:
   // create a topic with a name only
   // if the topic already exists it is a no-op (considered success)
   // return 0 on success, error code otherwise
+  // with |auto_generated|, the topic is the one a v1 notification generates,
+  // and -EEXIST is returned instead of overwriting a topic that was not
+  // auto-generated
   int create_topic(const DoutPrefixProvider* dpp, const std::string& name,
                    const rgw_pubsub_dest& dest, const std::string& arn,
                    const std::string& opaque_data, const rgw_owner& owner,
-                   const std::string& policy_text, optional_yield y) const;
+                   const std::string& policy_text, optional_yield y,
+                   bool auto_generated = false) const;
   // remove a topic according to its name
   // if the topic does not exists it is a no-op (considered success)
   // return 0 on success, error code otherwise
-  int remove_topic(const DoutPrefixProvider *dpp, const std::string& name, optional_yield y) const;
+  // with |generated|, the copy of its auto-generated topic that a v1
+  // notification stored, the topic is removed only while it is still that
+  // notification's auto-generated topic, and is otherwise left in place
+  int remove_topic(const DoutPrefixProvider *dpp, const std::string& name, optional_yield y,
+                   const rgw_pubsub_topic* generated = nullptr) const;
 };
 
 namespace rgw::notify {
@@ -665,6 +673,19 @@ namespace rgw::notify {
 
 std::string topic_to_unique(const std::string& topic,
                             const std::string& notification);
+
+// a v1 notification is stored with a topic that it auto-generates, named by
+// topic_to_unique(), which delivers to the topic named by dest.arn_topic. any
+// other topic has its own name in dest.arn_topic
+bool is_auto_generated_topic(const rgw_pubsub_topic& topic);
+
+// whether the persistent queue that |topic|'s destination names is the
+// topic's own. CreateTopic and SetTopicAttributes name a topic's queue
+// "<tenant or account>:<topic name>", and a destination decoded from an
+// encoding older than that names it after the topic; an auto-generated topic
+// carries the queue of the topic it was generated from. |tenant| is the
+// tenant or account the topic belongs to
+bool topic_owns_queue(const std::string& tenant, const rgw_pubsub_topic& topic);
 
 std::optional<rgw_pubsub_topic_filter> find_unique_topic(
     const rgw_pubsub_bucket_topics& bucket_topics,

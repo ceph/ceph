@@ -221,7 +221,7 @@ int migrate_topics(const DoutPrefixProvider* dpp, optional_yield y,
 
   constexpr bool exclusive = true; // don't overwrite any existing v2 metadata
   for (const auto& [name, topic] : topics.topics) {
-    if (topic.name != topic.dest.arn_topic) {
+    if (is_auto_generated_topic(topic)) {
       ldpp_dout(dpp, 20) << "INFO: auto-generated topic: " << topic.name << " will not be migrated" << dendl;
       continue;
     }
