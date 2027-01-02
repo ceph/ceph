@@ -19,6 +19,8 @@
 #ifndef CEPH_ERASURE_CODE_LRC_H
 #define CEPH_ERASURE_CODE_LRC_H
 
+#include <optional>
+
 #include "include/err.h"
 #include "json_spirit/json_spirit.h"
 #include "erasure-code/ErasureCode.h"
@@ -167,6 +169,24 @@ public:
   int layers_init(std::ostream *ss);
   int layers_sanity_checks(const std::string &description_string,
 			   std::ostream *ss) const;
+
+private:
+  struct DecodeStep {
+    const Layer& layer;
+    shard_id_set erasures; // global shard IDs recovered by this step
+  };
+  using DecodePlan = std::vector<DecodeStep>;
+  enum class DecodeMode {
+    direct,    // One pass, only repairing layers with a missing requested shard.
+    iterative, // Allow intermediate repairs and revisit blocked layers.
+  };
+
+  template <typename OnStep>
+  bool walk_layers(const shard_id_set& want, const shard_id_set& available,
+                   DecodeMode mode, OnStep on_step) const;
+
+  std::optional<DecodePlan> build_decode_plan(
+    const shard_id_set& want, const shard_id_set& available) const;
 };
 static_assert(!std::is_abstract<ErasureCodeLrc>());
 
