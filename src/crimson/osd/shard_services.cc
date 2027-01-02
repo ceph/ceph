@@ -21,6 +21,7 @@
 #include "crimson/mon/MonClient.h"
 #include "crimson/net/Messenger.h"
 #include "crimson/net/Connection.h"
+#include "crimson/os/seastore/seastore.h"
 #include "crimson/osd/osdmap_service.h"
 #include "crimson/osd/osd_operations/pg_advance_map.h"
 #include "crimson/osd/pg.h"
@@ -173,6 +174,17 @@ seastar::future<> ShardServices::register_merge_source(
       target_pg->add_merge_source(
         source, birth_shard, std::move(foreign_pg));
     });
+}
+
+seastar::future<bool> ShardServices::dump_fragmentation(Formatter *f) const
+{
+  auto* store = dynamic_cast<crimson::os::seastore::SeaStore*>(
+    &local_state.b_store.f_store);
+  if (!store) {
+    co_return false;
+  }
+  co_await store->dump_fragmentation(f);
+  co_return true;
 }
 
 bool ShardServices::is_seastore_objectstore()

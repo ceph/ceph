@@ -1050,6 +1050,75 @@ SeaStore::list_collections()
   });
 }
 
+seastar::future<SeaStore::fragmentation_stats_t>
+SeaStore::get_fragmentation()
+{
+  ceph_assert(seastar::this_shard_id() == primary_core);
+  return shard_stores.map_reduce0(
+    [](auto& local) -> seastar::future<fragmentation_stats_t> {
+      fragmentation_stats_t result;
+      for (auto& shard : local.mshard_stores) {
+        if (shard->get_status()) {
+          result.merge(co_await shard->get_fragmentation());
+        }
+      }
+      co_return result;
+    },
+    fragmentation_stats_t{},
+    [](fragmentation_stats_t total, const fragmentation_stats_t& part) {
+      total.merge(part);
+      return total;
+    });
+}
+
+seastar::future<SeaStore::fragmentation_stats_t>
+SeaStore::Shard::get_fragmentation()
+{
+  fragmentation_stats_t stats;
+  const auto collections = co_await list_collections();
+  const auto end = ghobject_t::get_max();
+  for (const auto& entry : collections) {
+    const auto& cid = entry.first;
+    if (!cid.is_pg()) {
+      continue;
+    }
+    auto ch = _get_collection(cid);
+    ghobject_t next;
+    do {
+      auto [objects, cursor] = co_await list_objects(
+        ch, next, end, 256, CEPH_OSD_OP_FLAG_FADVISE_NOCACHE);
+      for (const auto& oid : objects) {
+        if (oid.is_pgmeta() || oid.is_internal_pg_local() || oid.hobj.is_temp()) {
+          continue;
+        }
+
+        co_await repeat_eagain([&] {
+          return transaction_manager->with_transaction_intr(
+            Transaction::src_t::READ, "get_fragmentation", CACHE_HINT_NOCACHE,
+            [&](Transaction& t) {
+              return onode_manager->get_onode(t, cid, oid
+              ).si_then([this, &t](auto onode) {
+                const auto& layout = onode->get_layout();
+                const auto data = layout.object_data.get();
+                return transaction_manager->get_object_layout(
+                  t, data.get_reserved_data_base(), layout.size);
+              });
+            }).safe_then([&stats](auto layout) {
+              stats.add_object(layout.bytes, layout.longest);
+            });
+        }).handle_error(
+          crimson::ct_error::enoent::handle([] { return seastar::now(); }),
+          crimson::ct_error::input_output_error::handle([] {
+            return seastar::make_exception_future<>(
+              std::runtime_error("failed to read object layout"));
+          }));
+      }
+      next = std::move(cursor);
+    } while (next != end);
+  }
+  co_return stats;
+}
+
 seastar::future<store_statfs_t> SeaStore::Shard::stat() const
 {
   if(!store_active) {
@@ -1255,6 +1324,22 @@ seastar::future<> SeaStore::report_stats()
 
     return seastar::now();
   });
+}
+
+seastar::future<> SeaStore::dump_fragmentation(ceph::Formatter *f)
+{
+  const auto stats = co_await get_fragmentation();
+  f->open_object_section("fragmentation");
+  f->dump_unsigned("num_objects", stats.num_objects);
+  if (stats.num_objects) {
+    f->dump_float("avg_contiguity_pct",
+                  100.0 * stats.contiguity_sum / stats.num_objects);
+  } else {
+    f->dump_null("avg_contiguity_pct");
+  }
+  f->dump_unsigned("fully_contiguous_objects",
+                   stats.fully_contiguous_objects);
+  f->close_section();
 }
 
 TransactionManager::read_extent_iertr::future<std::optional<unsigned>>

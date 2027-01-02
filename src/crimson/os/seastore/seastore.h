@@ -113,6 +113,27 @@ public:
   };
   using MDStoreRef = std::unique_ptr<MDStore>;
 
+  struct fragmentation_stats_t {
+    uint64_t num_objects = 0;
+    uint64_t fully_contiguous_objects = 0;
+    double contiguity_sum = 0;
+
+    void add_object(uint64_t bytes, uint64_t longest) {
+      if (!bytes) {
+        return;
+      }
+      ++num_objects;
+      fully_contiguous_objects += (longest == bytes);
+      contiguity_sum += static_cast<double>(longest) / bytes;
+    }
+
+    void merge(const fragmentation_stats_t& other) {
+      num_objects += other.num_objects;
+      fully_contiguous_objects += other.fully_contiguous_objects;
+      contiguity_sum += other.contiguity_sum;
+    }
+  };
+
   class Shard : public FuturizedStore::Shard {
   public:
     Shard(
@@ -229,6 +250,8 @@ public:
     seastar::future<> mount_managers();
 
     seastar::future<std::vector<coll_core_t>> list_collections();
+
+    seastar::future<fragmentation_stats_t> get_fragmentation();
 
     seastar::future<> write_meta(const std::string& key,
                                  const std::string& value);
@@ -804,6 +827,8 @@ public:
   seastar::future<store_statfs_t> pool_statfs(int64_t pool_id) const override;
 
   seastar::future<> report_stats() override;
+  seastar::future<fragmentation_stats_t> get_fragmentation();
+  seastar::future<> dump_fragmentation(ceph::Formatter *f);
 
   uuid_d get_fsid() const override {
     ceph_assert(seastar::this_shard_id() == primary_core);

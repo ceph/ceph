@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab expandtab
 
+#include <algorithm>
 #include "include/denc.h"
 #include "include/intarith.h"
 
@@ -2196,5 +2197,56 @@ TransactionManager::punch_mappings_ret TransactionManager::remove_mappings_in_ra
   }
   co_return mapping;
 }
+
+base_iertr::future<TransactionManager::object_layout_t>
+TransactionManager::get_object_layout(
+  Transaction& t, laddr_t base, extent_len_t size)
+{
+  object_layout_t layout;
+  if (!size || base == L_ADDR_NULL) {
+    co_return layout;
+  }
+
+  const auto end = (base + size).get_roundup_laddr(get_block_size());
+  auto pins = co_await get_pins(
+    t, base, end.get_byte_distance<extent_len_t>(base));
+
+  laddr_t prev_lend = L_ADDR_NULL;
+  device_id_t prev_dev = 0;
+  device_off_t prev_pend = 0;
+  uint64_t run = 0;
+  for (const auto& pin : pins) {
+    if (pin.is_zero_reserved()) {
+      continue;
+    }
+    const auto addr = pin.get_val();
+    if (!addr.is_absolute_random_block()) {
+      // Only measure objects whose data is entirely on RBM devices.
+      co_return object_layout_t{};
+    }
+
+    const auto left = std::max(base, pin.get_key());
+    const auto right = std::min(end, pin.get_end());
+    const auto len = right.get_byte_distance<extent_len_t>(left);
+    auto start = addr.as_blk_paddr().get_device_off()
+      + left.get_byte_distance<extent_len_t>(pin.get_key());
+    if (pin.is_indirect()) {
+      start += pin.get_intermediate_offset();
+    }
+
+    if (left != prev_lend || addr.get_device_id() != prev_dev ||
+        start != prev_pend) {
+      run = 0;
+    }
+    run += len;
+    layout.bytes += len;
+    layout.longest = std::max(layout.longest, run);
+    prev_lend = right;
+    prev_dev = addr.get_device_id();
+    prev_pend = start + len;
+  }
+  co_return layout;
+}
+
 
 }

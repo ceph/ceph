@@ -1461,6 +1461,14 @@ public:
     return epm->has_cold_tier() && logical_bucket != nullptr;
   }
 
+  struct object_layout_t {
+    uint64_t bytes = 0;
+    uint64_t longest = 0;
+  };
+
+  base_iertr::future<object_layout_t> get_object_layout(
+    Transaction& t, laddr_t base, extent_len_t size);
+
   ~TransactionManager();
 
 private:
