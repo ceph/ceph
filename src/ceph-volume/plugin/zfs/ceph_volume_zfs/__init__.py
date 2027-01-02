@@ -5,7 +5,9 @@
 __author__ = """Willem Jan Withagen"""
 __email__ = 'wjw@digiware.nl'
 
-import ceph_volume_zfs.zfs
+# Imported for its side effect: it registers the plugin's entry
+# point with ceph-volume.
+import ceph_volume_zfs.zfs  # noqa: F401
 
 from collections import namedtuple
 
