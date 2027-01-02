@@ -219,7 +219,9 @@ as follows:
 
 :command:`bucket sync status`
   Show a bucket's sync status with each of its source zones, or with the one
-  given with --source-zone.
+  given with --source-zone. With ``--format=json``, the output is one JSON
+  object named ``bucket_sync_status``; pass ``--format`` explicitly (default
+  output for this command is plain text).
 
 :command:`bucket sync markers`
   Show a bucket's sync markers for the source zone given with --source-zone.

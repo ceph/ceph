@@ -2524,7 +2524,6 @@ struct bucket_source_sync_info {
     if (!error.empty()) {
       formatter->dump_string("error", error);
       formatter->close_section();
-      formatter->flush(out);
       return;
     }
 
@@ -2534,7 +2533,6 @@ struct bucket_source_sync_info {
     if (!status.empty()) {
       formatter->dump_string("status", status);
       formatter->close_section();
-      formatter->flush(out);
       return;
     }
 
@@ -2548,7 +2546,6 @@ struct bucket_source_sync_info {
     }
     formatter->close_section();
     formatter->close_section();
-    formatter->flush(out);
   }
 };
 
@@ -2919,7 +2916,7 @@ struct bucket_sync_status_info {
   }
 
   void _print_formatter(std::ostream& out, Formatter* formatter) {
-    formatter->open_object_section("test");
+    formatter->open_object_section("bucket_sync_status");
     formatter->dump_string("realm", _zone->get_realm_id());
     formatter->dump_string("realm_name", _zone->get_realm_name());
     formatter->dump_string("zonegroup", _zonegroup->get_id());
