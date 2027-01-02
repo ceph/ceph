@@ -360,7 +360,7 @@ def get_balance_algorithm(arg : str):
         'socket': balance_by_socket
     }
     if arg not in balance_algorithms :
-        algs = ", ". join(balance_algorithm_dict.keys())
+        algs = ", ". join(balance_algorithms.keys())
         raise Exception(
             f"balance_algorithm must be one of {algs}"
         )
