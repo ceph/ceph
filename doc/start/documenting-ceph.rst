@@ -10,8 +10,8 @@ small contributions help the Ceph project.
 The easiest way to suggest a correction to the documentation is to send an
 email to `ceph-users@ceph.io`. Include the string "ATTN: DOCS" or
 "Attention: Docs" or "Attention: Documentation" in the subject line.  In
-the body of the email, include the text to be corrected (so that I can find
-it in the repo) and include your correction.
+the body of the email, include the text to be corrected and include your
+correction.
 
 Another way to suggest a documentation correction is to make a pull request.
 The instructions for making a pull request against the Ceph documentation are
@@ -34,12 +34,12 @@ Viewing Old Ceph Documentation
 The https://docs.ceph.com site displays the latest documentation by default,
 i.e. ``main``. This may include changes that have not yet been incorporated
 in any release. To view the documentation for older releases of Ceph (for
-example, ``quincy``) by replacing the release name in the URL (for
+example, ``quincy``), replace the release name in the URL (for
 example, ``reef`` in `https://docs.ceph.com/en/reef/ <https://docs.ceph.com/en/reef>`_) with the
 branch name you prefer (for example, ``quincy``, to create a URL that reads
 `https://docs.ceph.com/en/quincy/ <https://docs.ceph.com/en/quincy/>`_).
 
-Alternately, a version chooser is presented at the lower right of the browser window.
+Alternatively, a version chooser is presented at the lower right of the browser window.
 
 .. _making_contributions:
 
@@ -63,6 +63,7 @@ of the documentation source. This sequence includes the following steps:
 #. `Commit the Change`_
 #. `Push the Change`_
 #. `Make a Pull Request`_
+#. `Squash Extraneous Commits`_
 #. `Notify Us`_
 
 Get the Source
@@ -194,8 +195,8 @@ usually contains a TOC, where you can add the new file name. All documents must
 have a title. See `Headings`_ for details.
 
 Your new document doesn't get tracked by ``git`` automatically. When you want
-to add the document to the repository,  you must use ``git add
-{path-to-filename}``. For example, from the top level  directory of the
+to add the document to the repository, you must use ``git add
+{path-to-filename}``. For example, from the top level directory of the
 repository, adding an ``example.rst`` file to the ``rados`` subdirectory would
 look like this:
 
@@ -218,7 +219,7 @@ Build the Source
 
 This is not necessary for modest documentation pull requests, but is encouraged
 for sweeping changes across many pages, or to the underpinnings of how the
-documentation site is built. Alternately, one may watch the GitHub page for a
+documentation site is built. Alternatively, one may watch the GitHub page for a
 PR, as PR checks will compile a new, provisional site build that may be viewed
 before merging or reviewing. Note that once a link to the provisional build
 appears in the PR update messages, it may still take some time, as long as an hour,
@@ -416,7 +417,7 @@ Ceph documentation commits are simple, but follow a strict convention:
   comprises all files changed. For example, if multiple files under ``doc/rados`` are
   changed, the appropriate title is of the form ``doc/rados: Update xxx``.
   When changing a single file, it is good practice to call out that file, for
-  example ``doc/rados: Fixed a typo in foo.rst``. When a PR touches files
+  example ``doc/rados: Fix a typo in foo.rst``. When a PR touches files
   at the top level, a title that begins only with ``doc:`` is reasonable.
 - The comment summary MUST be one line only. (strict)
 - Additional comments MAY follow a blank line after the summary,
@@ -816,7 +817,7 @@ Headings
    section title (unless an inline reference precedes it). See `Sections`_ for
    details.
 
-#. **Subsection Titles:** Subsection titles use the ``_`` character underline
+#. **Subsection Titles:** Subsection titles use the ``-`` character underline
    with no leading or trailing spaces for text.  Two carriage returns should
    precede a subsection title (unless an inline reference precedes it).
 
