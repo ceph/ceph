@@ -4126,6 +4126,33 @@ def command_run(ctx):
 ##################################
 
 
+SHELL_BASH_COMPLETION_MARKER = '# cephadm-shell-bash-completion'
+SHELL_BASH_COMPLETION_SNIPPET = """
+# cephadm-shell-bash-completion
+# Enable ceph CLI tab completion inside cephadm shell by default.
+if [ -f /usr/share/bash-completion/bash_completion ]; then
+  . /usr/share/bash-completion/bash_completion
+elif [ -f /etc/bash_completion ]; then
+  . /etc/bash_completion
+fi
+for f in /etc/bash_completion.d/ceph /etc/bash_completion.d/rados \\
+         /etc/bash_completion.d/rbd /etc/bash_completion.d/radosgw-admin; do
+  [ -r "$f" ] && . "$f"
+done
+"""
+
+
+def ensure_shell_bash_completion(home: str) -> None:
+    """Ensure interactive cephadm shell home sources CLI bash completions."""
+    bashrc = os.path.join(home, '.bashrc')
+    if os.path.exists(bashrc):
+        with open(bashrc, 'r', encoding='utf-8', errors='ignore') as f:
+            if SHELL_BASH_COMPLETION_MARKER in f.read():
+                return
+    with open(bashrc, 'a', encoding='utf-8') as f:
+        f.write(SHELL_BASH_COMPLETION_SNIPPET)
+
+
 @infer_fsid
 @infer_config
 @infer_image
@@ -4211,6 +4238,7 @@ def command_shell(ctx):
                         if f.startswith('.bash'):
                             shutil.copyfile(os.path.join('/etc/skel', f),
                                             os.path.join(home, f))
+            ensure_shell_bash_completion(home)
             mounts[home] = '/root'
 
     for i in ctx.volume:
