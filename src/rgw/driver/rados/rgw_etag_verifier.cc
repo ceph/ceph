@@ -12,6 +12,7 @@ int create_etag_verifier(const DoutPrefixProvider *dpp,
                          CephContext* cct, rgw::sal::DataProcessor* filter,
                          const bufferlist& manifest_bl,
                          const std::optional<RGWCompressionInfo>& compression,
+                         std::string_view etag,
                          etag_verifier_ptr& verifier)
 {
   RGWObjManifest manifest;
@@ -32,6 +33,11 @@ int create_etag_verifier(const DoutPrefixProvider *dpp,
   }
 
   if (rule.start_part_num == 0) {
+    // a copy of a multipart object keeps the etag, but not the parts
+    if (etag.find('-') != etag.npos) {
+      ldpp_dout(dpp, 4) << "no parts to verify multipart etag " << etag << dendl;
+      return -EIO;
+    }
     /* Atomic object */
     verifier.emplace<ETagVerifier_Atomic>(cct, filter);
     return 0;

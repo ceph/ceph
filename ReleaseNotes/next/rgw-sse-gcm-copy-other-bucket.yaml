@@ -1,0 +1,7 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Fixed `500` errors when reading AES-256-GCM objects replicated to a
+          different bucket or copied from another zonegroup.
