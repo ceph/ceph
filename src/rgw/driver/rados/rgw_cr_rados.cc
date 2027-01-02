@@ -579,7 +579,7 @@ int RGWOmapAppend::operate(const DoutPrefixProvider *dpp) {
       }
       if (get_ret_status() < 0) {
         ldout(cct, 0) << "ERROR: failed to store entries in omap" << dendl;
-        return set_state(RGWCoroutine_Error);
+        return set_cr_error(get_ret_status());
       }
     }
     /* done with coroutine */
