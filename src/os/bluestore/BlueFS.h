@@ -280,6 +280,55 @@ public:
   static constexpr unsigned BDEV_NEWWAL = 3;
   static constexpr unsigned BDEV_NEWDB = 4;
 
+  /**
+   * Logical device roles, as opposed to the physical device slots
+   * (BDEV_WAL/BDEV_DB/BDEV_SLOW) that file extents are expressed in.
+   *
+   *   devices present           WAL->  DB->  SLOW->
+   *   block                       1      1      1
+   *   block + block.db            1      1      2
+   *   block + block.wal           0      1      1
+   *   block + block.db + .wal     0      1      2
+   */
+  enum device_role_t {
+    ROLE_WAL = 0,
+    ROLE_DB = 1,
+    ROLE_SLOW = 2,
+    ROLE_MAX = 3,
+  };
+
+  /// resolved role -> device slot mapping
+  struct device_role_map_t {
+    uint8_t wal = BDEV_DB;
+    uint8_t db = BDEV_DB;
+    uint8_t slow = BDEV_DB;
+
+    uint8_t get(device_role_t role) const {
+      const uint8_t m[ROLE_MAX] = {wal, db, slow};
+      return m[role];
+    }
+
+    friend std::ostream& operator<<(std::ostream& out,
+                                    const device_role_map_t& m) {
+      return out << "WAL->" << (int)m.wal
+                 << " DB->" << (int)m.db
+                 << " SLOW->" << (int)m.slow;
+    }
+  };
+  /**
+   * Centralizes the mapping of WAL, DB, and SLOW roles to their
+   * corresponding device slots based on the current device configuration.
+   */
+  device_role_map_t get_device_role_map() const;
+
+  /// device slot serving the given logical role
+  unsigned get_device_for_role(device_role_t role) const {
+    return get_device_role_map().get(role);
+  }
+
+  /// log the device configuration and the role -> slot mapping
+  void dump_device_mapping() const;
+
   enum {
     WRITER_UNKNOWN,
     WRITER_WAL,
@@ -706,10 +755,10 @@ private:
   FileRef _get_file(uint64_t ino);
   void _drop_link_DF(FileRef f);
 
-  unsigned _get_slow_device_id() {
-    return bdev[BDEV_SLOW] ? BDEV_SLOW : BDEV_DB;
+  unsigned _get_slow_device_id() const {
+    return get_device_for_role(ROLE_SLOW);
   }
-  const char* get_device_name(unsigned id);
+  const char* get_device_name(unsigned id) const;
 
   typedef std::function<void(const bluefs_extent_t)> update_fn_t;
   void _update_allocate_stats(uint8_t id, const ceph::timespan& d);
