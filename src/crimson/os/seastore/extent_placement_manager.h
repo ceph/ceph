@@ -308,6 +308,7 @@ private:
 
   RBMCleaner* rb_cleaner;
   seastar::gate write_guard;
+  uint64_t num_outstanding_io = 0;
   writer_stats_t w_stats;
   mutable writer_stats_t last_w_stats;
   TokenBucket &token_bucket;
@@ -1114,8 +1115,9 @@ private:
     // Testing interfaces
 
     bool check_usage() {
-      return main_cleaner->check_usage(has_cold_tier()) &&
-        (!has_cold_tier() || cold_cleaner->check_usage(true));
+      const bool has_backref = !trimmer->can_drop_backref();
+      return main_cleaner->check_usage(has_backref) &&
+        (!has_cold_tier() || cold_cleaner->check_usage(has_backref));
     }
 
     seastar::future<> run_until_halt();
@@ -1259,7 +1261,7 @@ private:
 
     void maybe_update_eviction_mode() {
       if (has_cold_tier()) {
-        auto main_alive_ratio = main_cleaner->get_stat().get_used_raw_ratio();
+        auto main_alive_ratio = main_cleaner->get_used_ratio();
         eviction_state.maybe_update_eviction_mode(main_alive_ratio);
       }
     }

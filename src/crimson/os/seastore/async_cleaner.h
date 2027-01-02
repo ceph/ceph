@@ -737,6 +737,10 @@ public:
   };
   friend std::ostream &operator<<(std::ostream &, const stat_printer_t &);
 
+  bool can_drop_backref() const {
+    return !tail_include_alloc;
+  }
+
 private:
   bool should_start_trim_dirty() const {
     return get_dirty_tail_target() > journal_dirty_tail;
@@ -744,10 +748,6 @@ private:
 
   bool should_stop_trim_dirty(const journal_seq_t &target) const {
     return target <= journal_dirty_tail;
-  }
-
-  bool can_drop_backref() const {
-    return !tail_include_alloc;
   }
 
   bool should_trim_alloc() const {
@@ -1336,6 +1336,11 @@ public:
 
   virtual double get_alive_ratio() const = 0;
 
+  // How full the space for extents is, which is what eviction can change
+  virtual double get_used_ratio() const {
+    return get_stat().get_used_raw_ratio();
+  }
+
   using clean_space_ertr = base_ertr;
   using clean_space_ret = clean_space_ertr::future<>;
   virtual clean_space_ret clean_space() = 0;
@@ -1354,7 +1359,8 @@ public:
 #endif
 
   // test only
-  virtual bool check_usage(bool has_cold_tier) = 0;
+  // has_backref: the store keeps its backref tree up to date
+  virtual bool check_usage(bool has_backref) = 0;
 
   struct stat_printer_t {
     const AsyncCleaner &cleaner;
@@ -1578,7 +1584,7 @@ public:
 
   // Testing interfaces
 
-  bool check_usage(bool has_cold_tier) final;
+  bool check_usage(bool has_backref) final;
 
 private:
   /*
@@ -1891,8 +1897,15 @@ public:
     return st;
   }
 
+  // Of the space for extents, which the journal is not part of
   double get_alive_ratio() const final {
-    return stats.used_bytes / (double)get_total_bytes();
+    return get_used_bytes() /
+      (double)(get_total_bytes() - get_journal_bytes());
+  }
+
+  // get_stat() has the journal as used space
+  double get_used_ratio() const final {
+    return get_alive_ratio();
   }
 
   void print(std::ostream &, bool is_detailed) const final;
@@ -2030,7 +2043,7 @@ public:
 
   // Testing interfaces
 
-  bool check_usage(bool has_cold_tier) final;
+  bool check_usage(bool has_backref) final;
 
   bool check_usage_is_empty() const final {
     // TODO

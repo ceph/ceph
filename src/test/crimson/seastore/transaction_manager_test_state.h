@@ -277,8 +277,8 @@ public:
     for (auto &cache_rb : cache_rb_devices) {
       cache_rb.reset();
     }
-    for (auto &cache_rb : cache_rb_devices) {
-      cache_rb.reset();
+    for (auto &data_rb : data_rb_devices) {
+      data_rb.reset();
     }
   }
 
@@ -295,6 +295,7 @@ public:
     for (auto &cache_rb : cache_rb_devices) {
       cache_devices.emplace_back(std::move(cache_rb));
     }
+    cache_rb_devices.clear();
     return cache_devices;
   }
 
@@ -398,10 +399,9 @@ protected:
     std::string j_type = "segmented";
 #endif
     if (j_type == "circularbounded") {
-      //TODO: multiple devices
-      ceph_assert(num_cache_device_managers == 0);
-      ceph_assert(num_data_device_managers == 1);
-      devices.reset(new EphemeralRandomBlockDevices(0, 1));
+      //TODO: multiple devices per tier
+      devices.reset(new EphemeralRandomBlockDevices(
+        num_cache_device_managers == 0 ? 0 : 1, 1));
     } else {
       // segmented by default
       devices.reset(new

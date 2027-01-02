@@ -509,26 +509,6 @@ struct transaction_manager_test_t :
     return exts;
   }
 
-  void alloc_extents_deemed_fail(
-    test_transaction_t &t,
-    laddr_t addr,
-    extent_len_t len,
-    char contents)
-  {
-    std::cout << __func__ << std::endl;
-    auto fut = with_trans_intr(*(t.t), [&](auto& trans) {
-      laddr_hint_t hint;
-      hint.addr = addr;
-      hint.condition = laddr_conflict_condition_t::all_at_object_content;
-      hint.policy = laddr_conflict_policy_t::gen_random;
-      hint.block_size = laddr_t::UNIT_SIZE;
-      return tm->alloc_data_extents<TestBlock>(trans, hint, len);
-    });
-    fut.unsafe_wait();
-    assert(fut.failed());
-    (void)fut.get_exception();
-  }
-
   TestBlockRef alloc_extent(
     test_transaction_t &t,
     laddr_t hint,
@@ -1211,6 +1191,104 @@ struct transaction_manager_test_t :
       update_data_gen_mapping([](rewrite_gen_t gen) { return gen; });
       EXPECT_TRUE(epm->background_process.eviction_state.is_default_mode());
       test_gen("finish evict");
+    });
+  }
+
+  void test_no_eviction_if_empty() {
+    ASSERT_TRUE(epm->background_process.has_cold_tier());
+    run_async([this] {
+      auto &background = epm->background_process;
+      background.eviction_state.init(
+	0.1, 0.2, 0.3, epm->hot_tier_generations);
+      background.maybe_update_eviction_mode();
+      EXPECT_TRUE(background.eviction_state.is_stop_mode());
+    });
+  }
+
+  // The OSD reads and logs them periodically with crimson_osd_stat_interval
+  void test_device_stats() {
+    run_async([this] {
+      // large enough to go to the cold tier directly, if there is one
+      constexpr extent_len_t SIZE = 512 << 10;
+      auto addr = get_laddr_hint(0);
+      {
+	auto t = create_transaction();
+	alloc_extents(t, addr, SIZE);
+	submit_transaction(std::move(t));
+      }
+      EXPECT_GE(tm->get_device_stats(true, 1).total_bytes, SIZE);
+      EXPECT_EQ(tm->get_device_stats(true, 1).total_bytes, 0U);
+
+      // the same without the journal
+      {
+	auto t = create_transaction();
+	alloc_extents(t, (addr + SIZE).checked_to_laddr(), SIZE);
+	submit_transaction(std::move(t));
+      }
+      writer_stats_t stats;
+      for (auto &writer : epm->writer_refs) {
+	stats.add(writer->get_stats());
+      }
+      EXPECT_GE(stats.data_bytes, SIZE);
+      EXPECT_GT(stats.io_depth_stats.num_io, 0U);
+      if (epm->get_main_backend_type() == backend_type_t::RANDOM_BLOCK) {
+	// the check for segments doesn't work with two tiers
+	ASSERT_TRUE(check_usage());
+      }
+    });
+  }
+
+  // A random block device gets a change of an extent in place, when the
+  // journal is trimmed
+  void test_inplace_write_stats() {
+    run_async([this] {
+      constexpr extent_len_t SIZE = 4 << 10;
+      auto addr = get_laddr_hint(0);
+      {
+	auto t = create_transaction();
+	alloc_extent(t, addr, SIZE);
+	submit_transaction(std::move(t));
+      }
+      {
+	auto t = create_transaction();
+	mutate_addr(t, addr, SIZE);
+	submit_transaction(std::move(t));
+      }
+      // what was written since the last call
+      auto get_data_bytes = [this] {
+	uint64_t ret = 0;
+	for (auto &writer : epm->writer_refs) {
+	  ret += writer->get_stats().data_bytes;
+	}
+	return ret;
+      };
+      std::ignore = get_data_bytes();
+
+      std::vector<CachedExtentRef> extents;
+      {
+	auto t = create_read_test_transaction();
+	extents.emplace_back(get_extent(t, addr, SIZE));
+      }
+      ASSERT_TRUE(extents.front()->is_stable_dirty());
+      // like JournalTrimmerImpl::trim_dirty()
+      auto t = tm->create_transaction(
+	Transaction::src_t::TRIM_DIRTY,
+	"test_inplace_write_stats",
+	CACHE_HINT_NOCACHE);
+      with_trans_intr(*t, [&](auto &trans) {
+	return tm->rewrite_extents(
+	  trans,
+	  extents,
+	  INIT_GENERATION,
+	  PLACEMENT_HINT_NULL,
+	  NULL_TIME
+	).si_then([this, &trans] {
+	  return tm->submit_transaction_direct(trans);
+	});
+      }).unsafe_get();
+      EXPECT_FALSE(extents.front()->is_stable_dirty());
+      EXPECT_EQ(get_data_bytes(), SIZE);
+      check();
     });
   }
 
@@ -2010,7 +2088,17 @@ TEST_P(tm_random_block_device_test_t, scatter_allocation)
       logger().info("scatter_allocation: {}", i);
       auto extents = alloc_extents(t, (ADDR + i * 16384).checked_to_laddr(), 16384, 'a');
     }
-    alloc_extents_deemed_fail(t, (ADDR + 1958 * 16384).checked_to_laddr(), 16384, 'a');
+    // The space is used up. The OSD stops if an allocation fails then, so ask
+    // only the device.
+    EXPECT_TRUE(epm->is_full());
+    ExtentPlacementManager::alloc_option_t opt{
+      placement_hint_t::HOT, INIT_GENERATION, false};
+    int left = 0;
+    while (!epm->alloc_new_data_extents(
+             *t.t, TestBlock::TYPE, 16384, opt).empty()) {
+      ++left;
+    }
+    EXPECT_LE(left, 1);
     check_mappings(t);
     check();
   });
@@ -2054,6 +2142,21 @@ TEST_P(tm_random_block_device_test_t, storage_full_failsafe_threshold)
       "osd_failsafe_full_ratio", "0.97").get();
     EXPECT_FALSE(tm->is_storage_full());
   });
+}
+
+TEST_P(tm_single_device_test_t, device_stats)
+{
+  test_device_stats();
+}
+
+TEST_P(tm_multi_tier_device_test_t, device_stats)
+{
+  test_device_stats();
+}
+
+TEST_P(tm_random_block_device_test_t, inplace_write_stats)
+{
+  test_inplace_write_stats();
 }
 
 TEST_P(tm_single_device_test_t, basic)
@@ -2512,8 +2615,17 @@ TEST_P(tm_multi_device_test_t, random_writes_concurrent)
   test_random_writes_concurrent();
 }
 
+// The journal of a random block device is half of the hot tier here
+TEST_P(tm_multi_tier_device_test_t, no_eviction_if_empty)
+{
+  test_no_eviction_if_empty();
+}
+
 TEST_P(tm_multi_tier_device_test_t, evict)
 {
+  if (epm->get_main_backend_type() != backend_type_t::SEGMENTED) {
+    GTEST_SKIP() << "the sizes are made for segments";
+  }
   test_evict();
 }
 
@@ -2627,7 +2739,8 @@ INSTANTIATE_TEST_SUITE_P(
   tm_multi_tier_device_test_t,
   ::testing::Combine(
     ::testing::Values (
-      "segmented"
+      "segmented",
+      "circularbounded"
     ),
     ::testing::Values(
       integrity_check_t::NONFULL_CHECK)

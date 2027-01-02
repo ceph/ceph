@@ -404,7 +404,9 @@ ExtentPlacementManager::get_device_stats(
   writer_stats_t cold_stats = {};
   std::vector<writer_stats_t> cold_writer_stats;
   bool has_cold_tier = background_process.has_cold_tier();
-  if (has_cold_tier) {
+  auto cold_backend_type = has_cold_tier
+    ? background_process.get_cold_tier_backend_type() : backend_type_t::NONE;
+  if (cold_backend_type == backend_type_t::SEGMENTED) {
     // 0. coldmdat
     cold_writer_stats.emplace_back();
     for (rewrite_gen_t gen = hot_tier_generations;
@@ -424,6 +426,12 @@ ExtentPlacementManager::get_device_stats(
       ceph_assert(writer->get_type() == backend_type_t::SEGMENTED);
       cold_writer_stats.back().add(writer->get_stats());
     }
+    cold_stats.add(cold_writer_stats.back());
+  } else if (has_cold_tier) { // RBM
+    ceph_assert(cold_backend_type == backend_type_t::RANDOM_BLOCK);
+    // the same as for the main tier, all the generations share a single writer
+    cold_writer_stats.emplace_back(
+        get_writer(METADATA, hot_tier_generations)->get_stats());
     cold_stats.add(cold_writer_stats.back());
   }
 
@@ -446,11 +454,16 @@ ExtentPlacementManager::get_device_stats(
     }
     if (has_cold_tier) {
       report_writer_stats("tier-cold", cold_stats);
-      report_writer_stats("  coldmdat", cold_writer_stats[0]);
-      report_writer_stats("  colddata", cold_writer_stats[1]);
+      if (cold_backend_type == backend_type_t::SEGMENTED) {
+        report_writer_stats("  coldmdat", cold_writer_stats[0]);
+        report_writer_stats("  colddata", cold_writer_stats[1]);
+      } else { // RBM
+        report_writer_stats("  coldool", cold_writer_stats[0]);
+      }
     }
 
-    auto report_by_src = [seconds, has_cold_tier, &oss,
+    auto report_by_src = [seconds, cold_backend_type, &oss,
+                          main_backend_type = get_main_backend_type(),
                           &journal_stats,
                           &main_writer_stats,
                           &cold_writer_stats](transaction_type_t src) {
@@ -479,13 +492,19 @@ ExtentPlacementManager::get_device_stats(
             << tw_stats_printer_t{seconds, tw_stats};
       };
       report_tw_stats("inline", journal_stats);
-      report_tw_stats("oolmdat", main_writer_stats[0]);
-      report_tw_stats("ooldata", main_writer_stats[1]);
-      report_tw_stats("mainmdat", main_writer_stats[2]);
-      report_tw_stats("maindata", main_writer_stats[3]);
-      if (has_cold_tier) {
+      if (main_backend_type == backend_type_t::SEGMENTED) {
+        report_tw_stats("oolmdat", main_writer_stats[0]);
+        report_tw_stats("ooldata", main_writer_stats[1]);
+        report_tw_stats("mainmdat", main_writer_stats[2]);
+        report_tw_stats("maindata", main_writer_stats[3]);
+      } else { // RBM
+        report_tw_stats("ool", main_writer_stats[0]);
+      }
+      if (cold_backend_type == backend_type_t::SEGMENTED) {
         report_tw_stats("coldmdat", cold_writer_stats[0]);
         report_tw_stats("colddata", cold_writer_stats[1]);
+      } else if (cold_backend_type == backend_type_t::RANDOM_BLOCK) {
+        report_tw_stats("coldool", cold_writer_stats[0]);
       }
     };
     for (uint8_t _src=0; _src<TRANSACTION_TYPE_MAX; ++_src) {
@@ -1332,10 +1351,10 @@ RandomBlockOolWriter::do_write(
       paddr = ex->get_paddr() + offset;
     } else {
       bp = ex->get_bptr();
-      auto& trans_stats = get_by_src(w_stats.stats_by_src, t.get_src());
-      trans_stats.data_bytes += ex->get_length();
-      w_stats.data_bytes += ex->get_length();
     }
+    auto& trans_stats = get_by_src(w_stats.stats_by_src, t.get_src());
+    trans_stats.data_bytes += bp.length();
+    w_stats.data_bytes += bp.length();
 
     if (ex->is_initial_pending()) {
       t.mark_allocated_extent_ool(ex);
@@ -1393,13 +1412,19 @@ RandomBlockOolWriter::do_write(
       auto& trans_stats = get_by_src(w_stats.stats_by_src, t.get_src());
       trans_stats.num_records += writes.size();
       return alloc_write_ertr::parallel_for_each(writes,
-        [](auto& info) {
+        [this](auto& info) {
+        ++num_outstanding_io;
+        w_stats.io_depth_stats.increment(num_outstanding_io);
+        // there are no records to group
+        w_stats.record_batch_stats.increment(1);
         return info.rbm->write(info.offset, std::move(info.bp)
         ).handle_error(
           alloc_write_ertr::pass_further{},
           crimson::ct_error::assert_all(
             "Invalid error when writing record")
-        );
+        ).finally([this] {
+          --num_outstanding_io;
+        });
       });
     })
   );
