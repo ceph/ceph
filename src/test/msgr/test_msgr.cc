@@ -95,6 +95,17 @@ class MessengerTest : public ::testing::TestWithParam<const char*> {
   void TearDown() override {
     ASSERT_EQ(server_msgr->get_dispatch_queue_len(), 0);
     ASSERT_EQ(client_msgr->get_dispatch_queue_len(), 0);
+    // Some tests (the synthetic ones) never start the fixture
+    // messengers.  Their loopback connections hold a ref to
+    // themselves until they are marked down, so stop the messengers
+    // properly, or the connections are never freed.
+    for (auto msgr : {server_msgr, client_msgr}) {
+      if (!HasFailure() && msgr->get_loopback_connection()->is_connected()) {
+        msgr->start();
+        msgr->shutdown();
+        msgr->wait();
+      }
+    }
     delete server_msgr;
     delete client_msgr;
   }
@@ -104,11 +115,14 @@ class MessengerTest : public ::testing::TestWithParam<const char*> {
 
 class FakeDispatcher : public Dispatcher {
  public:
+  // The connection holds its session in its priv; the session must
+  // not hold the connection, or a connection that never sees
+  // ms_handle_reset() (marked down locally, the loopback connection)
+  // is never freed.
   struct Session : public RefCountedObject {
     std::atomic<uint64_t> count;
-    ConnectionRef con;
 
-    explicit Session(ConnectionRef c): RefCountedObject(g_ceph_context), count(0), con(c) {
+    Session(): RefCountedObject(g_ceph_context), count(0) {
     }
     uint64_t get_count() { return count; }
   };
@@ -143,7 +157,7 @@ class FakeDispatcher : public Dispatcher {
     lderr(g_ceph_context) << __func__ << " " << con << dendl;
     auto s = con->get_priv();
     if (!s) {
-      auto session = new Session(con);
+      auto session = new Session();
       con->set_priv(RefCountedPtr{session, false});
       lderr(g_ceph_context) << __func__ << " con: " << con
 			    << " count: " << session->count << dendl;
@@ -157,14 +171,14 @@ class FakeDispatcher : public Dispatcher {
       *last_accept_con_ptr = con;
     }
     if (!con->get_priv()) {
-      con->set_priv(RefCountedPtr{new Session(con), false});
+      con->set_priv(RefCountedPtr{new Session(), false});
     }
   }
   bool ms_dispatch(Message *m) override {
     auto priv = m->get_connection()->get_priv();
     auto s = static_cast<Session*>(priv.get());
     if (!s) {
-      s = new Session(m->get_connection());
+      s = new Session();
       priv.reset(s, false);
       m->get_connection()->set_priv(priv);
     }
@@ -184,8 +198,7 @@ class FakeDispatcher : public Dispatcher {
     lderr(g_ceph_context) << __func__ << " " << con << dendl;
     auto priv = con->get_priv();
     if (auto s = static_cast<Session*>(priv.get()); s) {
-      s->con.reset();  // break con <-> session ref cycle
-      con->set_priv(nullptr);   // break ref <-> session cycle, if any
+      con->set_priv(nullptr);
     }
     return true;
   }
@@ -194,8 +207,7 @@ class FakeDispatcher : public Dispatcher {
     lderr(g_ceph_context) << __func__ << " " << con << dendl;
     auto priv = con->get_priv();
     if (auto s = static_cast<Session*>(priv.get()); s) {
-      s->con.reset();  // break con <-> session ref cycle
-      con->set_priv(nullptr);   // break ref <-> session cycle, if any
+      con->set_priv(nullptr);
     }
     got_remote_reset = true;
     cond.notify_all();
@@ -207,7 +219,7 @@ class FakeDispatcher : public Dispatcher {
     auto priv = m->get_connection()->get_priv();
     auto s = static_cast<Session*>(priv.get());
     if (!s) {
-      s = new Session(m->get_connection());
+      s = new Session();
       priv.reset(s, false);
       m->get_connection()->set_priv(priv);
     }
