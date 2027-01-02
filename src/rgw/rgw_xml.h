@@ -111,6 +111,11 @@ private:
   std::list<XMLObj> unallocated_objs;
   bool success;
   bool init_called;
+  size_t num_elements = 0;
+  size_t num_attributes = 0;
+  size_t depth = 0;
+  const size_t max_elements;
+  const size_t max_attributes;
 
   // calls xml_start() on each parsed object
   // passed as static callback to actual parser, passes itself as user_data
@@ -121,6 +126,22 @@ private:
   // calls xml_handle_data() on each parsed object
   // passed as static callback to actual parser, passes itself as user_data
   static void call_xml_handle_data(void* user_data, const char *s, int len);
+  // marks the parse failed and stops the parser from any handler
+  void abort_parse();
+
+public:
+  // Every element and attribute stays allocated until the parser is
+  // destroyed, at roughly 300 bytes per element, so a body of minimal
+  // elements holds about 75 times its own size. The defaults refuse such a
+  // body while staying above the largest documents radosgw accepts at its
+  // default limits: an S3 configuration needs a few tens of thousands of
+  // elements at most, an ACL of 100 grants about 200 attributes, and no
+  // document nests deeper than six levels. A parser for a document whose
+  // size follows a configurable limit passes larger bounds to the
+  // constructor. Exceeding a bound fails the parse.
+  static constexpr size_t default_max_elements = 65536;
+  static constexpr size_t default_max_attributes = 4096;
+  static constexpr size_t max_depth = 32;
 
 protected:
   // if objects are created while parsing, this should be implemented in the derived class
@@ -135,7 +156,8 @@ protected:
   }
 
 public:
-  RGWXMLParser();
+  explicit RGWXMLParser(size_t _max_elements = default_max_elements,
+                        size_t _max_attributes = default_max_attributes);
   virtual ~RGWXMLParser() override;
 
   // initialize the parser, must be called before parsing

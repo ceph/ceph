@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
 #include <map>
 #include "rgw_xml.h"
 #include "rgw_obj_types.h"
@@ -57,6 +59,10 @@ class RGWMultiXMLParser : public RGWXMLParser
   XMLObj *alloc_obj(const char *el) override;
 public:
   RGWMultiXMLParser() {}
+  // a Part holds a PartNumber, an ETag and up to five checksum elements
+  explicit RGWMultiXMLParser(uint64_t max_parts)
+    : RGWXMLParser(std::max<uint64_t>(default_max_elements,
+                                      1 + 8 * max_parts)) {}
   virtual ~RGWMultiXMLParser() override;
 };
 
