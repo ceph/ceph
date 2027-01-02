@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The obsolete `rgw_default_region_info_oid` option has been removed.
+          It was not used by RGW; `rgw_default_zonegroup_info_oid` is the
+          option that takes effect.
