@@ -668,8 +668,10 @@ The final targets appear in the config database as options like these:
   osd   host:foo  basic   osd_memory_target   126092301926
   osd   host:bar  basic   osd_memory_target   6442450944
 
-Both the limits and the current memory consumed by each daemon are visible from
-the ``ceph orch ps`` output in the ``MEM USE`` and ``MEM LIM`` columns:
+The ``ceph orch ps`` output shows memory usage in ``MEM USE`` and the memory
+request in ``MEM LIM``. For a cephadm-managed OSD with no reported memory
+request, ``MEM LIM`` shows :confval:`osd_memory_target`, a best-effort memory
+target. Container memory limits are configured separately.
 
 .. code-block:: console
 
