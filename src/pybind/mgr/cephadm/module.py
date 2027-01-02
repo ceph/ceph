@@ -1850,6 +1850,26 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         self.cache.distribute_new_registry_login_info()
         return 0, "registry login scheduled", ''
 
+    async def _run_host_command(self, host: str, addr: Optional[str], command: str,
+                                update_addr: bool = False) -> Tuple[List[str], List[str], int]:
+        # An existing host remains in use by the serve loop during validation.
+        # Even for the same DNS name, set-addr must open a fresh connection.
+        isolated = update_addr or (addr and host in self.inventory
+                                   and self.inventory.get_addr(host) != addr)
+        manager = ssh.SSHManager(self) if isolated else self.ssh
+        generation = self.ssh.connection_generation(host)
+        try:
+            result = await CephadmServe(self, manager)._run_cephadm(
+                host, cephadmNoImage, command, ['--expect-hostname', host],
+                addr=addr, error_ok=True, no_fsid=True)
+            if update_addr and result[2] == 0:
+                assert addr
+                await self.ssh.commit_host_addr(host, addr, manager, generation)
+            return result
+        finally:
+            if isolated:
+                manager._reset_cons()
+
     @CephadmCLICommand.Read('cephadm check-host')
     def check_host(self, host: str, addr: Optional[str] = None) -> Tuple[int, str, str]:
         """Check whether we can access and manage a remote host"""
@@ -1857,9 +1877,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             try:
                 with self.async_timeout_handler(host, f'cephadm check-host --expect-hostname {host}'):
                     out, err, code = self.wait_async(
-                        CephadmServe(self)._run_cephadm(
-                            host, cephadmNoImage, 'check-host', ['--expect-hostname', host],
-                            addr=addr, error_ok=True, no_fsid=True))
+                        self._run_host_command(host, addr, 'check-host'))
             finally:
                 self._close_unmanaged_host_con(host)
             if code:
@@ -1888,9 +1906,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         try:
             with self.async_timeout_handler(host, 'cephadm prepare-host'):
                 out, err, code = self.wait_async(
-                    CephadmServe(self)._run_cephadm(
-                        host, cephadmNoImage, 'prepare-host', ['--expect-hostname', host],
-                        addr=addr, error_ok=True, no_fsid=True))
+                    self._run_host_command(host, addr, 'prepare-host'))
         finally:
             self._close_unmanaged_host_con(host)
         if code:
@@ -2398,11 +2414,11 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
 
         return image
 
-    def _check_valid_addr(self, host: str, addr: str) -> str:
+    def _check_valid_addr(self, host: str, addr: str, update_addr: bool = False) -> str:
         ip_addr = self._resolve_host_addr(host, addr)
         try:
             with self.async_timeout_handler(host, f'cephadm check-host --expect-hostname {host}'):
-                failed = self.wait_async(self._check_host(host, addr))
+                failed = self.wait_async(self._check_host(host, addr, update_addr=update_addr))
         except ssh.HostConnectionError as e:
             raise OrchestratorError(str(e))
         # outside async_timeout_handler(): check-host completed, so a timeout
@@ -2411,18 +2427,14 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             raise failed
         return ip_addr
 
-    async def _check_host(self, host: str, addr: str) -> Optional[OrchestratorError]:
+    async def _check_host(self, host: str, addr: str, update_addr: bool = False) -> Optional[OrchestratorError]:
         """Run 'cephadm check-host' on a host to add.
 
         Returns the error to report when a check failed, None when all
         passed. Raises only when check-host did not complete (connection
         error, timeout).
         """
-        out, err, code = await CephadmServe(self)._run_cephadm(
-            host, cephadmNoImage, 'check-host',
-            ['--expect-hostname', host],
-            addr=addr,
-            error_ok=True, no_fsid=True)
+        out, err, code = await self._run_host_command(host, addr, 'check-host', update_addr)
         if code:
             msg = 'check-host failed:\n' + '\n'.join(err)
             # err will contain stdout and stderr, so we filter on the message text to
@@ -2457,13 +2469,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
                 HostSpec.validate(spec)
             except Exception:
                 continue
-            # A known host re-added with a new address is checked by
-            # _add_host(), on its own. While its check runs, the connection to
-            # the new address is cached for the hostname, and other commands
-            # for the host, from the serve loop, reuse it although the
-            # inventory still has the old address. Checked on its own, that
-            # lasts for one check, as before. In the batch, it would last
-            # until every host is checked.
+            # Validate address changes when applying the individual host spec.
             if spec.hostname in self.inventory and self.inventory.get_addr(spec.hostname) != spec.addr:
                 continue
             try:
@@ -2657,6 +2663,7 @@ Then run the following:
         instead of keeping it open until the mgr restarts."""
         if host not in self.inventory:
             self.ssh.reset_con(host)
+            self.offline_hosts_remove(host)
 
     def _add_host(self, spec: HostSpec, precheck: Optional[HostCheckResult] = None) -> str:
         """
@@ -2676,29 +2683,12 @@ Then run the following:
 
     def _do_add_host(self, spec: HostSpec, precheck: Optional[HostCheckResult] = None) -> str:
         HostSpec.validate(spec)
-        # Drop the cached SSH connection when re-adding a host with a new
-        # address. Otherwise check-host may reuse the old connection and
-        # validate the wrong machine. _check_hosts() leaves such hosts out,
-        # so they are always checked here.
-        addr_changed = spec.hostname in self.inventory and self.inventory.get_addr(spec.hostname) != spec.addr
-        if addr_changed:
-            self.ssh.reset_con(spec.hostname)
-        try:
-            if precheck is None:
-                ip_addr = self._check_valid_addr(spec.hostname, spec.addr)
-            else:
-                ip_addr = self._use_host_check(spec.hostname, precheck)
-        except Exception:
-            # Validation failed. Clear the connection we just created to the
-            # wrong address so future operations use a fresh connection.
-            if addr_changed:
-                self.ssh.reset_con(spec.hostname)
-            # The SSH failure in _check_valid_addr may have added the hostname
-            # to offline_hosts. Only undo that for hosts we never registered.
-            # An existing inventory host that just failed SSH should stay offline.
-            if spec.hostname not in self.inventory:
-                self.offline_hosts_remove(spec.hostname)
-            raise
+        old_addr = (self.inventory.get_addr(spec.hostname) if spec.hostname in self.inventory
+                    else spec.addr)
+        if precheck is None:
+            ip_addr = self._check_valid_addr(spec.hostname, spec.addr)
+        else:
+            ip_addr = self._use_host_check(spec.hostname, precheck)
         if spec.addr == spec.hostname and ip_addr:
             spec.addr = ip_addr
 
@@ -2731,6 +2721,8 @@ Then run the following:
         if spec.hostname not in self.inventory:
             self.cache.prime_empty_host(spec.hostname)
         self.inventory.add_host(spec)
+        if old_addr != spec.addr:
+            self.ssh.reset_con(spec.hostname, keep_addr=spec.addr)
         self.cache.registry_login_queue.add(spec.hostname)
         self.offline_hosts_remove(spec.hostname)
         if spec.status == 'maintenance':
@@ -2941,12 +2933,7 @@ Then run the following:
     @handle_orch_error
     def update_host_addr(self, host: str, addr: str) -> str:
         host = normalize_hostname(host)
-        # Drop the cached connection before validating so check-host
-        # runs on the new address, not the old one.
-        self.ssh.reset_con(host)
-        self._check_valid_addr(host, addr)
-        self.inventory.set_addr(host, addr)
-        self.ssh.reset_con(host)
+        self._check_valid_addr(host, addr, update_addr=True)
         self.event.set()  # refresh stray health check
         self.log.info('Set host %s addr to %s' % (host, addr))
         return "Updated host '{}' addr to '{}'".format(host, addr)
