@@ -1,0 +1,7 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The unused `rgw_torrent_origin` option has been removed. Use
+          `rgw_torrent_tracker` to configure BitTorrent tracker URLs.

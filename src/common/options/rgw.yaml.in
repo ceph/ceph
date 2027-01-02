@@ -3825,13 +3825,6 @@ options:
   services:
   - rgw
   with_legacy: true
-- name: rgw_torrent_origin
-  type: str
-  level: advanced
-  desc: Torrent origin
-  services:
-  - rgw
-  with_legacy: true
 - name: rgw_torrent_sha_unit
   type: size
   level: advanced
