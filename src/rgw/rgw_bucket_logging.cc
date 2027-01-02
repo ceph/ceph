@@ -598,7 +598,16 @@ int log_record(rgw::sal::Driver* driver,
     // it below, instead of the pending logging object shared with other source buckets
     obj_name = generate_logging_object_name(conf, dpp, region, input.bucket, std::nullopt);
   } else if (ret = target_bucket->get_logging_object_name(obj_name, conf.target_prefix, y, dpp, &objv_tracker); ret == 0) {
-    const auto time_to_commit = time_from_name(obj_name, dpp) + ceph::timespan{std::chrono::seconds{conf.obj_roll_time}};
+    // Add a small per-check jitter to the roll deadline so concurrent
+    // threads do not all decide to rollover at the same instant. Race
+    // handling (ECANCELED) remains; this only reduces contention without
+    // blocking the request on a sleep.
+    thread_local std::mt19937 rollover_rng{std::random_device{}()};
+    std::uniform_int_distribution<int> rollover_jitter_ms(100, 500);
+    const auto time_to_commit =
+      time_from_name(obj_name, dpp) +
+      ceph::timespan{std::chrono::seconds{conf.obj_roll_time}} +
+      ceph::timespan{std::chrono::milliseconds{rollover_jitter_ms(rollover_rng)}};
     if (ceph::coarse_real_time::clock::now() > time_to_commit) {
       ldpp_dout(dpp, 20) << "INFO: logging object '" << obj_name << "' exceeded its time, will be committed to logging bucket '" <<
         target_bucket_id << "'" << dendl;
