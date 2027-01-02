@@ -1,4 +1,4 @@
-export interface Destination {
+interface Destination {
   push_endpoint: string;
   push_endpoint_args: string;
   push_endpoint_topic: string;

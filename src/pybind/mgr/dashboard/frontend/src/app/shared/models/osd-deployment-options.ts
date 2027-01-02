@@ -4,7 +4,7 @@ export enum OsdDeploymentOptions {
   IOPS = 'iops_optimized'
 }
 
-export interface DeploymentOption {
+interface DeploymentOption {
   name: OsdDeploymentOptions;
   title: string;
   desc: string;

@@ -2,7 +2,7 @@ import { Pipe, PipeTransform } from '@angular/core';
 
 import { ICON_TYPE } from '~/app/shared/enum/icons.enum';
 
-export type OverviewFieldStatusType = 'success' | 'warning' | 'danger' | 'info';
+type OverviewFieldStatusType = 'success' | 'warning' | 'danger' | 'info';
 export type OverviewFieldStatus = OverviewFieldStatusType | null | undefined;
 
 export interface OverviewStatusMeta {

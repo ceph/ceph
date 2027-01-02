@@ -14,7 +14,7 @@ export const PERMISSION_NAMES = {
   ROOTSQUASH: 'rootSquash'
 } as const;
 
-export interface RemoteInfo {
+interface RemoteInfo {
   client_name: string;
   cluster_name: string;
   fs_name: string;
@@ -22,7 +22,7 @@ export interface RemoteInfo {
   mon_host?: string;
 }
 
-export interface PeerStats {
+interface PeerStats {
   failure_count: number;
   recovery_count: number;
 }
@@ -64,7 +64,7 @@ export interface MirroringRow {
   last_sync?: string;
 }
 
-export type CephfsPool = {
+type CephfsPool = {
   pool: string;
   used: number;
 };
@@ -93,57 +93,7 @@ export type CephfsDetail = {
   };
 };
 
-export type FilesystemRow = {
-  id: number;
-  name: string;
-  pools: string[];
-  used: string;
-  mdsStatus: MdsStatus;
-  mirroringStatus: MirroringStatus;
-};
-
-export type MdsStatus = 'Active' | 'Warning' | 'Inactive';
-
-export type MirroringStatus = 'Enabled' | 'Disabled';
-
-export const MDS_STATE = {
-  UP_ACTIVE: 'up:active',
-  UP_STARTING: 'up:starting',
-  UP_REJOIN: 'up:rejoin',
-  DOWN_FAILED: 'down:failed',
-  DOWN_STOPPED: 'down:stopped',
-  DOWN_CRASHED: 'down:crashed',
-  UNKNOWN: 'unknown'
-} as const;
-
-export const MDS_STATUS: Record<MdsStatus, MdsStatus> = {
-  Active: 'Active',
-  Warning: 'Warning',
-  Inactive: 'Inactive'
-} as const;
-
-export const MIRRORING_STATUS: Record<MirroringStatus, MirroringStatus> = {
-  Enabled: 'Enabled',
-  Disabled: 'Disabled'
-} as const;
-
-const MDS_STATE_TO_STATUS: Record<string, MdsStatus> = {
-  [MDS_STATE.UP_ACTIVE]: MDS_STATUS.Active,
-  [MDS_STATE.UP_STARTING]: MDS_STATUS.Warning,
-  [MDS_STATE.UP_REJOIN]: MDS_STATUS.Warning,
-  [MDS_STATE.DOWN_FAILED]: MDS_STATUS.Inactive,
-  [MDS_STATE.DOWN_STOPPED]: MDS_STATUS.Inactive,
-  [MDS_STATE.DOWN_CRASHED]: MDS_STATUS.Inactive
-};
-
-export function mdsStateToStatus(state: string | undefined): MdsStatus {
-  const status = state ? MDS_STATE_TO_STATUS[state] : undefined;
-  return status ?? MDS_STATUS.Inactive;
-}
-
-export type DaemonResponse = Daemon[];
-
-export interface MirrorPeerListEntry {
+interface MirrorPeerListEntry {
   client_name: string;
   site_name: string;
   fs_name: string;
@@ -151,57 +101,24 @@ export interface MirrorPeerListEntry {
 
 export type MirrorPeerList = Record<string, MirrorPeerListEntry>;
 
-export interface MirrorSyncCrawl {
+interface MirrorSyncProgress {
   state?: string;
   duration?: string;
 }
 
-export interface MirrorSyncBytes {
+interface MirrorSyncSnapBytes {
   sync_bytes?: string;
   total_bytes?: string;
   sync_percent?: string;
 }
 
-export interface MirrorSyncFiles {
+interface MirrorSyncSnapFiles {
   sync_files?: number;
   total_files?: number;
   sync_percent?: string;
 }
 
-export interface MirrorSyncedSnap {
-  id?: number;
-  name?: string;
-  'sync-mode'?: string;
-  sync_bytes?: number | string;
-  sync_duration?: number | string;
-  sync_time_stamp?: number | string;
-  avg_read_throughput_bytes?: string;
-  avg_write_throughput_bytes?: string;
-  crawl?: MirrorSyncCrawl;
-  datasync_queue_wait?: MirrorSyncCrawl;
-  bytes?: MirrorSyncBytes;
-  files?: MirrorSyncFiles;
-  eta?: string;
-}
-
-export interface MirrorSyncProgress {
-  state?: string;
-  duration?: string;
-}
-
-export interface MirrorSyncSnapBytes {
-  sync_bytes?: string;
-  total_bytes?: string;
-  sync_percent?: string;
-}
-
-export interface MirrorSyncSnapFiles {
-  sync_files?: number;
-  total_files?: number;
-  sync_percent?: string;
-}
-
-export interface MirrorCurrentSyncingSnap {
+interface MirrorCurrentSyncingSnap {
   id?: number;
   name: string;
   'sync-mode'?: string;
@@ -214,7 +131,7 @@ export interface MirrorCurrentSyncingSnap {
   eta?: string;
 }
 
-export interface MirrorLastSyncedSnap {
+interface MirrorLastSyncedSnap {
   id?: number;
   name?: string;
   crawl_duration?: string;
@@ -236,11 +153,11 @@ export interface MirrorDirStatus {
   metrics_updated_at?: number | string;
 }
 
-export interface MirrorDirMetrics {
+interface MirrorDirMetrics {
   peer?: Record<string, MirrorDirStatus>;
 }
 
-export type MirrorStatusMetrics = Record<string, MirrorDirMetrics>;
+type MirrorStatusMetrics = Record<string, MirrorDirMetrics>;
 
 export interface MirrorStatusResponse {
   metrics?: MirrorStatusMetrics;
@@ -294,13 +211,13 @@ export interface DaemonOverviewInfo {
   peerUuid?: string;
 }
 
-export interface MirroringFsOverviewStats {
+interface MirroringFsOverviewStats {
   mirrorPaths: number;
   syncingPaths: number;
   failures: number;
 }
 
-export interface MirroringFsDestinationCluster {
+interface MirroringFsDestinationCluster {
   siteName: string;
   destinationFsName: string;
   fsid: string;
@@ -320,13 +237,6 @@ export interface MirroringFsOverviewData {
   destination: MirroringFsDestinationCluster;
   sync: MirroringFsSyncInfo;
 }
-
-export type MirroringEntityRow = {
-  entity: string;
-  mdsCaps: string;
-  monCaps: string;
-  osdCaps: string;
-};
 
 export interface BootstrapTokenResponse {
   token?: string;

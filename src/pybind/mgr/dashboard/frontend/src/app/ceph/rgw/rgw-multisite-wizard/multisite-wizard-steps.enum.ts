@@ -1,4 +1,4 @@
-export enum StepTitles {
+enum StepTitles {
   CreateRealmAndZonegroup = 'Create realm & zonegroup',
   CreateZone = 'Create zone',
   SelectCluster = 'Select cluster',

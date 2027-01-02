@@ -3,9 +3,3 @@ export enum HealthIcon {
   HEALTH_WARN = 'warningAltFilled',
   HEALTH_OK = 'success'
 }
-
-export enum AlertClass {
-  critical = 'danger',
-  warning = 'warning',
-  info = 'info'
-}

@@ -6,17 +6,6 @@ export interface PerformanceData {
   [PerformanceType.Throughput]: ChartPoint[];
 }
 
-export interface TimeRange {
-  start: number;
-  end: number;
-  step: number;
-}
-
-export interface ChartSeriesEntry {
-  labels: { timestamp: string };
-  value: string;
-}
-
 export enum StorageType {
   Filesystem = 'Filesystem',
   Block = 'Block',
@@ -30,7 +19,7 @@ export enum PerformanceType {
   Throughput = 'throughput'
 }
 
-export enum Units {
+enum Units {
   IOPS = '',
   Latency = 'ms',
   Throughput = 'B/s'
