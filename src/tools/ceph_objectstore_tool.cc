@@ -491,6 +491,14 @@ int finish_remove_pgs(ObjectStore *store)
       << std::endl;
     return r;
   }
+  std::atomic<bool> single_delete;
+  r = SnapMapper::start_single_delete(g_ceph_context, store, false,
+                                      &single_delete);
+  if (r < 0) {
+    cerr << "finish_remove_pgs: can't write snap_mapper_single_delete: "
+         << cpp_strerror(r) << std::endl;
+    return r;
+  }
 
   for (vector<coll_t>::iterator it = ls.begin();
        it != ls.end();
@@ -500,7 +508,8 @@ int finish_remove_pgs(ObjectStore *store)
     if (it->is_temp(&pgid) ||
        (it->is_pg(&pgid) && PG::_has_removal_flag(store, pgid))) {
       cout << "finish_remove_pgs " << *it << " removing " << pgid << std::endl;
-      OSD::recursive_remove_collection(g_ceph_context, store, pgid, *it);
+      OSD::recursive_remove_collection(g_ceph_context, store, pgid, *it,
+                                       &single_delete);
       continue;
     }
 
@@ -2074,7 +2083,16 @@ int ObjectStoreTool::do_import(ObjectStore *store, OSDSuperblock& sb,
     store,
     coll_t(),
     OSD::make_snapmapper_oid());
-  SnapMapper mapper(g_ceph_context, &driver, 0, 0, 0, pgid.shard);
+  std::atomic<bool> single_delete;
+  ret = SnapMapper::start_single_delete(g_ceph_context, store, false,
+                                        &single_delete);
+  if (ret < 0) {
+    cerr << "Can't write snap_mapper_single_delete: " << cpp_strerror(ret)
+         << std::endl;
+    return ret;
+  }
+  SnapMapper mapper(g_ceph_context, &driver, 0, 0, 0, pgid.shard,
+                    &single_delete);
 
   cout << "Importing pgid " << pgid;
   cout << std::endl;
@@ -2358,10 +2376,19 @@ int do_remove_object(ObjectStore *store, coll_t coll,
     store,
     coll_t(),
     OSD::make_snapmapper_oid());
-  SnapMapper mapper(g_ceph_context, &driver, 0, 0, 0, pg.shard);
+  std::atomic<bool> single_delete;
+  int r = SnapMapper::start_single_delete(g_ceph_context, store, false,
+                                          &single_delete);
+  if (r < 0) {
+    cerr << "Can't write snap_mapper_single_delete: " << cpp_strerror(r)
+         << std::endl;
+    return r;
+  }
+  SnapMapper mapper(g_ceph_context, &driver, 0, 0, 0, pg.shard,
+                    &single_delete);
   struct stat st;
 
-  int r = store->stat(ch, ghobj, &st);
+  r = store->stat(ch, ghobj, &st);
   if (r < 0) {
     cerr << "remove: " << cpp_strerror(r) << std::endl;
     return r;

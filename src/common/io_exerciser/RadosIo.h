@@ -84,6 +84,7 @@ class RadosIo : public Model {
   void applyTruncateWriteOp(IoOp& op);
   void applyWriteTruncateOp(IoOp& op);
   void applyInjectOp(IoOp& op);
+  void compact_osds();
 };
 }  // namespace io_exerciser
 }  // namespace ceph

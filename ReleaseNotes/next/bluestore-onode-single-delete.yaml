@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    bluestore:
+      notes:
+        - |
+          The new option `bluestore_onode_single_delete` removes the onodes of
+          objects written once, such as erasure-coded rollback objects, with a
+          RocksDB SingleDelete. It is experimental and defaults to `off`.
+        - |
+          `ceph-bluestore-tool reshard` now ends with a full compaction of
+          every RocksDB column family, so resharding takes longer.

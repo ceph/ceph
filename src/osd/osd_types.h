@@ -4455,6 +4455,15 @@ struct formatter<pg_log_op_return_item_t> {
  * pg_log_entry_t - single entry/event in pg log
  *
  */
+// Whether the omap key of a pg log entry or dup may be removed with a
+// RocksDB single delete, which needs exactly one put and no earlier delete of
+// the key. Kept in memory only: decoded and loaded entries are UNSAFE.
+enum class pg_log_sd_state_t : uint8_t {
+  UNSAFE,  // unknown, written more than once, or written after a range delete
+  FRESH,   // appended by this OSD and not written yet
+  ONCE,    // written exactly once
+};
+
 struct pg_log_entry_t {
   enum {
     MODIFY = 1,   // some unspecified modification (but not *all* modifications)
@@ -4522,6 +4531,8 @@ struct pg_log_entry_t {
   ObjectCleanRegions clean_regions;
 
   shard_id_set written_shards; // EC partial writes do not update every shard
+
+  pg_log_sd_state_t sd_state = pg_log_sd_state_t::UNSAFE;
 
   pg_log_entry_t()
    : user_version(0), return_code(0), op(0),
@@ -4619,6 +4630,8 @@ struct pg_log_dup_t {
   int32_t return_code; // only stored for ERRORs for dup detection
 
   std::vector<pg_log_op_return_item_t> op_returns;
+
+  pg_log_sd_state_t sd_state = pg_log_sd_state_t::UNSAFE;
 
   pg_log_dup_t()
     : user_version(0), return_code(0)

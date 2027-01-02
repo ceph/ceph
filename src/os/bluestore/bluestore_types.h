@@ -1318,6 +1318,17 @@ struct bluestore_onode_t {
 
   std::map<uint32_t, uint64_t> zone_offset_refs;  ///< (zone, offset) refs to this onode
 
+  /// Single delete state of the onode key, encoded (struct_v 4) only when set.
+  /// SD_SAFE: every put of the key since it was created was paired with a
+  /// single delete, so the key can be removed with one.
+  uint8_t sd_flags = 0;
+  enum {
+    SD_SAFE = 1,
+  };
+  bool is_sd_safe() const {
+    return sd_flags & SD_SAFE;
+  }
+
   enum {
     FLAG_OMAP = 1,         ///< object may have omap data
     FLAG_PGMETA_OMAP = 2,  ///< omap data is in meta omap prefix
@@ -1410,6 +1421,9 @@ struct bluestore_onode_t {
     if (struct_v >= 3) {
       denc(v.segment_size, p);
     }
+    if (struct_v >= 4) {
+      denc(v.sd_flags, p);
+    }
   }
 
   enum {
@@ -1432,29 +1446,34 @@ struct bluestore_onode_t {
   // There is no change in any other encoding, object will be read without troubles.
   // Object that is only read, does not lose its v3 version.
   // When object is written back, its encoded in v2, losing its segment_size setting.
+  //
+  // v4 adds sd_flags and is only used when they are set. Older BlueStore
+  // skips them, and drops them when it writes the object back, which only
+  // makes the key ineligible for a single delete.
+
+  __u8 get_struct_v(uint64_t features) const {
+    if (sd_flags) {
+      return 4;
+    }
+    return (features & FLAG_DEBUG_FORCE_V2) != 0 ? 2 : 3;
+  }
 
   DENC_HELPERS
   void bound_encode(size_t& p, uint64_t features) const {
-    __u8 struct_v_to_use = 3;
-    if ((features & FLAG_DEBUG_FORCE_V2) != 0) {
-      struct_v_to_use = 2;
-    }
+    __u8 struct_v_to_use = get_struct_v(features);
     DENC_START_UNCHECKED(struct_v_to_use, 1, p);
     _denc_friend(*this, p, struct_v_to_use);
     DENC_FINISH(p);
   }
   void encode(::ceph::buffer::list::contiguous_appender& p, uint64_t features) const {
     DENC_DUMP_PRE(bluestore_onode_t);
-    __u8 struct_v_to_use = 3;
-    if ((features & FLAG_DEBUG_FORCE_V2) != 0) {
-      struct_v_to_use = 2;
-    }
+    __u8 struct_v_to_use = get_struct_v(features);
     DENC_START_UNCHECKED(struct_v_to_use, 1, p);
     _denc_friend(*this, p, struct_v_to_use);
     DENC_FINISH(p);
   }
   void decode(::ceph::buffer::ptr::const_iterator& p, uint64_t features = 0) {
-    DENC_START_UNCHECKED(3, 1, p);
+    DENC_START_UNCHECKED(4, 1, p);
     _denc_friend(*this, p, struct_v); //decode what is
     if ((features & FLAG_DEBUG_FORCE_V2) != 0) {
       this->segment_size = 0;

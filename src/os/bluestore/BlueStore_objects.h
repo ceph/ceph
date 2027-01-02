@@ -928,6 +928,15 @@ namespace bluestore {
 
     bluestore_onode_t onode;  ///< metadata stored as value in kv store
     bool exists;              ///< true if object logically exists
+    /// The last kv op queued for this onode's key is a put. When false,
+    /// kv_hist says whether the key may later be put and single-deleted.
+    bool kv_present = false;
+    enum : uint8_t {
+      KV_HIST_UNKNOWN,
+      KV_HIST_CLEAN,     ///< no put of the key is left unpaired
+      KV_HIST_POISONED,  ///< removed with a regular delete over a put
+    };
+    uint8_t kv_hist = KV_HIST_UNKNOWN;
     bool cached;              ///< Onode is logically in the cache
                               /// (it can be pinned and hence physically out
                               /// of it at the moment though)

@@ -117,6 +117,8 @@ public:
 
   md_config_cacher_t<Option::size_t> osd_max_object_size;
   md_config_cacher_t<bool> osd_skip_data_digest;
+  /// see SnapMapper::start_single_delete
+  std::atomic<bool> snap_mapper_single_delete{false};
 
   void enqueue_back(OpSchedulerItem&& qi);
   void enqueue_front(OpSchedulerItem&& qi);
@@ -1375,7 +1377,8 @@ public:
   static void recursive_remove_collection(CephContext* cct,
 					  ObjectStore *store,
 					  spg_t pgid,
-					  coll_t tmp);
+                                          coll_t tmp,
+                                          const std::atomic<bool> *single_delete);
 
   /**
    * get_osd_initial_compat_set()

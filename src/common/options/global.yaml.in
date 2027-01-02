@@ -3563,6 +3563,43 @@ options:
   see_also:
   - mon_max_pg_per_osd
   min: 1
+- name: osd_pg_log_single_delete
+  type: bool
+  level: advanced
+  desc: Remove trimmed PG log entry and dup keys with a RocksDB SingleDelete when the
+    OSD knows the key was written exactly once
+  long_desc: Experimental, for testing; leave it false in production. Only keys of
+    entries appended to the log while this OSD was running and written once are
+    eligible; entries loaded at startup or rewritten by peering are removed with a
+    regular delete. BlueStore honours the request when bluestore_omap_single_delete
+    is true; other object stores use a regular delete.
+  default: false
+  services:
+  - osd
+  see_also:
+  - bluestore_omap_single_delete
+  with_legacy: true
+- name: osd_snap_mapper_single_delete
+  type: bool
+  level: dev
+  desc: Remove snap to object mapping keys with a RocksDB SingleDelete
+  long_desc: Experimental, for testing. It takes effect only on an OSD created
+    with it, which records the choice in the OSD's metadata - a mapping key that
+    was removed with a regular delete and then set again can come back after its
+    single delete. Once the OSD starts without it, or bluestore_omap_single_delete
+    is turned off, the OSD removes mapping keys with regular deletes for good. Each
+    mapping key (SNA_) is set once when a clone gains a snap and removed once when
+    the snap is trimmed or the clone is removed. Object keys (OBJ_) are rewritten
+    when a clone's snaps change and always use a regular delete. Not used by
+    crimson.
+  default: false
+  services:
+  - osd
+  flags:
+  - create
+  - startup
+  see_also:
+  - bluestore_omap_single_delete
 - name: osd_pg_log_trim_max
   type: uint
   level: advanced
@@ -3946,6 +3983,28 @@ options:
   level: advanced
   default: false
   with_legacy: true
+- name: rocksdb_single_delete_check
+  type: bool
+  level: dev
+  desc: Check every RocksDB SingleDelete against the key's history before writing it
+  long_desc: Before a write batch that contains SingleDeletes is submitted, read the
+    newest versions of each single-deleted key still in the LSM and check the
+    SingleDelete contract (exactly one Put since the previous SingleDelete, no Delete
+    underneath).
+    Violations are logged and counted in the rocksdb perf counters. Expensive; for
+    testing only.
+  default: false
+  with_legacy: true
+  see_also:
+  - rocksdb_single_delete_check_abort
+- name: rocksdb_single_delete_check_abort
+  type: bool
+  level: dev
+  desc: Abort when rocksdb_single_delete_check finds a SingleDelete contract violation
+  default: false
+  with_legacy: true
+  see_also:
+  - rocksdb_single_delete_check
 - name: rocksdb_delete_range_threshold
   type: uint
   level: advanced
@@ -4063,6 +4122,18 @@ options:
   with_legacy: true
   see_also:
   - rocksdb_cf_compact_on_deletion
+- name: rocksdb_cf_compact_on_deletion_single_delete
+  type: bool
+  level: dev
+  desc: Count SingleDeletes as tombstones for rocksdb_cf_compact_on_deletion
+  long_desc: RocksDB's deletion collector counts Deletes only, so a file of
+    SingleDeletes (such as trimmed PG log keys with osd_pg_log_single_delete)
+    is never marked for compaction, and the single deletes and the values they
+    remove stay in the SST files longer.
+  default: false
+  see_also:
+  - rocksdb_cf_compact_on_deletion
+  - osd_pg_log_single_delete
 - name: osd_client_op_priority
   type: uint
   level: advanced
@@ -7648,6 +7719,64 @@ options:
   desc: How long the BlueStore cleaner should sleep before re-checking utilization
   default: 5
   with_legacy: true
+- name: bluestore_omap_single_delete
+  type: bool
+  level: advanced
+  desc: Honour the single-delete hint on omap key removals
+  long_desc: With osd_pg_log_single_delete or osd_snap_mapper_single_delete, the OSD
+    marks removals of PG log keys and snap mapping keys that were written exactly
+    once. BlueStore removes the marked keys with a RocksDB SingleDelete when this is
+    true, and with a regular delete when it is false.
+  default: true
+  see_also:
+  - osd_pg_log_single_delete
+  - osd_snap_mapper_single_delete
+  with_legacy: true
+- name: bluestore_onode_single_delete
+  type: str
+  level: advanced
+  desc: Which onodes may be removed with a RocksDB SingleDelete
+  long_desc: Experimental, for testing; leave it off in production. off disables it.
+    gen covers EC rollback generation objects, gen_temp also covers temporary
+    objects, all covers every object. An onode key is single-deleted
+    only if BlueStore knows its RocksDB history is a single Put (see
+    bluestore_onode_single_delete_rewrite and bluestore_onode_single_delete_probe).
+  default: "off"
+  enum_values:
+  - "off"
+  - gen
+  - gen_temp
+  - all
+  flags:
+  - startup
+  see_also:
+  - bluestore_onode_single_delete_rewrite
+  - bluestore_onode_single_delete_probe
+- name: bluestore_onode_single_delete_rewrite
+  type: str
+  level: advanced
+  desc: How to rewrite an onode that is still eligible for SingleDelete
+  long_desc: sd_put rewrites the key as a SingleDelete followed by a Put so the key
+    stays eligible. clear writes a plain Put and makes the onode ineligible, so the
+    object is later removed with a regular delete.
+  default: sd_put
+  enum_values:
+  - sd_put
+  - clear
+  flags:
+  - startup
+- name: bluestore_onode_single_delete_probe
+  type: bool
+  level: dev
+  desc: Check RocksDB for an earlier regular delete before making a new onode eligible
+    for SingleDelete; unsafe when false, for testing only
+  long_desc: An object re-created under the name of an object that was removed with a
+    regular delete must never be single-deleted, or the earlier onode can reappear.
+    When true BlueStore reads the key's versions still in the LSM the first time it
+    writes a new onode in scope. When false new onodes are assumed safe.
+  default: true
+  flags:
+  - startup
 - name: bluestore_onode_segment_size
   type: size
   level: advanced

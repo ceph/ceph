@@ -2232,6 +2232,7 @@ int OSD::mkfs(CephContext *cct,
     store->umount();
   });
 
+  bool created = false;
   ObjectStore::CollectionHandle ch =
     store->open_collection(coll_t::meta());
   if (ch) {
@@ -2255,6 +2256,7 @@ int OSD::mkfs(CephContext *cct,
       return -EINVAL;
     }
   } else {
+    created = true;
     // create superblock
     sb.cluster_fsid = fsid;
     sb.osd_fsid = store->get_fsid();
@@ -2278,6 +2280,14 @@ int OSD::mkfs(CephContext *cct,
   if (ret) {
     derr << "OSD::mkfs: failed to write fsid file: error "
          << cpp_strerror(ret) << dendl;
+    return ret;
+  }
+  if (created) {
+    ret = SnapMapper::mkfs_single_delete(cct, store.get());
+    if (ret) {
+      derr << "OSD::mkfs: failed to write snap_mapper_single_delete: error "
+           << cpp_strerror(ret) << dendl;
+    }
   }
   return ret;
 }
@@ -3096,6 +3106,8 @@ will start to track new ops received afterwards.";
     f->close_section();
   } else if (prefix == "dump_objectstore_kv_stats") {
     store->get_db_statistics(f);
+  } else if (prefix == "dump_objectstore_lsm_stats") {
+    store->get_db_lsm_statistics(f);
   } else if (prefix == "dump_scrubs") {
     service.get_scrub_services().dump_scrubs(f);
   } else if (prefix == "calc_objectstore_db_histogram") {
@@ -3792,6 +3804,15 @@ int OSD::init()
     r = -ENOENT;
     goto out;
   }
+  r = SnapMapper::start_single_delete(cct, store.get(), true,
+                                     &service.snap_mapper_single_delete);
+  if (r < 0) {
+    derr << "OSD:init: unable to write snap_mapper_single_delete: "
+         << cpp_strerror(r) << dendl;
+    goto out;
+  }
+  dout(2) << "snap mapper single delete "
+          << service.snap_mapper_single_delete << dendl;
   // initialize the daily loadavg with current 15min loadavg
   double loadavgs[3];
   if (getloadavg(loadavgs, 3) == 3) {
@@ -4239,6 +4260,11 @@ void OSD::final_init()
   r = admin_socket->register_command("dump_objectstore_kv_stats",
 				     asok_hook,
 				     "print statistics of kvdb which used by bluestore");
+  ceph_assert(r == 0);
+
+  r = admin_socket->register_command("dump_objectstore_lsm_stats",
+                                     asok_hook,
+                                     "print the shape of the kvdb LSM tree and its compaction counters");
   ceph_assert(r == 0);
 
   r = admin_socket->register_command("dump_scrubs",
@@ -5218,7 +5244,8 @@ void OSD::clear_temp_objects()
 
 void OSD::recursive_remove_collection(CephContext* cct,
 				      ObjectStore *store, spg_t pgid,
-				      coll_t tmp)
+                                      coll_t tmp,
+                                      const std::atomic<bool> *single_delete)
 {
   OSDriver driver(
     store,
@@ -5227,7 +5254,7 @@ void OSD::recursive_remove_collection(CephContext* cct,
 
   ObjectStore::CollectionHandle ch = store->open_collection(tmp);
   ObjectStore::Transaction t;
-  SnapMapper mapper(cct, &driver, 0, 0, 0, pgid.shard);
+  SnapMapper mapper(cct, &driver, 0, 0, 0, pgid.shard, single_delete);
 
   ghobject_t next;
   int max = cct->_conf->osd_target_transaction_size;
@@ -5460,7 +5487,8 @@ void OSD::load_pgs()
        (it->is_pg(&pgid) && PG::_has_removal_flag(store.get(), pgid))) {
       dout(10) << "load_pgs " << *it
 	       << " removing, legacy or flagged for removal pg" << dendl;
-      recursive_remove_collection(cct, store.get(), pgid, *it);
+      recursive_remove_collection(cct, store.get(), pgid, *it,
+                                  &service.snap_mapper_single_delete);
       continue;
     }
 
@@ -5501,7 +5529,8 @@ void OSD::load_pgs()
       pg = _make_pg(get_osdmap(), pgid);
     }
     if (!pg) {
-      recursive_remove_collection(cct, store.get(), pgid, *it);
+      recursive_remove_collection(cct, store.get(), pgid, *it,
+                                  &service.snap_mapper_single_delete);
       continue;
     }
 
@@ -5517,7 +5546,8 @@ void OSD::load_pgs()
       dout(10) << "load_pgs " << *it << " deleting dne" << dendl;
       pg->ch = nullptr;
       pg->unlock();
-      recursive_remove_collection(cct, store.get(), pgid, *it);
+      recursive_remove_collection(cct, store.get(), pgid, *it,
+                                  &service.snap_mapper_single_delete);
       continue;
     }
     {
@@ -10394,7 +10424,8 @@ std::vector<std::string> OSD::get_tracked_keys() const noexcept
     "osd_scrub_interval_randomize_ratio"s,
     "osd_op_thread_timeout"s,
     "osd_op_thread_suicide_timeout"s,
-    "osd_max_scrubs"s
+    "osd_max_scrubs"s,
+    "bluestore_omap_single_delete"s
   };
 }
 
@@ -10542,6 +10573,18 @@ void OSD::handle_conf_change(const ConfigProxy& conf,
   }
   if (changed.count("osd_op_thread_suicide_timeout")) {
     op_shardedwq.set_suicide_timeout(g_conf().get_val<int64_t>("osd_op_thread_suicide_timeout"));
+  }
+  if (changed.count("bluestore_omap_single_delete") &&
+      !conf->bluestore_omap_single_delete &&
+      service.snap_mapper_single_delete) {
+    // hinted removals now become regular deletes
+    service.snap_mapper_single_delete = false;
+    int r = SnapMapper::stop_single_delete(store.get());
+    if (r < 0) {
+      derr << "unable to write snap_mapper_single_delete: "
+           << cpp_strerror(r) << dendl;
+    }
+    dout(1) << "snap mapper single delete off" << dendl;
   }
 }
 

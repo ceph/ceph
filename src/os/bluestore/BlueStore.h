@@ -221,6 +221,11 @@ enum {
   // internal stats
   //****************************************
   l_bluestore_onode_reshard,
+  l_bluestore_onode_single_delete,
+  l_bluestore_onode_sd_rewrite,
+  l_bluestore_onode_sd_cleared,
+  l_bluestore_onode_sd_probe,
+  l_bluestore_onode_sd_ineligible,
   l_bluestore_blob_split,
   l_bluestore_extent_compress,
   l_bluestore_gc_merged,
@@ -230,6 +235,7 @@ enum {
   //****************************************
   l_bluestore_omap_iterator_count,
   l_bluestore_omap_rmkeys_count,
+  l_bluestore_omap_single_delete_count,
   l_bluestore_omap_rmkey_ranges_count,
   l_bluestore_omap_setheader_count,
   l_bluestore_omap_setheader_bytes,
@@ -1084,6 +1090,11 @@ private:
   std::atomic<uint64_t> comp_max_blob_size = {0};
 
   std::atomic<uint64_t> max_blob_size = {0};  ///< maximum blob size
+  enum class onode_sd_scope_t { OFF, GEN, GEN_TEMP, ALL };
+  onode_sd_scope_t onode_sd_scope = onode_sd_scope_t::OFF; ///< bluestore_onode_single_delete
+  bool onode_sd_rewrite_clear = false; ///< bluestore_onode_single_delete_rewrite == clear
+  bool onode_sd_probe = true;          ///< bluestore_onode_single_delete_probe
+  bool _onode_sd_in_scope(const ghobject_t& oid) const;
   std::atomic<uint32_t> segment_size = {0}; ///< snapshot of conf value "bluestore_onode_segment_size"
                                             /// When 0 onode_bluestore_t v2 is in force, otherwise v3 is used.
                                             /// Ability to disable is important for efficient testing.
@@ -1478,6 +1489,7 @@ private:
 
   void _init_logger();
   void _shutdown_logger();
+  void _log_single_delete_counters(const char *when);
   int _reload_logger();
 
   int _open_path();
@@ -1859,6 +1871,7 @@ public:
   }
 
   void get_db_statistics(ceph::Formatter *f) override;
+  void get_db_lsm_statistics(ceph::Formatter *f) override;
   void generate_db_histogram(ceph::Formatter *f) override;
   void _shutdown_cache();
   int flush_cache(std::ostream *os = NULL) override;
@@ -2501,6 +2514,7 @@ private:
   int _remove(TransContext *txc,
 	      CollectionRef& c,
 	      OnodeRef& o);
+  uint8_t _rm_onode_key(TransContext *txc, OnodeRef& o);
   int _do_remove(TransContext *txc,
 		 CollectionRef& c,
 		 OnodeRef& o);
@@ -2539,7 +2553,8 @@ private:
   int _omap_rmkeys(TransContext *txc,
 		   CollectionRef& c,
 		   OnodeRef& o,
-		   ceph::buffer::list& bl);
+                   ceph::buffer::list& bl,
+                   bool single_delete = false);
   int _omap_rmkey_range(TransContext *txc,
 			CollectionRef& c,
 			OnodeRef& o,

@@ -1,0 +1,10 @@
+overrides:
+  ceph:
+    conf:
+      osd:
+        osd pg log single delete: true
+        bluestore onode single delete: gen
+        bluestore onode single delete rewrite: sd_put
+        bluestore onode single delete probe: true
+        rocksdb single delete check: true
+        rocksdb single delete check abort: true

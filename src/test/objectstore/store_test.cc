@@ -36,6 +36,7 @@
 #include "os/ObjectStore.h"
 #if defined(WITH_BLUESTORE)
 #include "os/bluestore/BlueStore.h"
+#include "common/ceph_json.h"
 #include "os/bluestore/BlueStore_objects.h"
 #include "os/bluestore/Allocator.h"
 #include "os/bluestore/bluestore_common.h"
@@ -56,6 +57,7 @@
 #include "include/stringify.h"
 #include "include/coredumpctl.h"
 #include "os/kv.h"
+#include "lsm_counter.h"
 #include "store_test_fixture.h"
 
 
@@ -13844,6 +13846,365 @@ TEST_P(StoreTestSpecificAUSize, WriteV2CompressReject64K) {
   EXPECT_EQ(r, (int)object_size);
   EXPECT_TRUE(bl_eq(object_content_read, object_content_bl));
 }
+
+// Single deletes of onode and omap keys, with the RocksDB checker counting
+// every single delete that breaks the SingleDelete contract.
+class SingleDeleteTest : public StoreTestDeferredSetup {
+protected:
+  coll_t cid{spg_t(pg_t(0, 555), shard_id_t::NO_SHARD)};
+  ObjectStore::CollectionHandle ch;
+
+  void set_options(const char* scope, const char* rewrite, bool probe) {
+    SetVal(g_conf(), "rocksdb_single_delete_check", "true");
+    SetVal(g_conf(), "bluestore_onode_single_delete", scope);
+    SetVal(g_conf(), "bluestore_onode_single_delete_rewrite", rewrite);
+    SetVal(g_conf(), "bluestore_onode_single_delete_probe", probe ? "true" : "false");
+    g_conf().apply_changes(nullptr);
+  }
+  void start(const char* scope, const char* rewrite = "sd_put", bool probe = true) {
+    set_options(scope, rewrite, probe);
+    DeferredSetup();
+    ch = store->create_new_collection(cid);
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+  std::map<int, uint64_t> bs_base;
+  // remount with other options; counters start again from zero
+  void remount(const char* scope, const char* rewrite = "sd_put", bool probe = true) {
+    for (int idx : {l_bluestore_onode_single_delete, l_bluestore_onode_sd_rewrite,
+                    l_bluestore_onode_sd_cleared, l_bluestore_onode_sd_probe,
+                    l_bluestore_onode_sd_ineligible, l_bluestore_omap_single_delete_count}) {
+      bs_base[idx] = store->get_perf_counters()->get(idx);
+    }
+    ch.reset();
+    g_conf()._clear_safe_to_start_threads();
+    ASSERT_EQ(0, store->umount());
+    set_options(scope, rewrite, probe);
+    ASSERT_EQ(0, store->mount());
+    g_conf().set_safe_to_start_threads();
+    ch = store->open_collection(cid);
+  }
+  void TearDown() override {
+    ch.reset();
+    StoreTestDeferredSetup::TearDown();
+  }
+  static ghobject_t obj(const std::string& name, gen_t gen = ghobject_t::NO_GEN) {
+    return ghobject_t(hobject_t(sobject_t(name, CEPH_NOSNAP), "", 0, 555, ""),
+                      gen, shard_id_t::NO_SHARD);
+  }
+  uint64_t kv_counter(const std::string& name) {
+    return lsm_counter(store.get(), name);
+  }
+  uint64_t bs_counter(int idx) {
+    return store->get_perf_counters()->get(idx) - bs_base[idx];
+  }
+  // waits for the commit, so the RocksDB checker has seen the batch
+  void apply(ObjectStore::Transaction&& t) {
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+    ch->flush();
+  }
+  void write(const ghobject_t& o, const std::string& data = "data") {
+    ObjectStore::Transaction t;
+    bufferlist bl;
+    bl.append(data);
+    t.write(cid, o, 0, bl.length(), bl);
+    apply(std::move(t));
+  }
+  void remove(const ghobject_t& o) {
+    ObjectStore::Transaction t;
+    t.remove(cid, o);
+    apply(std::move(t));
+  }
+  void rename(const ghobject_t& from, const ghobject_t& to) {
+    ObjectStore::Transaction t;
+    t.collection_move_rename(cid, from, cid, to);
+    apply(std::move(t));
+  }
+  bool exists(const ghobject_t& o) {
+    struct stat st;
+    return store->stat(ch, o, &st) == 0;
+  }
+  // BlueStore::compact() does not wait for the compaction
+  void compact() {
+    static_cast<BlueStore*>(store.get())->get_kv()->compact();
+  }
+  void expect_no_violations() {
+    EXPECT_EQ(0u, kv_counter("single_delete_violations"));
+  }
+};
+
+TEST_P(SingleDeleteTest, OnodeGenLifecycle) {
+  start("gen");
+  auto g = obj("obj", 7);
+  auto h = obj("obj");
+
+  write(g);
+  remove(g);
+  EXPECT_EQ(1u, bs_counter(l_bluestore_onode_single_delete));
+
+  write(g);
+  write(g, "rewritten");
+  remove(g);
+  EXPECT_EQ(2u, bs_counter(l_bluestore_onode_single_delete));
+  EXPECT_EQ(1u, bs_counter(l_bluestore_onode_sd_rewrite));
+
+  write(h);
+  remove(h);
+  EXPECT_EQ(2u, bs_counter(l_bluestore_onode_single_delete));
+
+  // EC stash and rollback
+  write(h);
+  rename(h, g);
+  EXPECT_FALSE(exists(h));
+  rename(g, h);
+  EXPECT_EQ(3u, bs_counter(l_bluestore_onode_single_delete));
+  EXPECT_FALSE(exists(g));
+  remove(h);
+
+  // remove and recreate in one transaction
+  write(g);
+  {
+    ObjectStore::Transaction t;
+    bufferlist bl;
+    bl.append("again");
+    t.remove(cid, g);
+    t.write(cid, g, 0, bl.length(), bl);
+    apply(std::move(t));
+  }
+  EXPECT_EQ(4u, bs_counter(l_bluestore_onode_single_delete));
+  remove(g);
+  EXPECT_EQ(5u, bs_counter(l_bluestore_onode_single_delete));
+  expect_no_violations();
+
+  // the flag survives a remount
+  write(g);
+  remount("gen");
+  remove(g);
+  EXPECT_EQ(1u, bs_counter(l_bluestore_onode_single_delete));
+  EXPECT_FALSE(exists(g));
+  EXPECT_LT(0u, kv_counter("single_delete_checked"));
+  expect_no_violations();
+}
+
+// A name removed with a regular delete before single deletes were enabled is
+// found by the probe when it is created again.
+TEST_P(SingleDeleteTest, OnodeLegacyNameReuse) {
+  start("off");
+  auto g = obj("legacy", 9);
+  write(g);
+  write(g, "rewritten");
+  // the put must be in an older SST than the delete, or the flush drops both
+  compact();
+  remove(g);
+  remount("gen");
+  write(g);
+  EXPECT_EQ(1u, bs_counter(l_bluestore_onode_sd_probe));
+  EXPECT_EQ(1u, bs_counter(l_bluestore_onode_sd_ineligible));
+  remove(g);
+  EXPECT_EQ(0u, bs_counter(l_bluestore_onode_single_delete));
+  write(g);
+  remove(g);
+  EXPECT_EQ(0u, bs_counter(l_bluestore_onode_single_delete));
+  expect_no_violations();
+
+  // a full compaction drops the old puts, so the name is clean again
+  compact();
+  remount("gen");
+  write(g);
+  remove(g);
+  EXPECT_EQ(1u, bs_counter(l_bluestore_onode_single_delete));
+  expect_no_violations();
+}
+
+// Without the probe a new onode is assumed single-delete safe, which breaks
+// on a name with a regular delete in its history: the checker sees it.
+TEST_P(SingleDeleteTest, OnodeNoProbeReuseIsViolation) {
+  start("off");
+  auto g = obj("reused", 3);
+  write(g);
+  write(g, "rewritten");
+  compact();
+  remove(g);
+  remount("gen", "sd_put", false);
+  write(g);
+  remove(g);
+  EXPECT_EQ(1u, bs_counter(l_bluestore_onode_single_delete));
+  EXPECT_EQ(1u, kv_counter("single_delete_violations"));
+}
+
+// Rewrite mode "clear": a rewrite ends the eligibility, the
+// regular delete poisons the name, and its next incarnation is ineligible.
+TEST_P(SingleDeleteTest, OnodeClearMode) {
+  start("gen", "clear");
+  auto g = obj("cleared", 5);
+  write(g);
+  remove(g);
+  EXPECT_EQ(1u, bs_counter(l_bluestore_onode_single_delete));
+  write(g);
+  write(g, "rewritten");
+  EXPECT_EQ(1u, bs_counter(l_bluestore_onode_sd_cleared));
+  remove(g);
+  EXPECT_EQ(1u, bs_counter(l_bluestore_onode_single_delete));
+  write(g);
+  EXPECT_EQ(1u, bs_counter(l_bluestore_onode_sd_ineligible));
+  remove(g);
+  EXPECT_EQ(1u, bs_counter(l_bluestore_onode_single_delete));
+  expect_no_violations();
+}
+
+TEST_P(SingleDeleteTest, OmapSingleDelete) {
+  start("off");
+  auto o = obj("omap");
+  {
+    ObjectStore::Transaction t;
+    t.touch(cid, o);
+    std::map<std::string, bufferlist> keys;
+    for (int i = 0; i < 10; ++i) {
+      keys["key" + std::to_string(i)].append("v");
+    }
+    t.omap_setkeys(cid, o, keys);
+    apply(std::move(t));
+  }
+  {
+    ObjectStore::Transaction t;
+    t.omap_rmkeys_single(cid, o, {"key0", "key1", "key2"});
+    t.omap_rmkeys(cid, o, {"key3"});
+    apply(std::move(t));
+  }
+  EXPECT_EQ(3u, bs_counter(l_bluestore_omap_single_delete_count));
+  {
+    // put and single delete in one transaction
+    ObjectStore::Transaction t;
+    std::map<std::string, bufferlist> keys;
+    keys["key10"].append("v");
+    t.omap_setkeys(cid, o, keys);
+    t.omap_rmkeys_single(cid, o, {"key10"});
+    apply(std::move(t));
+  }
+  auto omap_keys = [&] {
+    bufferlist header;
+    std::map<std::string, bufferlist> kv;
+    EXPECT_EQ(0, store->omap_get(ch, o, &header, &kv));
+    std::set<std::string> keys;
+    for (auto& [k, v] : kv) {
+      keys.insert(k);
+    }
+    return keys;
+  };
+  const std::set<std::string> left{"key4", "key5", "key6", "key7", "key8", "key9"};
+  EXPECT_EQ(left, omap_keys());
+  compact();
+  EXPECT_EQ(left, omap_keys());
+  EXPECT_EQ(4u, kv_counter("single_delete"));
+  expect_no_violations();
+}
+
+// Random writes, rewrites, removes, renames, clones and recreates over a few
+// names, with remounts and compactions: no contract violation, and every
+// object's existence and content match the model at the end.
+TEST_P(SingleDeleteTest, RandomNameReuse) {
+  const char* modes[][2] = {{"all", "sd_put"}, {"gen_temp", "clear"}};
+  constexpr int steps = 3000;
+  constexpr int names_per_kind = 4;
+  constexpr gen_t first_gen = 10;
+  enum step_t { WRITE, REMOVE, RENAME, CLONE, REWRITE, REMOUNT, COMPACT };
+  // relative frequencies, in step_t order
+  std::discrete_distribution<int> pick_step({35, 25, 15, 10, 12, 2, 1});
+  std::bernoulli_distribution also_setattr(0.25);
+  std::bernoulli_distribution also_recreate(1.0 / 3);
+  std::mt19937 rng(20261225);
+  start(modes[0][0], modes[0][1]);
+  std::vector<ghobject_t> names;
+  for (int i = 0; i < names_per_kind; ++i) {
+    names.push_back(obj("n" + std::to_string(i)));
+    names.push_back(obj("n" + std::to_string(i), first_gen + i));
+  }
+  std::map<ghobject_t, std::string> model;
+  uint64_t single_deletes = 0;
+  for (int step = 0; step < steps; ++step) {
+    auto& a = names[rng() % names.size()];
+    auto& b = names[rng() % names.size()];
+    std::string data = "step" + std::to_string(step);
+    bufferlist bl;
+    bl.append(data);
+    ObjectStore::Transaction t;
+    switch (pick_step(rng)) {
+    case WRITE:
+      t.write(cid, a, 0, bl.length(), bl);
+      model[a] = data;
+      if (also_setattr(rng)) {
+        t.setattr(cid, a, "attr", bl);
+      }
+      break;
+    case REMOVE:
+      if (!model.count(a)) {
+        continue;
+      }
+      t.remove(cid, a);
+      model.erase(a);
+      if (also_recreate(rng)) {
+        t.write(cid, a, 0, bl.length(), bl);
+        model[a] = data;
+      }
+      break;
+    case RENAME:
+      if (!model.count(a) || model.count(b) || a == b) {
+        continue;
+      }
+      t.collection_move_rename(cid, a, cid, b);
+      model[b] = model[a];
+      model.erase(a);
+      break;
+    case CLONE:
+      if (!model.count(a) || a == b) {
+        continue;
+      }
+      t.clone(cid, a, b);
+      model[b] = model[a];
+      break;
+    case REWRITE:
+      if (!model.count(a)) {
+        continue;
+      }
+      t.truncate(cid, a, 0);
+      t.write(cid, a, 0, bl.length(), bl);
+      model[a] = data;
+      break;
+    case REMOUNT: {
+      single_deletes += bs_counter(l_bluestore_onode_single_delete);
+      EXPECT_EQ(0u, kv_counter("single_delete_violations"));
+      auto& m = modes[rng() % std::size(modes)];
+      remount(m[0], m[1]);
+      continue;
+    }
+    case COMPACT:
+      compact();
+      continue;
+    }
+    apply(std::move(t));
+  }
+  compact();
+  single_deletes += bs_counter(l_bluestore_onode_single_delete);
+  expect_no_violations();
+  for (auto& n : names) {
+    bufferlist bl;
+    int r = store->read(ch, n, 0, 100, bl);
+    if (model.count(n)) {
+      ASSERT_EQ((int)model[n].size(), r) << n;
+      EXPECT_EQ(model[n], bl.to_str()) << n;
+    } else {
+      EXPECT_EQ(-ENOENT, r) << n;
+    }
+  }
+  std::cout << "onode single deletes " << single_deletes << std::endl;
+  EXPECT_LT(0u, single_deletes);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  ObjectStore,
+  SingleDeleteTest,
+  ::testing::Values("bluestore"));
 
 #endif  // WITH_BLUESTORE
 

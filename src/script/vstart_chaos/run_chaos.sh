@@ -61,6 +61,8 @@
 #   -D LIST   more levels after -l, comma separated
 #             [osd:|mon:|mgr:]SUBSYS=LEVEL[/MEMLEVEL], for every daemon type
 #             without a prefix, e.g. -D osd=10,ms=1 or -D osd:bluestore=1/20
+#   -o KV     a ceph.conf option KEY=VALUE for every daemon, set before the
+#             cluster is created (so startup options apply); repeatable
 #   -x        stop the cluster after the run (default: leave it for inspection)
 #   -y        do not ask before destroying the existing cluster
 # Extra arguments after -- are passed to chaos.py.
@@ -70,7 +72,7 @@ B=$CEPH_BUILD
 SNAP=
 BUILD_DIR='' SEED='' LIMIT=36000 CYCLES=0 NAME='' STOP=0 YES=0 POOL_TYPE_SET=0
 export POOL=chaos POOL_TYPE=erasure ZONES=1 K=2 M=1 REPLICAS='' EC_OPT=1 GLOBAL_STRETCH=0 \
-       LOG_LEVELS=default DEBUG_LEVELS='' \
+       LOG_LEVELS=default DEBUG_LEVELS='' EXTRA_CONF='' \
        CRIMSON=${CRIMSON:-0} CRIMSON_SMP=${CRIMSON_SMP:-1} CRIMSON_MEM=${CRIMSON_MEM:-2G} \
        OSD=${OSD:-8} PG_LOG_DEBUG=${PG_LOG_DEBUG:-0}
 
@@ -94,7 +96,7 @@ while [ $# -gt 0 ]; do
 done
 set -- "${SHORT_ARGS[@]}"
 
-while getopts "Cs:b:S:t:c:n:p:z:gk:m:r:Ll:D:xyh" o; do
+while getopts "Cs:b:S:t:c:n:p:z:gk:m:r:Ll:D:o:xyh" o; do
     case $o in
         C) CRIMSON=1 ;;
         s) SNAP=$OPTARG ;; b) BUILD_DIR=$OPTARG ;; S) SEED=$OPTARG ;;
@@ -102,6 +104,8 @@ while getopts "Cs:b:S:t:c:n:p:z:gk:m:r:Ll:D:xyh" o; do
         p) POOL_TYPE=$OPTARG; POOL_TYPE_SET=1 ;; z) ZONES=$OPTARG ;; g) GLOBAL_STRETCH=1 ;; r) REPLICAS=$OPTARG ;;
         k) K=$OPTARG ;; m) M=$OPTARG ;; L) EC_OPT=0 ;; x) STOP=1 ;; y) YES=1 ;;
         l) LOG_LEVELS=$OPTARG ;; D) DEBUG_LEVELS=$OPTARG ;;
+        o) [[ $OPTARG == *=* && $OPTARG != *\;* ]] || { echo "-o: '$OPTARG' is not KEY=VALUE"; exit 2; }
+           EXTRA_CONF=${EXTRA_CONF:+$EXTRA_CONF;}$OPTARG ;;
         h|*) sed -n '2,/^set -e/p' $0 | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
     esac
 done

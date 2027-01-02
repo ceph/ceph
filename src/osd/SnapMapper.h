@@ -70,6 +70,10 @@ public:
       const std::set<std::string> &to_remove) override {
       t->omap_rmkeys(cid, hoid, to_remove);
     }
+    void remove_keys_single(
+      const std::set<std::string> &to_remove) override {
+      t->omap_rmkeys_single(cid, hoid, to_remove);
+    }
     void add_callback(
       Context *c) override {
       t->register_on_applied(c);
@@ -333,14 +337,39 @@ private:
   const int64_t pool;
   const shard_id_t shard;
   const std::string shard_prefix;
+  /// remove mapping keys with the single-delete hint while this is true
+  const std::atomic<bool> *single_delete_mappings;
+  bool use_single_delete() const {
+    return single_delete_mappings &&
+      single_delete_mappings->load(std::memory_order_relaxed);
+  }
   SnapMapper(
     CephContext* cct,
     MapCacher::StoreDriver<std::string, ceph::buffer::list> *driver,
     uint32_t match,  ///< [in] pgid
     uint32_t bits,   ///< [in] current split bits
     int64_t pool,    ///< [in] pool
-    shard_id_t shard ///< [in] shard
+    shard_id_t shard, ///< [in] shard
+    const std::atomic<bool> *single_delete = nullptr ///< [in] see start_single_delete
     );
+
+#ifndef WITH_CRIMSON
+  /**
+   * osd_snap_mapper_single_delete applies only to an OSD created with it:
+   * a mapping key removed with a regular delete and set again must not be
+   * single-deleted. mkfs records the option in the store's meta. Once the
+   * OSD starts without the option, or with bluestore_omap_single_delete
+   * off, it removes mapping keys with regular deletes for good.
+   */
+  static int mkfs_single_delete(CephContext *cct, ObjectStore *store);
+  static int start_single_delete(
+    CephContext *cct,
+    ObjectStore *store,
+    bool follow_option, ///< [in] false: ignore osd_snap_mapper_single_delete
+    std::atomic<bool> *single_delete ///< [out]
+    );
+  static int stop_single_delete(ObjectStore *store);
+#endif
 
   /// Update bits in case of pg split or merge
   void update_bits(

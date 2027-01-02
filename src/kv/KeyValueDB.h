@@ -5,6 +5,7 @@
 #define KEY_VALUE_DB_H
 
 #include "include/buffer.h"
+#include <bit>
 #include <ostream>
 #include <set>
 #include <map>
@@ -144,6 +145,13 @@ public:
       const std::string &prefix,      ///< [in] Prefix/CF to search for
       const std::string &k	      ///< [in] Key to remove
       ) { return rmkey(prefix, k);}
+    virtual void rm_single_key(
+      const std::string &prefix,
+      const char *k,
+      size_t keylen
+      ) {
+      rm_single_key(prefix, std::string(k, keylen));
+    }
 
     /// Removes keys beginning with prefix
     virtual void rmkeys_by_prefix(
@@ -503,6 +511,31 @@ public:
   virtual int set_merge_operator(const std::string& prefix,
 				 std::shared_ptr<MergeOperator> mop) {
     return -EOPNOTSUPP;
+  }
+
+  /// What the store still holds of a key's past, for deciding whether a key that
+  /// is about to be created may later be removed with rm_single_key.
+  enum class key_history_t {
+    UNSUPPORTED, ///< the store can't tell
+    CLEAN,       ///< every earlier put was removed by a single delete
+    POISONED,    ///< a plain delete, merge or unremoved put is still there
+  };
+  virtual key_history_t get_key_history(
+    const std::string &prefix,
+    const char *k,
+    size_t keylen) {
+    return key_history_t::UNSUPPORTED;
+  }
+
+  /// LSM shape and compaction counters, for long-running comparisons
+  virtual void get_lsm_statistics(ceph::Formatter *f) {}
+
+  /// Whether to log the single delete counters after the nth single delete:
+  /// at each power of two, then every 65536. Daemons that are killed, as
+  /// teuthology and its thrashers stop them, never log them at close.
+  static bool single_delete_log_due(uint64_t n) {
+    constexpr uint64_t log_interval = 65536;
+    return n != 0 && (std::has_single_bit(n) || n % log_interval == 0);
   }
 
   virtual void get_statistics(ceph::Formatter *f) {

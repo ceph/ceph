@@ -1,0 +1,31 @@
+# Delete and recreate a few names many times, also in one op (remove_create),
+# then compact every OSD and check every object and the pool listing
+overrides:
+  ceph:
+    conf:
+      osd:
+        # the compaction is done when the compact command returns
+        bluestore async db compaction: false
+    log-ignorelist:
+      - \(POOL_APP_NOT_ENABLED\)
+tasks:
+- rados:
+    clients: [client.0]
+    ops: 400000
+    max_seconds: 600
+    max_in_flight: 8
+    objects: 16
+    object_size: 16384
+    compact_before_verify: true
+    op_weights:
+      read: 50
+      write: 50
+      append: 50
+      delete: 50
+      remove_create: 30
+      snap_create: 10
+      snap_remove: 10
+      rollback: 10
+      copy_from: 20
+      setattr: 20
+      rmattr: 10
