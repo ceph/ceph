@@ -55,6 +55,14 @@ add_executable(unittest_osdmap
 add_ceph_unittest(unittest_osdmap)
 target_link_libraries(unittest_osdmap global ${BLKID_LIBRARIES})
 
+# unittest_rados_model
+add_executable(unittest_rados_model
+  test_rados_model.cc
+  Object.cc
+  )
+add_ceph_unittest(unittest_rados_model)
+target_link_libraries(unittest_rados_model global)
+
 # unittest_osd_types
 add_executable(unittest_osd_types
   types.cc

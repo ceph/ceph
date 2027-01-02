@@ -1879,23 +1879,14 @@ public:
 	      context->errors++;
 	    }
 
-	    uint32_t checksum = 0;
-	    if (checksum_retvals[i] == 0) {
-	      try {
-	        auto bl_it = checksums[i].cbegin();
-	        uint32_t csum_count;
-	        decode(csum_count, bl_it);
-	        decode(checksum, bl_it);
-	      } catch (const buffer::error &err) {
-	        checksum_retvals[i] = -EBADMSG;
-	      }
-	    }
-	    if (checksum_retvals[i] != 0 || checksum != results[i].crc32c(-1)) {
-	      std::cerr << num << ": oid " << oid << " checksum " << checksums[i]
-	           << " incorrect, expecting " << results[i].crc32c(-1)
-                   << std::endl;
-	      context->errors++;
-	    }
+            if (!read_checksum_matches(checksum_retvals[i], checksums[i],
+                                       results[i])) {
+              std::cerr << num << ": oid " << oid << " checksum " << checksums[i]
+                   << " retval " << checksum_retvals[i]
+                   << " incorrect, expecting " << results[i].crc32c(-1)
+                   << " of " << results[i].length() << " bytes" << std::endl;
+              context->errors++;
+            }
 	  }
 	}
 	if (context->errors) ceph_abort();
