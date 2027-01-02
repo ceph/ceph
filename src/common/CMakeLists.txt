@@ -264,15 +264,12 @@ if(HAVE_INTEL)
       ${PROJECT_SOURCE_DIR}/src/isa-l/crc/crc_const.asm
       ${PROJECT_SOURCE_DIR}/src/isa-l/crc/crc32_iscsi_by16_10.asm)
   endif(HAVE_NASM_X64_AVX512_VPCLMUL)
-elseif(HAVE_POWER8)
+elseif(HAVE_PPC64LE)
   list(APPEND crc32_srcs
-    crc32c_ppc.c)
-  if(HAVE_PPC64LE)
-    list(APPEND crc32_srcs
-      crc32c_ppc_asm.S
-      crc32c_ppc_fast_zero_asm.S)
-    set_source_files_properties(crc32c_ppc_asm.S PROPERTIES COMPILE_FLAGS -D__ASSEMBLY__)
-  endif(HAVE_PPC64LE)
+    crc32c_ppc.c
+    crc32c_ppc_asm.S
+    crc32c_ppc_fast_zero_asm.S)
+  set_source_files_properties(crc32c_ppc_asm.S PROPERTIES COMPILE_FLAGS -D__ASSEMBLY__)
 elseif(HAVE_ARMV8_CRC)
   list(APPEND crc32_srcs
     crc32c_aarch64.c)

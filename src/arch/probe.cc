@@ -5,7 +5,9 @@
 
 #include "arch/intel.h"
 #include "arch/arm.h"
+#if defined(__powerpc__) || defined(__ppc__)
 #include "arch/ppc.h"
+#endif
 #include "arch/s390x.h"
 #include "arch/riscv.h"
 
