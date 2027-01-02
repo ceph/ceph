@@ -4,6 +4,10 @@ host = localhost
 zonegroup = default
 cluster = noname
 version = v2
+# optional: path (or glob pattern) of the admin socket of the RGW
+# when set, missing notifications are reported together with the number of
+# notifications that the RGW failed to push during the test
+#asok = /path/to/build/out/radosgw.8000.asok
 
 [s3 main]
 access_key = 0555b35654ad1656d804

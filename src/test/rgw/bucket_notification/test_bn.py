@@ -9,6 +9,7 @@ import socket
 import time
 import os
 import errno
+import glob
 import io
 import string
 import sys
@@ -31,6 +32,7 @@ from . import(
     get_config_port,
     get_config_zonegroup,
     get_config_cluster,
+    get_config_asok,
     get_access_key,
     get_secret_key,
     get_kerberos_config,
@@ -115,6 +117,60 @@ def set_contents_from_string(key, content):
         print('Error: ' + str(e))
 
 
+def get_push_failures():
+    """ get the number of failed pushes, as counted by the RGW
+    return None if the admin socket of the RGW is not configured,
+    or if the counter could not be read (e.g. the RGW is down).
+    this is used when reporting errors, so it must not fail the test """
+    asok = get_config_asok()
+    if asok is None:
+        return None
+    paths = glob.glob(asok)
+    if len(paths) == 0:
+        log.warning('no admin socket found at: %s', asok)
+        return None
+    # in case of leftovers from previous runs, use the latest one
+    path = max(paths, key=os.path.getmtime)
+    result = ceph_admin(['daemon', path, 'perf', 'dump'], get_config_cluster())
+    if result[1] != 0:
+        log.warning('failed to get perf counters from: %s', path)
+        return None
+    try:
+        # skip anything printed before the json
+        parsed_result = json.loads(result[0][result[0].index('{'):])
+        return parsed_result['rgw']['pubsub_push_failed']
+    except (ValueError, KeyError) as e:
+        log.warning('failed to parse perf counters from: %s. error: %s', path, str(e))
+        return None
+
+
+# number of failed pushes, as counted by the RGW, when the current test started
+push_failures_at_start = None
+
+
+@pytest.fixture(autouse=True)
+def record_push_failures(configfile):
+    """ record the number of failed pushes at the start of every test """
+    global push_failures_at_start
+    push_failures_at_start = get_push_failures()
+    yield
+    push_failures_at_start = None
+
+
+def push_failures_info():
+    """ when notifications are missing, tell if the RGW failed to push notifications during the test
+    the RGW does not fail the operation in such a case, and if the topic is not persistent the notification is dropped """
+    if push_failures_at_start is None:
+        return ''
+    push_failures = get_push_failures()
+    if push_failures is None:
+        return ''
+    failures = push_failures - push_failures_at_start
+    if failures <= 0:
+        return ''
+    return '. RGW failed to push ' + str(failures) + ' notifications during the test'
+
+
 def verify_s3_records_by_elements(records, keys, exact_match=False, deletions=False, expected_sizes={}, etags=[]):
     """ verify there is at least one record per element """
     err = ''
@@ -165,7 +221,7 @@ def verify_s3_records_by_elements(records, keys, exact_match=False, deletions=Fa
                         break
 
         if not key_found:
-            err = 'no ' + ('deletion' if deletions else 'creation') + ' event found for key: ' + str(key)
+            err = 'no ' + ('deletion' if deletions else 'creation') + ' event found for key: ' + str(key) + push_failures_info()
             assert False, err
         elif expected_sizes:
             assert object_size == expected_sizes.get(key.name)
@@ -2261,7 +2317,7 @@ def lifecycle(endpoint_type, conn, number_of_objects, topic_events, create_threa
                 key_found = True
                 break
         if not key_found:
-            err = 'no lifecycle event found for key: ' + str(key)
+            err = 'no lifecycle event found for key: ' + str(key) + push_failures_info()
             log.error(events)
             assert False, err
 
