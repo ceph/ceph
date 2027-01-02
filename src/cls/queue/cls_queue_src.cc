@@ -181,12 +181,13 @@ one of two states:
 
 int queue_enqueue(cls_method_context_t hctx, cls_queue_enqueue_op& op, cls_queue_head& head)
 {
-  if ((head.front.offset == head.tail.offset) && (head.tail.gen == head.front.gen + 1)) {
-    CLS_LOG(0, "ERROR: No space left in queue");
-    return -ENOSPC;
-  }
-
   for (auto& bl_data : op.bl_data_vec) {
+    // checked per entry: an earlier entry may have filled the queue exactly
+    if ((head.front.offset == head.tail.offset) && (head.tail.gen == head.front.gen + 1)) {
+      CLS_LOG(0, "ERROR: No space left in queue");
+      return -ENOSPC;
+    }
+
     bufferlist bl;
     uint16_t entry_start = QUEUE_ENTRY_START;
     encode(entry_start, bl);
