@@ -5,7 +5,7 @@ import { DeleteConfirmationModalComponent } from '~/app/shared/components/delete
 import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
 import { DeletionImpact } from '~/app/shared/enum/delete-confirmation-modal-impact.enum';
 import { Icons } from '~/app/shared/enum/icons.enum';
-
+import { CellTemplate } from '~/app/shared/enum/cell-template.enum';
 import { CdTableAction } from '~/app/shared/models/cd-table-action';
 import { TableComponent } from '~/app/shared/datatable/table/table.component';
 import { CdTableSelection } from '~/app/shared/models/cd-table-selection';
@@ -38,10 +38,6 @@ export class NvmeofNamespacesListComponent implements OnInit, OnDestroy {
   deleteTpl: TemplateRef<any>;
   @ViewChild(TableComponent)
   table: TableComponent;
-  @ViewChild('poolNameTpl', { static: true })
-  poolNameTpl!: TemplateRef<any>;
-  @ViewChild('imageNameTpl', { static: true })
-  imageNameTpl!: TemplateRef<any>;
 
   readonly imageViewUrl = '/block/rbd';
   canReadImages = false;
@@ -106,7 +102,10 @@ export class NvmeofNamespacesListComponent implements OnInit, OnDestroy {
       {
         name: $localize`Pool`,
         prop: 'rbd_pool_name',
-        cellTemplate: this.poolNameTpl
+        cellTransformation: CellTemplate.redirect,
+        customTemplateConfig: {
+          redirectLink: this.canReadPools ? [this.poolViewUrl, '::prop'] : null
+        }
       },
       {
         name: $localize`RADOS Namespace`,
@@ -116,7 +115,10 @@ export class NvmeofNamespacesListComponent implements OnInit, OnDestroy {
       {
         name: $localize`Image`,
         prop: 'rbd_image_name',
-        cellTemplate: this.imageNameTpl
+        cellTransformation: CellTemplate.redirect,
+        customTemplateConfig: {
+          customRowProperty: 'imageRouterLink'
+        }
       },
       {
         name: $localize`Subsystem`,
@@ -186,6 +188,15 @@ export class NvmeofNamespacesListComponent implements OnInit, OnDestroy {
           catchError(() => of([]))
         );
       }),
+      map((namespaces) =>
+        namespaces.map((row) => ({
+          ...row,
+          imageRouterLink:
+            this.canReadImages && row.rbd_pool_name && row.rbd_image_name
+              ? [this.imageViewUrl, this.getImageUri(row), 'overview']
+              : null
+        }))
+      ),
       tap(() => this.setTableLoading(false)),
       finalize(() => this.setTableLoading(false)),
       shareReplay({ bufferSize: 1, refCount: true }),

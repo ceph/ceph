@@ -1,5 +1,5 @@
 import { ComponentFixture, TestBed, fakeAsync, tick } from '@angular/core/testing';
-
+import { CellTemplate } from '~/app/shared/enum/cell-template.enum';
 import { NvmeofListenersListComponent } from './nvmeof-listeners-list.component';
 import { HttpClientModule } from '@angular/common/http';
 import { RouterTestingModule } from '@angular/router/testing';
@@ -27,8 +27,13 @@ class MockNvmeOfService {
 }
 
 class MockAuthStorageService {
+  hostRead = false;
+
   getPermissions() {
-    return { nvmeof: {} };
+    return {
+      nvmeof: {},
+      hosts: { read: this.hostRead }
+    };
   }
 }
 
@@ -67,61 +72,27 @@ describe('NvmeofListenersListComponent', () => {
     tick();
     expect(component.listeners).toEqual(mockListeners);
   }));
-  it('should use the host name template for the host column', () => {
+  it('should configure host navigation with read permission', () => {
+    const authStorage = TestBed.inject(AuthStorageService) as unknown as MockAuthStorageService;
+
+    authStorage.hostRead = true;
+
+    const newFixture = TestBed.createComponent(NvmeofListenersListComponent);
+    const newComponent = newFixture.componentInstance;
+    newComponent.ngOnInit();
+
+    const hostColumn = newComponent.listenerColumns.find((column) => column.prop === 'host_name');
+
+    expect(hostColumn?.cellTransformation).toBe(CellTemplate.redirect);
+    expect(hostColumn?.customTemplateConfig?.redirectLink).toEqual(['/hosts', '::prop']);
+
+    newFixture.destroy();
+  });
+
+  it('should disable host navigation without read permission', () => {
     const hostColumn = component.listenerColumns.find((column) => column.prop === 'host_name');
 
-    expect(component.hostNameTpl).toBeDefined();
-    expect(hostColumn?.cellTemplate).toBe(component.hostNameTpl);
-  });
-
-  it('should display a host link when the user has read permission', () => {
-    component.canReadHosts = true;
-
-    const view = component.hostNameTpl.createEmbeddedView({
-      data: { value: 'ceph-node-02' }
-    });
-    view.detectChanges();
-
-    const link = view.rootNodes.find((node) => node.nodeName === 'A') as HTMLAnchorElement;
-
-    expect(link).toBeDefined();
-    expect(link.textContent.trim()).toBe('ceph-node-02');
-    expect(link.getAttribute('href')).toBe('/hosts/ceph-node-02');
-
-    view.destroy();
-  });
-
-  it('should display plain text without host read permission', () => {
-    component.canReadHosts = false;
-
-    const view = component.hostNameTpl.createEmbeddedView({
-      data: { value: 'ceph-node-02' }
-    });
-    view.detectChanges();
-
-    const link = view.rootNodes.find((node) => node.nodeName === 'A');
-    const span = view.rootNodes.find((node) => node.nodeName === 'SPAN');
-
-    expect(link).toBeUndefined();
-    expect(span.textContent.trim()).toBe('ceph-node-02');
-
-    view.destroy();
-  });
-
-  it('should display a placeholder when the host name is missing', () => {
-    component.canReadHosts = true;
-
-    const view = component.hostNameTpl.createEmbeddedView({
-      data: { value: '' }
-    });
-    view.detectChanges();
-
-    const link = view.rootNodes.find((node) => node.nodeName === 'A');
-    const span = view.rootNodes.find((node) => node.nodeName === 'SPAN');
-
-    expect(link).toBeUndefined();
-    expect(span.textContent.trim()).toBe('-');
-
-    view.destroy();
+    expect(hostColumn?.cellTransformation).toBe(CellTemplate.redirect);
+    expect(hostColumn?.customTemplateConfig?.redirectLink).toBeNull();
   });
 });

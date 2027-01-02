@@ -1,4 +1,5 @@
-import { Component, OnDestroy, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import { Component, OnDestroy, OnInit } from '@angular/core';
+import { CellTemplate } from '~/app/shared/enum/cell-template.enum';
 import { ActivatedRoute, Router } from '@angular/router';
 import { NvmeofService } from '~/app/shared/api/nvmeof.service';
 import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
@@ -28,10 +29,6 @@ import { ImageSpec } from '~/app/shared/models/image-spec';
 export class NvmeofSubsystemNamespacesListComponent implements OnInit, OnDestroy {
   subsystemNQN: string;
   group: string;
-  @ViewChild('poolNameTpl', { static: true })
-  poolNameTpl!: TemplateRef<any>;
-  @ViewChild('imageNameTpl', { static: true })
-  imageNameTpl!: TemplateRef<any>;
 
   readonly imageViewUrl = '/block/rbd';
   canReadImages = false;
@@ -96,13 +93,19 @@ export class NvmeofSubsystemNamespacesListComponent implements OnInit, OnDestroy
       {
         name: $localize`Pool`,
         prop: 'rbd_pool_name',
-        cellTemplate: this.poolNameTpl,
+        cellTransformation: CellTemplate.redirect,
+        customTemplateConfig: {
+          redirectLink: this.canReadPools ? [this.poolViewUrl, '::prop'] : null
+        },
         flexGrow: 2
       },
       {
         name: $localize`Image`,
         prop: 'rbd_image_name',
-        cellTemplate: this.imageNameTpl,
+        cellTransformation: CellTemplate.redirect,
+        customTemplateConfig: {
+          customRowProperty: 'imageRouterLink'
+        },
         flexGrow: 3
       },
       {
@@ -188,7 +191,13 @@ export class NvmeofSubsystemNamespacesListComponent implements OnInit, OnDestroy
           takeUntil(this.destroy$)
         )
         .subscribe((res: NvmeofSubsystemNamespace[]) => {
-          this.namespaces = res || [];
+          this.namespaces = (res || []).map((row) => ({
+            ...row,
+            imageRouterLink:
+              this.canReadImages && row.rbd_pool_name && row.rbd_image_name
+                ? [this.imageViewUrl, this.getImageUri(row), 'overview']
+                : null
+          }));
         });
     } else {
       this.namespaces = [];

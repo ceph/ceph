@@ -2,6 +2,7 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { HttpClientModule } from '@angular/common/http';
 import { CUSTOM_ELEMENTS_SCHEMA } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
+import { CellTemplate } from '~/app/shared/enum/cell-template.enum';
 import { BehaviorSubject, Subject, of } from 'rxjs';
 import { skip, take } from 'rxjs/operators';
 import { RouterTestingModule } from '@angular/router/testing';
@@ -149,7 +150,8 @@ describe('NvmeofNamespacesListComponent', () => {
       expect(namespaces).toEqual(
         mockNamespaces.map((ns) => ({
           ...ns,
-          unique_id: `${ns.nsid}_${ns['ns_subsystem_nqn']}`
+          unique_id: `${ns.nsid}_${ns['ns_subsystem_nqn']}`,
+          imageRouterLink: null
         }))
       );
       done();
@@ -186,8 +188,8 @@ describe('NvmeofNamespacesListComponent', () => {
 
     component.namespaces$.pipe(skip(1), take(1)).subscribe((namespaces) => {
       expect(namespaces).toEqual([
-        { nsid: 1, ns_subsystem_nqn: 'sub1', unique_id: '1_sub1' },
-        { nsid: 1, ns_subsystem_nqn: 'sub2', unique_id: '1_sub2' }
+        { nsid: 1, ns_subsystem_nqn: 'sub1', unique_id: '1_sub1', imageRouterLink: null },
+        { nsid: 1, ns_subsystem_nqn: 'sub2', unique_id: '1_sub2', imageRouterLink: null }
       ]);
       done();
     });
@@ -211,111 +213,93 @@ describe('NvmeofNamespacesListComponent', () => {
     expect(component.group).toBeNull();
   });
   describe('Namespace resource navigation', () => {
-    function renderCell(
-      field: 'pool' | 'image',
-      poolName: string,
-      imageName: string,
-      namespace = ''
-    ) {
-      const template = field === 'pool' ? component.poolNameTpl : component.imageNameTpl;
-
-      const view = template.createEmbeddedView({
-        data: {
-          value: field === 'pool' ? poolName : imageName,
-          row: {
-            rbd_pool_name: poolName,
-            rbd_image_name: imageName,
-            rados_namespace_name: namespace
-          }
-        }
-      });
-
-      view.detectChanges();
-
-      const element = view.rootNodes.find(
-        (node) => node.nodeType === Node.ELEMENT_NODE
-      ) as HTMLElement;
-
-      const text = element.textContent.trim();
-      const href = element.getAttribute('href');
-
-      view.destroy();
-
-      return { text, href };
+    function getColumn(prop: string) {
+      return component.namespacesColumns.find((column: any) => column.prop === prop);
     }
 
-    it('should link to the pool with read permission', () => {
+    function getNamespace(pool: string, image: string, namespace = '') {
+      return {
+        ...mockNamespaces[0],
+        rbd_pool_name: pool,
+        rbd_image_name: image,
+        rados_namespace_name: namespace
+      };
+    }
+
+    function loadNamespace(pool: string, image: string, namespace = '') {
+      component.groupHandler.group = 'g1';
+      nvmeofService.namespacesResponse = {
+        namespaces: [getNamespace(pool, image, namespace)]
+      };
+
+      let result: any;
+      component.namespaces$.pipe(skip(1), take(1)).subscribe((rows) => {
+        result = rows[0];
+      });
+      component.listNamespaces();
+      return result;
+    }
+
+    it('should configure the pool redirect with read permission', () => {
       component.canReadPools = true;
+      component.ngOnInit();
 
-      const result = renderCell('pool', 'pool1', 'image1');
+      const column = getColumn('rbd_pool_name');
 
-      expect(result.text).toBe('pool1');
-      expect(result.href).toBe('/pool/view/pool1');
+      expect(column.cellTransformation).toBe(CellTemplate.redirect);
+      expect(column.customTemplateConfig.redirectLink).toEqual(['/pool/view', '::prop']);
     });
 
-    it('should display plain pool text without read permission', () => {
+    it('should disable the pool redirect without read permission', () => {
       component.canReadPools = false;
+      component.ngOnInit();
 
-      const result = renderCell('pool', 'pool1', 'image1');
+      const column = getColumn('rbd_pool_name');
 
-      expect(result.text).toBe('pool1');
-      expect(result.href).toBeNull();
+      expect(column.cellTransformation).toBe(CellTemplate.redirect);
+      expect(column.customTemplateConfig.redirectLink).toBeNull();
+    });
+
+    it('should configure the image redirect using the row property', () => {
+      const column = getColumn('rbd_image_name');
+
+      expect(column.cellTransformation).toBe(CellTemplate.redirect);
+      expect(column.customTemplateConfig.customRowProperty).toBe('imageRouterLink');
     });
 
     it('should link to an image in the default namespace', () => {
       component.canReadImages = true;
+      const row = loadNamespace('pool1', 'image1');
 
-      const result = renderCell('image', 'pool1', 'image1');
-
-      expect(result.text).toBe('image1');
-      expect(result.href).toBeTruthy();
-
-      const segments = TestBed.inject(Router)
-        .parseUrl(result.href!)
-        .root.children.primary.segments.map((segment) => segment.path);
-
-      expect(segments).toEqual(['block', 'rbd', 'pool1%2Fimage1', 'overview']);
+      expect(row.imageRouterLink).toEqual(['/block/rbd', 'pool1%2Fimage1', 'overview']);
     });
 
     it('should preserve the RADOS namespace in image links', () => {
       component.canReadImages = true;
+      const row = loadNamespace('pool1', 'image1', 'ns1');
 
-      const result = renderCell('image', 'pool1', 'image1', 'ns1');
-
-      expect(result.href).toBeTruthy();
-
-      const segments = TestBed.inject(Router)
-        .parseUrl(result.href!)
-        .root.children.primary.segments.map((segment) => segment.path);
-
-      expect(segments).toEqual(['block', 'rbd', 'pool1%2Fns1%2Fimage1', 'overview']);
+      expect(row.imageRouterLink).toEqual(['/block/rbd', 'pool1%2Fns1%2Fimage1', 'overview']);
     });
 
-    it('should display plain image text without read permission', () => {
+    it('should disable the image redirect without read permission', () => {
       component.canReadImages = false;
+      const row = loadNamespace('pool1', 'image1');
 
-      const result = renderCell('image', 'pool1', 'image1');
-
-      expect(result.text).toBe('image1');
-      expect(result.href).toBeNull();
+      expect(row.imageRouterLink).toBeNull();
     });
 
-    it('should not create an image link when the pool is missing', () => {
+    it('should disable the image redirect when the pool is missing', () => {
       component.canReadImages = true;
+      const row = loadNamespace('', 'image1');
 
-      const result = renderCell('image', '', 'image1');
-
-      expect(result.text).toBe('image1');
-      expect(result.href).toBeNull();
+      expect(row.imageRouterLink).toBeNull();
     });
 
-    it('should display a placeholder for a missing image name', () => {
+    it('should disable the image redirect when the image name is missing', () => {
       component.canReadImages = true;
+      const row = loadNamespace('pool1', '');
 
-      const result = renderCell('image', 'pool1', '');
-
-      expect(result.text).toBe('-');
-      expect(result.href).toBeNull();
+      expect(row.imageRouterLink).toBeNull();
     });
   });
 });

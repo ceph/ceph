@@ -1,4 +1,4 @@
-import { Component, Input, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import { Component, Input, OnInit } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { NvmeofService } from '~/app/shared/api/nvmeof.service';
 import { DeleteConfirmationModalComponent } from '~/app/shared/components/delete-confirmation-modal/delete-confirmation-modal.component';
@@ -27,10 +27,7 @@ export class NvmeofListenersListComponent implements OnInit {
   subsystemNQN: string;
   @Input()
   group: string;
-  @ViewChild('hostNameTpl', { static: true })
-  hostNameTpl: TemplateRef<any>;
 
-  readonly hostViewUrl = '/hosts';
   canReadHosts: boolean;
   listenerColumns: CdTableColumn[];
   tableActions: CdTableAction[];
@@ -79,7 +76,10 @@ export class NvmeofListenersListComponent implements OnInit {
       {
         name: $localize`Name`,
         prop: 'host_name',
-        cellTemplate: this.hostNameTpl
+        cellTransformation: CellTemplate.redirect,
+        customTemplateConfig: {
+          redirectLink: this.canReadHosts ? ['/hosts', '::prop'] : null
+        }
       },
       {
         name: $localize`Transport`,
