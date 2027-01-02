@@ -1,5 +1,5 @@
 from __future__ import print_function
-from typing import Any, Dict, Optional, List as _List
+from typing import Any, Dict, Optional, Tuple, List as _List
 import os
 import argparse
 import json
@@ -22,8 +22,11 @@ def direct_report(devices: Optional[_List[str]] = None) -> Dict[str, Any]:
     _list = List([])
     return _list.generate(devices)
 
-def _get_bluestore_info(devices: _List[str]) -> Dict[str, Any]:
-    result: Dict[str, Any] = {}
+def _show_label(devices: _List[str]) -> Tuple[Optional[Dict[str, Any]], int]:
+    """
+    Run ``ceph-bluestore-tool show-label`` on ``devices`` and return the
+    parsed JSON (``None`` when it could not be obtained) and the return code.
+    """
     command: _List[str] = ['ceph-bluestore-tool',
                            'show-label', '--bdev_aio_poll_ms=1']
     for device in devices:
@@ -31,20 +34,51 @@ def _get_bluestore_info(devices: _List[str]) -> Dict[str, Any]:
     out, err, rc = process.call(command, verbose_on_failure=False)
     if rc:
         logger.debug(f"ceph-bluestore-tool couldn't detect any BlueStore device.\n{out}\n{err}")
-    else:
-        oj = json.loads(''.join(out))
-        for device in devices:
-            if device not in oj:
-                # should be impossible, so warn
-                logger.warning(f'skipping device {device} because it is not reported in ceph-bluestore-tool output: {out}')
-            if oj.get(device):
-                try:
-                    osd_uuid = oj[device]['osd_uuid']
-                    result.setdefault(osd_uuid, {}).update(disk.bluestore_info(device, oj))
-                except KeyError as e:
-                    # this will appear for devices that have a bluestore header but aren't valid OSDs
-                    # for example, due to incomplete rollback of OSDs: https://tracker.ceph.com/issues/51869
-                    logger.error(f'device {device} does not have all BlueStore data needed to be a valid OSD: {out}\n{e}')
+        return None, rc
+    try:
+        return json.loads(''.join(out)), rc
+    except ValueError as e:
+        logger.warning(f'unable to parse ceph-bluestore-tool output for {devices}: {e}\n{out}')
+        return None, rc
+
+
+def _parse_bluestore_labels(devices: _List[str], oj: Dict[str, Any]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for device in devices:
+        if device not in oj:
+            # should be impossible, so warn
+            logger.warning(f'skipping device {device} because it is not reported in ceph-bluestore-tool output: {oj}')
+        if oj.get(device):
+            try:
+                osd_uuid = oj[device]['osd_uuid']
+                result.setdefault(osd_uuid, {}).update(disk.bluestore_info(device, oj))
+            except KeyError as e:
+                # this will appear for devices that have a bluestore header but aren't valid OSDs
+                # for example, due to incomplete rollback of OSDs: https://tracker.ceph.com/issues/51869
+                logger.error(f'device {device} does not have all BlueStore data needed to be a valid OSD: {oj}\n{e}')
+    return result
+
+
+def _get_bluestore_info(devices: _List[str]) -> Dict[str, Any]:
+    oj, rc = _show_label(devices)
+    if oj is not None:
+        return _parse_bluestore_labels(devices, oj)
+    if rc == 1:
+        # ceph-bluestore-tool exits with 1 when none of the devices has a label
+        return {}
+
+    # The tool crashed or produced unusable output. Don't let one bad device
+    # hide every OSD: inspect the devices one at a time.
+    # See https://tracker.ceph.com/issues/77968
+    logger.warning(f'ceph-bluestore-tool show-label failed with rc={rc} on {devices}')
+    if len(devices) < 2:
+        return {}
+    result: Dict[str, Any] = {}
+    for device in devices:
+        oj, _ = _show_label([device])
+        if oj is not None:
+            for osd_uuid, info in _parse_bluestore_labels([device], oj).items():
+                result.setdefault(osd_uuid, {}).update(info)
     return result
 
 
