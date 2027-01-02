@@ -261,6 +261,16 @@ TEST_P(LibRadosMisc, Applications) {
   ASSERT_EQ(16U, app_len);
   ASSERT_EQ(0, memcmp("app1\0app2\0rados\0", apps, app_len));
 
+  // a buffer of exactly the returned length is not written past
+  {
+    char exact[17];
+    exact[16] = 0x7f;
+    size_t exact_len = 16;
+    ASSERT_EQ(0, rados_application_list(ioctx, exact, &exact_len));
+    ASSERT_EQ(16U, exact_len);
+    ASSERT_EQ(0x7f, exact[16]);
+  }
+
   char keys[128];
   char vals[128];
   size_t key_len;
@@ -274,6 +284,13 @@ TEST_P(LibRadosMisc, Applications) {
                                                vals, &val_len));
   ASSERT_EQ(0U, key_len);
   ASSERT_EQ(0U, val_len);
+  // nothing to list: no write through NULL buffers of length 0
+  {
+    size_t zero_key_len = 0, zero_val_len = 0;
+    ASSERT_EQ(0, rados_application_metadata_list(ioctx, "app1", nullptr,
+                                                 &zero_key_len, nullptr,
+                                                 &zero_val_len));
+  }
 
   ASSERT_EQ(-ENOENT, rados_application_metadata_set(ioctx, "dne", "key",
                                                     "value"));
@@ -290,6 +307,16 @@ TEST_P(LibRadosMisc, Applications) {
   ASSERT_EQ(14U, val_len);
   ASSERT_EQ(0, memcmp("key1\0key2\0", keys, key_len));
   ASSERT_EQ(0, memcmp("value1\0value2\0", vals, val_len));
+  {
+    char exact_keys[11], exact_vals[15];
+    exact_keys[10] = exact_vals[14] = 0x7f;
+    size_t exact_key_len = 10, exact_val_len = 14;
+    ASSERT_EQ(0, rados_application_metadata_list(ioctx, "app1", exact_keys,
+                                                 &exact_key_len, exact_vals,
+                                                 &exact_val_len));
+    ASSERT_EQ(0x7f, exact_keys[10]);
+    ASSERT_EQ(0x7f, exact_vals[14]);
+  }
 
   ASSERT_EQ(0, rados_application_metadata_remove(ioctx, "app1", "key1"));
   ASSERT_EQ(0, rados_application_metadata_list(ioctx, "app1", keys, &key_len,
