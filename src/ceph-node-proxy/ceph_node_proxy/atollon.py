@@ -6,6 +6,13 @@ from ceph_node_proxy.util import get_logger
 
 INVALID_SERIALS = ("unknown", "not available", "n/a", "")
 
+# The BMC reports PhysicalContext "Intake" for every temperature sensor,
+# so derive it from the sensor name.
+SENSOR_CONTEXTS = (
+    (re.compile(r"CPU_TEMP$", re.IGNORECASE), "CPU"),
+    (re.compile(r"^NVME\d+_TEMP$", re.IGNORECASE), "StorageDevice"),
+)
+
 
 class AtollonRedfishProvider(BaseRedfishSystem):
     """Redfish provider for Atollon BMC quirks."""
@@ -17,6 +24,21 @@ class AtollonRedfishProvider(BaseRedfishSystem):
     def _update_storage(self) -> None:
         super()._update_storage()
         self.enrich_storage_from_controllers()
+
+    def _update_temperatures(self) -> None:
+        super()._update_temperatures()
+        self.fix_temperature_contexts()
+
+    def fix_temperature_contexts(self) -> None:
+        for sensors in self._sys.get("temperatures", {}).values():
+            for sensor in sensors.values():
+                name = sensor.get("name")
+                if not isinstance(name, str):
+                    continue
+                for pattern, context in SENSOR_CONTEXTS:
+                    if pattern.search(name):
+                        sensor["physical_context"] = context
+                        break
 
     def enrich_storage_from_controllers(self) -> None:
         for member in self.endpoints["systems"].get_members_names():
