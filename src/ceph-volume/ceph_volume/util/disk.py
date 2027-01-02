@@ -2,11 +2,12 @@ import errno
 import logging
 import os
 import re
+import uuid
 import stat
 import time
 import json
 from ceph_volume import process, allow_loop_devices
-from ceph_volume.util import nvme_sysfs
+from ceph_volume.util import constants, nvme_sysfs
 from ceph_volume.util.system import get_file_contents
 from typing import Dict, List, Any, Union, Optional
 
@@ -1052,20 +1053,130 @@ def has_bluestore_label(device_path: str) -> bool:
     return False
 
 def has_seastore_label(device_path: str) -> bool:
-    is_seastore = False
-    seastore_disk_signature = b'seastore block device\n'  # 23 bytes including newline
-
     try:
         with open(device_path, "rb") as fd:
-            signature = fd.read(len(seastore_disk_signature))
-            if signature == seastore_disk_signature:
-                is_seastore = True
+            signature = fd.read(len(constants.seastore_disk_signature))
+            return signature == constants.seastore_disk_signature
     except IsADirectoryError:
-        print(f'{device_path} is a directory, skipping.')
-    except Exception as e:
-        print(f'Error reading {device_path}: {e}')
+        logger.info('%s is a directory, skipping.', device_path)
+    except OSError as e:
+        logger.debug('Error reading %s: %s', device_path, e)
 
-    return is_seastore
+    return False
+
+
+def parse_seastore_superblock(blob: bytes) -> Optional[Dict[str, Any]]:
+    """OSD identity from a DENC device_superblock_t, or None.
+
+    Uses each struct's length, so a field appended later is skipped.
+    A new compat, or a struct shorter than the fields we read, returns None.
+    """
+    def header(pos: int) -> Optional[tuple]:
+        end = pos + constants.seastore_denc_header_len
+        if pos < 0 or end > len(blob):
+            return None
+        version = blob[pos]
+        compat = blob[pos + 1]
+        length = int.from_bytes(blob[pos + 2:end], 'little')
+        return version, compat, length, end
+
+    def supported(version: int, compat: int) -> bool:
+        return (
+            version >= constants.seastore_denc_version
+            and compat == constants.seastore_denc_version
+        )
+
+    superblock = header(0)
+    if superblock is None:
+        return None
+    version, compat, length, body = superblock
+    if not supported(version, compat) or length < constants.seastore_superblock_fixed_len:
+        return None
+
+    config = header(body + constants.seastore_superblock_fixed_len)
+    if config is None:
+        return None
+    version, compat, length, body = config
+    if not supported(version, compat) or length < constants.seastore_config_fixed_len:
+        return None
+
+    spec = header(body + constants.seastore_config_fixed_len)
+    if spec is None:
+        return None
+    version, compat, length, body = spec
+    if not supported(version, compat) or length < constants.seastore_spec_fixed_len:
+        return None
+
+    meta = header(body + length)
+    if meta is None:
+        return None
+    version, compat, length, body = meta
+    if not supported(version, compat):
+        return None
+    uuid_len = constants.seastore_meta_uuid_len
+    identity_len = uuid_len
+    if version >= constants.seastore_meta_v2:
+        identity_len = uuid_len * 2 + constants.seastore_meta_osd_id_len
+    if length < identity_len or body + identity_len > len(blob):
+        return None
+
+    osd_uuid = uuid.UUID(bytes=blob[body:body + uuid_len])
+    if osd_uuid.int == 0:
+        return None
+    identity: Dict[str, Any] = {'osd_uuid': str(osd_uuid)}
+    if version >= constants.seastore_meta_v2:
+        cluster = uuid.UUID(bytes=blob[body + uuid_len:body + uuid_len * 2])
+        raw_id = blob[body + uuid_len * 2:body + uuid_len * 2 + constants.seastore_meta_osd_id_len]
+        osd_id = int.from_bytes(raw_id, 'little', signed=True)
+        if cluster.int != 0:
+            identity['ceph_fsid'] = str(cluster)
+        if osd_id >= 0:
+            identity['osd_id'] = osd_id
+    return identity
+
+
+def read_seastore_identity(device_path: str) -> Optional[Dict[str, Any]]:
+    """On-disk OSD identity, or None when the device is not SeaStore."""
+    try:
+        with open(device_path, 'rb') as fd:
+            signature = fd.read(len(constants.seastore_disk_signature))
+            if signature != constants.seastore_disk_signature:
+                return None
+            fd.seek(constants.seastore_superblock_offset)
+            blob = fd.read(constants.seastore_superblock_read_len)
+    except IsADirectoryError:
+        logger.info('%s is a directory, skipping.', device_path)
+        return None
+    except OSError as e:
+        logger.debug('Error reading %s: %s', device_path, e)
+        return None
+    return parse_seastore_superblock(blob)
+
+
+def read_seastore_osd_fsid(device_path: str) -> Optional[str]:
+    """OSD fsid from a SeaStore superblock, or None."""
+    identity = read_seastore_identity(device_path)
+    if identity is None:
+        return None
+    return identity['osd_uuid']
+
+
+def seastore_raw_device_report(device: str) -> Optional[Dict[str, Any]]:
+    """Raw-list entry for a SeaStore device. osd_uuid is the on-disk OSD fsid."""
+    identity = read_seastore_identity(device)
+    if not identity:
+        return None
+    report: Dict[str, Any] = {
+        'type': 'seastore',
+        'device': device,
+        'osd_uuid': identity['osd_uuid'],
+    }
+    if 'ceph_fsid' in identity:
+        report['ceph_fsid'] = identity['ceph_fsid']
+    if 'osd_id' in identity:
+        report['osd_id'] = identity['osd_id']
+    return report
+
 
 def get_lvm_mappers(sys_block_path: str = '/sys/block') -> List[str]:
     """
