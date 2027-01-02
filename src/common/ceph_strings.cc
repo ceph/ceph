@@ -2,6 +2,7 @@
  * Ceph string constants
  */
 #include "ceph_strings.h"
+#include "ceph_release.h"
 #include "include/ceph_features.h"
 #include "include/ceph_fs.h" // for CEPH_CON_MODE_*
 #include "include/msgr.h" // for CEPH_ENTITY_TYPE_*
@@ -132,6 +133,10 @@ uint64_t ceph_release_features(int r)
 {
 	uint64_t req = 0;
 
+	// pool migration and pools over zones, from the release the build names
+	if (r >= CEPH_POOL_MIGRATION_RELEASE)
+		req |= CEPH_FEATUREMASK_POOL_MIGRATION;
+
 	req |= CEPH_FEATURE_CRUSH_TUNABLES;
 	if (r <= CEPH_RELEASE_CUTTLEFISH)
 		return req;
@@ -168,11 +173,7 @@ uint64_t ceph_release_features(int r)
 		return req;
 
 	req |= CEPH_FEATUREMASK_CRUSH_MSR;
-	if (r <= CEPH_RELEASE_UMBRELLA) // tentacle and umbrella added nothing
-		return req;
-
-	req |= CEPH_FEATUREMASK_POOL_MIGRATION; // and pools over zones
-	if (r <= CEPH_RELEASE_VAMPIRE)
+	if (r <= CEPH_RELEASE_VAMPIRE) // tentacle to vampire added nothing more
 		return req;
 
 	return req;

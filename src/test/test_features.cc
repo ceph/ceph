@@ -12,6 +12,7 @@
 #include "global/global_context.h"
 #include "gtest/gtest.h"
 #include "include/ceph_features.h"
+#include "ceph_release.h"
 
 using namespace std;
 
@@ -59,6 +60,19 @@ TEST(features, reused_bit_incarnation) {
   const uint64_t nautilus_client = CEPH_FEATUREMASK_SERVER_NAUTILUS | (1ull << 54);
   EXPECT_FALSE(HAVE_FEATURE(nautilus_client, OSD_STRETCH_ZONES));
   EXPECT_TRUE(HAVE_FEATURE(CEPH_FEATURES_ALL, OSD_STRETCH_ZONES));
+}
+
+TEST(features, pool_migration_release) {
+  // clients of the release the build names, and later, follow pool
+  // migrations
+  for (int r = 1; r < CEPH_RELEASE_MAX; ++r) {
+    EXPECT_EQ(r >= CEPH_POOL_MIGRATION_RELEASE,
+              HAVE_FEATURE(ceph_release_features(r), POOL_MIGRATION))
+      << ceph_release_name(r);
+  }
+  EXPECT_EQ(CEPH_POOL_MIGRATION_RELEASE,
+            ceph_release_from_features(
+              ceph_release_features(CEPH_POOL_MIGRATION_RELEASE)));
 }
 
 int main(int argc, char **argv)
