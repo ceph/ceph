@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          An MDS health warning, for example `MDS_SLOW_METADATA_IO`, no longer
+          stays in `ceph health` when the MDS clears it around the time of a
+          monitor election. Previously the warning could stay until the next
+          FSMap change. See
+          [issue 84336](https://tracker.ceph.com/issues/84336).
