@@ -28,6 +28,9 @@
 #include "common/Formatter.h"
 
 #include "rgw_cors.h"
+#include "rgw_common.h"
+
+#include <cerrno>
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_rgw
@@ -334,4 +337,14 @@ void RGWCORSConfiguration::dump() {
     dout(10) << " <<<<<<< Rule " << loop << " >>>>>>> " << dendl;
     (*it).dump_origins();
   }
+}
+
+int rgw_remove_cors_attribute(std::map<std::string, bufferlist>& attrs)
+{
+  auto it = attrs.find(RGW_ATTR_CORS);
+  if (it == attrs.end()) {
+    return -ENOENT;
+  }
+  attrs.erase(it);
+  return 0;
 }
