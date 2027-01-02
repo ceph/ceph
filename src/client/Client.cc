@@ -9137,7 +9137,11 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
         in->cap_dirtier_gid = perms.gid();
         in->mark_caps_dirty(CEPH_CAP_FILE_EXCL);
         mask &= ~(CEPH_SETATTR_SIZE);
-        mask |= CEPH_SETATTR_MTIME;
+        if (!(mask & CEPH_SETATTR_MTIME)) {
+          // the caller has not set stx_mtime
+          in->mtime = in->ctime = ceph_clock_now();
+          in->time_warp_seq++;
+        }
       } else {
         // ignore it when size doesn't change
         mask &= ~(CEPH_SETATTR_SIZE);
