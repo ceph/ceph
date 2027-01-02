@@ -4,6 +4,7 @@
 #pragma once
 
 #include <optional>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -11,6 +12,7 @@
 #include "include/buffer.h"
 #include "os/Transaction.h"
 #include "osd/ECOmapJournal.h"
+#include "osd/PGLog.h"
 #include "osd/osd_types.h"
 
 /*
@@ -21,7 +23,7 @@
  * type that holds the PG's state; it must provide:
  *
  *  - get_parent(), returning a pointer to an object with get_pool(),
- *    whoami_shard(), get_info(), pgb_is_primary() and get_dpp()
+ *    whoami_shard(), get_info(), get_log(), pgb_is_primary() and get_dpp()
  *  - trim_rollback_object(hoid, gen, t): remove the object stashed at gen
  *  - ec_get_sinfo()
  *  - omap_get_generation(hoid), remove_ec_omap_journal_entry(hoid, entry)
@@ -82,6 +84,34 @@ struct TrimmerPostRemove : public ObjectModDesc::Visitor {
   }
 };
 
+/// The generation that the next removal renamed the entry's object to, or
+/// NO_GEN, and whether this shard may not have it (after a lost delete).
+template <typename Backend>
+std::pair<gen_t, bool> get_generation_from_log(
+  Backend *pg,
+  const pg_log_entry_t &entry)
+{
+  struct FindRemoval : public ObjectModDesc::Visitor {
+    std::pair<gen_t, bool> found{ghobject_t::NO_GEN, false};
+    void rmobject(version_t old_version) override {
+      found = {old_version, false};
+    }
+    void try_rmobject(version_t old_version) override {
+      found = {old_version, true};
+    }
+  } removal;
+  // from the newest entry back, so that the oldest removal is found last
+  const auto &log = pg->get_parent()->get_log().get_log().log;
+  for (auto later = log.rbegin();
+       later != log.rend() && later->version > entry.version;
+       ++later) {
+    if (later->soid == entry.soid) {
+      later->mod_desc.visit(&removal);
+    }
+  }
+  return removal.found;
+}
+
 template <typename Backend>
 struct Trimmer : TrimmerPostRemove<Backend> {
   using TrimmerPostRemove<Backend>::soid;
@@ -102,7 +132,12 @@ struct Trimmer : TrimmerPostRemove<Backend> {
     auto shard = pg->get_parent()->whoami_shard().shard;
     spg_t spg = pg->get_parent()->get_info().pgid;
     auto sinfo = pg->ec_get_sinfo();
-    const auto [gen, lost_delete] = pg->omap_get_generation(soid);
+    auto [gen, lost_delete] = pg->omap_get_generation(soid);
+    const gen_t journal_gen = gen;
+    if (gen == ghobject_t::NO_GEN) {
+      // The journal does not know the writes of earlier intervals.
+      std::tie(gen, lost_delete) = get_generation_from_log(pg, entry);
+    }
 
     if (!sinfo.is_nonprimary_shard(shard)) {
       // If lost_delete is true, check if the object exists before performing updates
@@ -153,9 +188,9 @@ struct Trimmer : TrimmerPostRemove<Backend> {
       }
     }
 
-    // Only remove journal entry if generation is NO_GEN (object not deleted)
-    // If gen != NO_GEN, the object has been deleted and journal was already cleared
-    if (gen == ghobject_t::NO_GEN && pg->get_parent()->pgb_is_primary()) {
+    // Only remove journal entry if its generation is NO_GEN (object not deleted)
+    // If it is not, the object has been deleted and journal was already cleared
+    if (journal_gen == ghobject_t::NO_GEN && pg->get_parent()->pgb_is_primary()) {
       const ECOmapJournalEntry to_remove(
         entry.version, clear_omap,
         omap_header, omap_updates

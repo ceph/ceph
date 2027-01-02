@@ -4863,6 +4863,123 @@ INSTANTIATE_TEST_SUITE_P(
   }
 );
 
+/// A pool that supports omap. The updates go to the store when the log entry
+/// is rolled forward.
+class TestECOmapWithPeering : public TestECFailoverWithPeering {
+public:
+  TestECOmapWithPeering() {
+    pool_flags |= pg_pool_t::FLAG_OMAP;
+  }
+
+protected:
+  using Omap = std::map<std::string, std::string>;
+
+  // Remove the object, or set omap keys; if it does not exist, create it.
+  int change_object(const std::string& obj_name, bool remove, const Omap& keys) {
+    return run_primary_op([=, this](std::shared_ptr<int> result) {
+      const hobject_t hoid = make_test_object(obj_name);
+      ObjectContextRef obc = get_object_context(hoid, true);
+      auto pg_t = std::make_unique<PGTransaction>();
+      pg_t->obc_map[hoid] = obc;
+      TestPG* test_pg = get_test_pg();
+      test_pg->outstanding_writes[hoid]++;
+
+      const eversion_t at_version = get_next_version();
+      pg_log_entry_t entry;
+      entry.op = remove ? pg_log_entry_t::DELETE : pg_log_entry_t::MODIFY;
+      entry.soid = hoid;
+      entry.version = at_version;
+      entry.prior_version = obc->obs.oi.version;
+
+      object_info_t new_oi = remove ? object_info_t(hoid) : obc->obs.oi;
+      new_oi.version = at_version;
+      new_oi.prior_version = entry.prior_version;
+      if (remove) {
+        pg_t->remove(hoid);
+      } else {
+        if (!obc->obs.exists) {
+          pg_t->create(hoid);
+        }
+        std::map<std::string, bufferlist> omap;
+        for (const auto& [key, value] : keys) {
+          omap[key].append(value);
+        }
+        pg_t->omap_setkeys(hoid, omap);
+        new_oi.set_flag(object_info_t::FLAG_OMAP);
+        bufferlist oi_bl, ss_bl;
+        new_oi.encode(oi_bl, osdmap->get_features(CEPH_ENTITY_TYPE_OSD, nullptr));
+        encode(SnapSet(), ss_bl);
+        pg_t->setattr(hoid, OI_ATTR, oi_bl);
+        pg_t->setattr(hoid, SS_ATTR, ss_bl);
+      }
+      obc->obs.oi = new_oi;
+      obc->obs.exists = !remove;
+
+      do_transaction(hoid, std::move(pg_t), object_stat_sum_t(), at_version, {entry},
+                     make_write_completion(test_pg, hoid, result, nullptr, nullptr));
+    });
+  }
+
+  Omap read_omap(const std::string& obj_name, int shard) {
+    const ghobject_t ghoid(make_test_object(obj_name), ghobject_t::NO_GEN, shard_id_t(shard));
+    TestPG* test_pg = find_test_pg_for_shard(shard);
+    ceph_assert(test_pg);
+    bufferlist header;
+    std::map<std::string, bufferlist> omap;
+    EXPECT_EQ(0, get_osd_fixture(test_pg->pg_whoami.osd)->store->omap_get(
+      test_pg->ch, ghoid, &header, &omap)) << "shard " << shard;
+    Omap ret;
+    for (const auto& [key, value] : omap) {
+      ret[key] = value.to_str();
+    }
+    return ret;
+  }
+};
+
+/// An omap update, the removal of the object and a write that creates it again
+/// are kept over an interval change. The new object must not get the update.
+TEST_P(TestECOmapWithPeering, UpdateBeforeRemovalIsRolledForwardInNewInterval) {
+  if (num_zones > 1) {
+    GTEST_SKIP() << "one zone is enough";
+  }
+  const std::string obj = "replaced";
+  ASSERT_EQ(0, create_and_write(obj, std::string(stripe_unit * k, 'A')));
+  ASSERT_EQ(0, change_object(obj, false, {{"before", "1"}}));
+
+  const int blocked = k + m - 1;
+  suspend_primary_to_osd(blocked);
+  ASSERT_EQ(-EINPROGRESS, change_object(obj, false, {{"old", "2"}}));
+  ASSERT_EQ(-EINPROGRESS, change_object(obj, true, {}));
+  ASSERT_EQ(-EINPROGRESS, change_object(obj, false, {{"new", "3"}}));
+  const eversion_t head = get_peering_state(0)->get_info().last_update;
+
+  mark_osd_down(blocked);
+  unsuspend_primary_to_osd(blocked);
+  event_loop->run_until_idle();
+  ASSERT_TRUE(get_peering_state(0)->is_active());
+  ASSERT_EQ(head, get_peering_state(0)->get_info().last_update)
+    << "the writes must be kept";
+  ASSERT_EQ(head, get_peering_state(0)->get_pg_log().get_can_rollback_to());
+
+  const auto sinfo = get_sinfo();
+  for (int shard : live_shards()) {
+    if (!sinfo.is_nonprimary_shard(shard_id_t(shard))) {
+      EXPECT_EQ((Omap{{"new", "3"}}), read_omap(obj, shard)) << "shard " << shard;
+    }
+  }
+  // the object tracker does not know the writes above
+  ASSERT_EQ(0, delete_object(obj));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  ECConfigs,
+  TestECOmapWithPeering,
+  ::testing::ValuesIn(kECPeeringConfigs),
+  [](const ::testing::TestParamInfo<BackendConfig>& info) {
+    return info.param.label;
+  }
+);
+
 /**
  * TestECTruncateMatrix
  *

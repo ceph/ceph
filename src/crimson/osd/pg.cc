@@ -2490,12 +2490,11 @@ void PG::PGLogEntryHandler::omap_trim_delete_from_journal(
 }
 
 bool PG::PGLogEntryHandler::object_exists(const ghobject_t &oid) {
-  // The trimmer asks this only for an object of a lost delete in the
-  // ECOmapJournal. Crimson does not implement mark_unfound_lost (see
-  // PG::mark_unfound_lost()), so it never makes a lost delete. The
-  // handler is synchronous and cannot stat the store: when crimson
-  // supports lost deletes, it must find out first if the object exists.
-  ceph_abort_msg("crimson does not support lost deletes");
+  // The trimmer asks this for an object that a lost delete has renamed. The
+  // store cannot be asked here, so make sure that the object exists. It is
+  // removed when the lost delete is rolled forward.
+  t->touch(pg->coll_ref->get_cid(), oid);
+  return true;
 }
 
 void PG::set_pglog_based_recovery_op(PglogBasedRecovery *op) {
