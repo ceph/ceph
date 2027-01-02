@@ -205,6 +205,16 @@ protected:
   void reintegrate_stray(CDentry *dn, CDentry *rlink);
 
   /**
+   * The inode of the stray dentry has nlink <= 0, so its head remote
+   * dentries are stale names.  Send an unlink of one of them (rlink, or
+   * one picked from the remote parents if NULL) to its auth.
+   *
+   * @returns true if a stale head remote dentry is still linked to the
+   * inode, false if there is none.
+   */
+  bool unlink_stale_remote(CDentry *dn, CDentry *rlink);
+
+  /**
    * Evaluate a stray dentry for purging or reintegration.
    *
    * purging: If the inode has no linkage, and no more references, then

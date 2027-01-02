@@ -552,6 +552,13 @@ bool StrayManager::_eval_stray(CDentry *dn)
       in->snaprealm->prune_past_parent_snaps();
       in->purge_stale_snap_data(in->snaprealm->get_snaps());
     }
+    // A head remote dentry that still links here is a stale name, see
+    // unlink_stale_remote().  Removing it drops the remote parent pin,
+    // and the stray is evaluated again once the unlink is done.
+    if (unlink_stale_remote(dn, nullptr)) {
+      dout(20) << " stale remote dentry" << dendl;
+      return false;
+    }
     if (in->is_dir()) {
       if (in->snaprealm && in->snaprealm->has_past_parent_snaps()) {
 	dout(20) << "  directory has past parents "
@@ -567,17 +574,12 @@ bool StrayManager::_eval_stray(CDentry *dn)
       mds->mdcache->clear_dirty_bits_for_stray(in);
 
       if (!in->remote_parents.empty()) {
-	// unlink any stale remote dentries (both snap and non-snap).
-	// When nlink <= 0, the inode has been fully deleted and all
-	// remote parents are stale.  Snap dentries are created during
-	// snapshot operations; non-snap dentries may remain from
-	// incomplete hardlink cleanup (e.g. after MDS failover).
+	// unlink any stale remote snap dentry.  No head remote dentry is
+	// left here, see unlink_stale_remote() above.
 	for (auto it = in->remote_parents.begin(); it != in->remote_parents.end(); ) {
 	  CDentry *remote_dn = *it;
 	  ++it;
-	  dout(10) << __func__ << ": unlinking stale remote "
-	           << (remote_dn->last != CEPH_NOSNAP ? "snap " : "")
-	           << "dentry " << *remote_dn << dendl;
+	  ceph_assert(remote_dn->last != CEPH_NOSNAP);
 	  remote_dn->unlink_remote(remote_dn->get_linkage());
 	}
       }
@@ -708,20 +710,14 @@ void StrayManager::_eval_stray_remote(CDentry *stray_dn, CDentry *remote_dn)
 
   if (stray_in->get_inode()->nlink <= 0) {
     /*
-     * When nlink reaches 0, the inode has been fully deleted and is
-     * pending purge from the stray directory.  Any remote parents that
-     * still point here are stale dentries that haven't been cleaned
-     * up yet (e.g. after an MDS failover, stale remote dentries may
-     * still reside on disk and get loaded during dirfrag fetch).
-     *
-     * We must NOT attempt to reintegrate a stray with nlink <= 0,
-     * because reintegration assumes at least one valid hard link
-     * remains.  Instead, just return; the normal _eval_stray path
-     * will handle cleanup when it processes this inode via the
-     * nlink <= 0 purge path.
+     * The inode has no link left, so a remote dentry that still points
+     * here is a stale name (e.g. loaded from a dirfrag that was not
+     * committed before an MDS crash).  Never reintegrate the stray into
+     * it: remove the stale name instead.
      */
     dout(10) << __func__ << ": stray inode " << *stray_in
-             << " nlink <= 0, skipping reintegration" << dendl;
+             << " nlink <= 0, not reintegrating" << dendl;
+    unlink_stale_remote(stray_dn, remote_dn);
     return;
   }
 
@@ -766,6 +762,67 @@ void StrayManager::_eval_stray_remote(CDentry *stray_dn, CDentry *remote_dn)
     // break user-visible semantics!
     dout(20) << __func__ << ": not reintegrating (projected)" << dendl;
   }
+}
+
+bool StrayManager::unlink_stale_remote(CDentry *straydn, CDentry *rdn)
+{
+  CInode *in = straydn->get_projected_linkage()->get_inode();
+  ceph_assert(in->get_inode()->nlink <= 0);
+
+  /* If no remote dentry hinted, pick one, an unprojected one first */
+  if (!rdn) {
+    for (const auto &dn : in->remote_parents) {
+      if (dn->last != CEPH_NOSNAP)
+	continue;
+      if (!rdn || (rdn->is_projected() && !dn->is_projected()))
+	rdn = dn;
+    }
+    if (!rdn)
+      return false;
+  }
+  ceph_assert(rdn->last == CEPH_NOSNAP);
+
+  dout(10) << __func__ << " " << *straydn << " stale remote " << *rdn << dendl;
+
+  if (straydn->reintegration_reqid) {
+    dout(20) << __func__ << ": stray dentry " << *straydn
+	     << " already has a request in flight" << dendl;
+    return true;
+  }
+  if (rdn->is_projected()) {
+    // a request is changing it, the stray is evaluated again when its
+    // remote parent goes away
+    dout(20) << __func__ << ": remote dentry is projected" << dendl;
+    return true;
+  }
+  if (!started) {
+    // _eval_stray() of each stray comes again once we are active
+    dout(20) << __func__ << ": not started" << dendl;
+    return true;
+  }
+
+  mds_rank_t to = rdn->authority().first;
+  if (!mds->mdsmap->is_up(to)) {
+    // send_message_mds() would drop the request and nothing would reply
+    dout(10) << __func__ << ": mds." << to << " is not up" << dendl;
+    return true;
+  }
+
+  // Unlink the stale name.  Server::handle_client_unlink() only removes
+  // the dentry; it does not touch the inode of a stale remote dentry.
+  filepath dst(rdn->get_name(), rdn->get_dir()->ino());
+
+  ceph_tid_t tid = mds->issue_tid();
+
+  auto req = make_message<MClientRequest>(CEPH_MDS_OP_UNLINK);
+  req->set_filepath(dst);
+  req->set_tid(tid);
+
+  auto ptr = std::make_unique<StrayEvalRequest>(CEPH_MDS_OP_UNLINK, tid, straydn, to);
+  mds->internal_client_requests.emplace(tid, std::move(ptr));
+
+  mds->send_message_mds(req, to);
+  return true;
 }
 
 void StrayManager::reintegrate_stray(CDentry *straydn, CDentry *rdn)
