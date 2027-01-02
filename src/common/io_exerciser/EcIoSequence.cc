@@ -215,7 +215,14 @@ std::unique_ptr<IoOp> ReadInjectSequence::next() {
   std::unique_ptr<IoOp> child_op = child_sequence->next();
 
   switch (child_op->getOpType()) {
+    case OpType::Swap:
+      on_secondary = !on_secondary;
+      break;
     case OpType::Remove:
+      if (injected_object != on_secondary) {
+        break;
+      }
+      injected_object.reset();
       next_op.swap(child_op);
       ceph_assert(shard_to_inject.has_value());
       switch (inject_op_type) {
@@ -234,22 +241,26 @@ std::unique_ptr<IoOp> ReadInjectSequence::next() {
       }
       break;
     case OpType::Create:
+      if (injected_object) {
+        break;
+      }
+      injected_object = on_secondary;
       switch (inject_op_type) {
         case InjectOpType::ReadEIO:
           next_op = InjectReadErrorOp::generate(
-              *shard_to_inject, 0, 0, std::numeric_limits<uint64_t>::max());
+              *shard_to_inject, 0, 0, inject_until_cleared);
           break;
         case InjectOpType::ReadMissingShard:
           next_op = InjectReadErrorOp::generate(
-              *shard_to_inject, 1, 0, std::numeric_limits<uint64_t>::max());
+              *shard_to_inject, 1, 0, inject_until_cleared);
           break;
         case InjectOpType::WriteFailAndRollback:
           next_op = InjectWriteErrorOp::generate(
-              *shard_to_inject, 0, 0, std::numeric_limits<uint64_t>::max());
+              *shard_to_inject, 0, 0, inject_until_cleared);
           break;
         case InjectOpType::WriteOSDAbort:
           next_op = InjectWriteErrorOp::generate(
-              *shard_to_inject, 3, 0, std::numeric_limits<uint64_t>::max());
+              *shard_to_inject, 3, 0, 1);
           break;
         case InjectOpType::None:
           [[fallthrough]];
@@ -316,7 +327,7 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq10::_next() {
     inject_error_done = true;
     barrier = true;
     return InjectWriteErrorOp::generate(*shard_to_inject, 0, 0,
-                                        std::numeric_limits<uint64_t>::max());
+                                        inject_until_cleared);
   } else if (!failed_write_done) {
     failed_write_done = true;
     read_done = false;
@@ -428,7 +439,7 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq19::_next() {
     case Stage::INJECT_ERROR:
       stage = Stage::FAILED_WRITE_TRUNCATE;
       return InjectWriteErrorOp::generate(*shard_to_inject, 0, 0,
-                                          std::numeric_limits<uint64_t>::max());
+                                          inject_until_cleared);
     case Stage::FAILED_WRITE_TRUNCATE:
       stage = Stage::READ_AFTER_FAILURE;
       if (c.size2) {

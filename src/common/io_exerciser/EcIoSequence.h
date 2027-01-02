@@ -62,6 +62,11 @@ class ReadInjectSequence : public EcIoSequence {
  private:
   std::unique_ptr<IoSequence> child_sequence;
   std::unique_ptr<IoOp> next_op;
+  // Inject only into the first object created: a sequence that creates a
+  // second one (Seq15, after a swap) removes only the first, so an inject on
+  // the second would never be cleared
+  bool on_secondary = false;
+  std::optional<bool> injected_object;
 };
 
 class Seq10 : public EcIoSequence {

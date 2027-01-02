@@ -92,6 +92,14 @@ add_executable(unittest_ecbackend
 add_ceph_unittest(unittest_ecbackend)
 target_link_libraries(unittest_ecbackend osd global)
 
+# unittest_ecinject
+add_executable(unittest_ecinject
+  TestECInject.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_ecinject)
+target_link_libraries(unittest_ecinject osd global)
+
 # unittest_ecutil
 add_executable(unittest_ecutil
         TestECUtil.cc
