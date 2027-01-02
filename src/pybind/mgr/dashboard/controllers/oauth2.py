@@ -32,4 +32,4 @@ class Oauth2(RESTController):
         if not token:
             raise cherrypy.HTTPError()
 
-        raise cherrypy.HTTPRedirect(OAuth2.get_logout_redirect_url(token))
+        raise cherrypy.HTTPRedirect(OAuth2.get_logout_redirect_url())

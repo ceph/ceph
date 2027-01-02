@@ -295,6 +295,9 @@ class Module(MgrModule, CherryPyConfig):
         Option(name='redirect_resolve_ip_addr', type='bool', default=False),
         Option(name='cross_origin_url', type='str', default=''),
         Option(name='sso_oauth2', type='bool', default=False),
+        Option(name='sso_oauth2_issuer_url', type='str', default='',
+               desc='OIDC issuer URL used on OAuth2 SSO logout. If empty, the issuer '
+                    'of the cephadm oauth2-proxy service is used'),
         Option(name='crypto_caller', type='str', default=''),
     ]
     MODULE_OPTIONS.extend(options_schema_list())
