@@ -4477,6 +4477,133 @@ TEST_F(OSDMapTest, pgtemp_primaryfirst_stretch_none_holes) {
   }
 }
 
+TEST_F(OSDMapTest, PGUpmapCopyOnWrite) {
+  set_up_map(10);
+  pg_t pg0(0, 1), pg1(1, 1), pg2(2, 1);
+  {
+    OSDMap::Incremental inc(osdmap.get_epoch() + 1);
+    inc.fsid = osdmap.get_fsid();
+    inc.new_pg_upmap[pg0] = {0, 1, 2};
+    inc.new_pg_upmap_items[pg1] = {{3, 4}};
+    inc.new_pg_upmap_primary[pg0] = 2;
+    ASSERT_EQ(0, osdmap.apply_incremental(inc));
+  }
+
+  const uint64_t enc_features = CEPH_FEATURES_ALL | CEPH_FEATURE_RESERVED;
+  auto encode_with_crc = [enc_features](const OSDMap& m, bufferlist& bl) {
+    bl.clear();
+    m.encode(bl, enc_features);
+    return m.get_crc();
+  };
+
+  // deepish_copy_from() and a non-upmap incremental keep all three tables shared
+  OSDMap copy1;
+  copy1.deepish_copy_from(osdmap);
+  EXPECT_EQ(&osdmap.get_pg_upmap(), &copy1.get_pg_upmap());
+  EXPECT_EQ(&osdmap.get_pg_upmap_items(), &copy1.get_pg_upmap_items());
+  EXPECT_EQ(&osdmap.get_pg_upmap_primaries(), &copy1.get_pg_upmap_primaries());
+  {
+    OSDMap::Incremental inc(osdmap.get_epoch() + 1);
+    inc.fsid = copy1.get_fsid();
+    inc.new_weight[0] = 0x8000;
+    ASSERT_EQ(0, copy1.apply_incremental(inc));
+  }
+  EXPECT_EQ(&osdmap.get_pg_upmap(), &copy1.get_pg_upmap());
+  EXPECT_EQ(&osdmap.get_pg_upmap_items(), &copy1.get_pg_upmap_items());
+  EXPECT_EQ(&osdmap.get_pg_upmap_primaries(), &copy1.get_pg_upmap_primaries());
+
+  bufferlist copy1_bl_before;
+  uint32_t copy1_crc_before = encode_with_crc(copy1, copy1_bl_before);
+
+  // Mutating pg_upmap detaches only pg_upmap; copy1 stays completely untouched
+  OSDMap copy2;
+  copy2.deepish_copy_from(copy1);
+  {
+    OSDMap::Incremental inc(copy1.get_epoch() + 1);
+    inc.fsid = copy2.get_fsid();
+    inc.new_pg_upmap[pg1] = {5, 6, 7};
+    ASSERT_EQ(0, copy2.apply_incremental(inc));
+  }
+  EXPECT_NE(&copy1.get_pg_upmap(), &copy2.get_pg_upmap());
+  EXPECT_EQ(&copy1.get_pg_upmap_items(), &copy2.get_pg_upmap_items());
+  EXPECT_EQ(&copy1.get_pg_upmap_primaries(), &copy2.get_pg_upmap_primaries());
+  EXPECT_EQ(1u, copy1.get_pg_upmap().size());
+  EXPECT_EQ(2u, copy2.get_pg_upmap().size());
+  {
+    bufferlist copy1_bl_after;
+    uint32_t copy1_crc_after = encode_with_crc(copy1, copy1_bl_after);
+    EXPECT_EQ(copy1_crc_before, copy1_crc_after);
+    EXPECT_TRUE(copy1_bl_before.contents_equal(copy1_bl_after));
+  }
+
+  bufferlist copy2_bl_before;
+  uint32_t copy2_crc_before = encode_with_crc(copy2, copy2_bl_before);
+
+  // Removing pg_upmap_items and pg_upmap_primaries detaches only those tables
+  OSDMap copy3;
+  copy3.deepish_copy_from(copy2);
+  {
+    OSDMap::Incremental inc(copy2.get_epoch() + 1);
+    inc.fsid = copy3.get_fsid();
+    inc.old_pg_upmap_items.insert(pg1);
+    inc.old_pg_upmap_primary.insert(pg0);
+    ASSERT_EQ(0, copy3.apply_incremental(inc));
+  }
+  EXPECT_EQ(&copy2.get_pg_upmap(), &copy3.get_pg_upmap());
+  EXPECT_NE(&copy2.get_pg_upmap_items(), &copy3.get_pg_upmap_items());
+  EXPECT_NE(&copy2.get_pg_upmap_primaries(), &copy3.get_pg_upmap_primaries());
+  EXPECT_EQ(1u, copy2.get_pg_upmap_items().size());
+  EXPECT_EQ(0u, copy3.get_pg_upmap_items().size());
+  EXPECT_EQ(1u, copy2.get_pg_upmap_primaries().size());
+  EXPECT_EQ(0u, copy3.get_pg_upmap_primaries().size());
+  {
+    bufferlist copy2_bl_after;
+    uint32_t copy2_crc_after = encode_with_crc(copy2, copy2_bl_after);
+    EXPECT_EQ(copy2_crc_before, copy2_crc_after);
+    EXPECT_TRUE(copy2_bl_before.contents_equal(copy2_bl_after));
+  }
+
+  // decode() into a copied OSDMap with distinct non-empty mappings across all
+  // three tables detaches every table and leaves the original untouched
+  OSDMap other;
+  other.deepish_copy_from(copy2);
+  {
+    OSDMap::Incremental inc(copy2.get_epoch() + 1);
+    inc.fsid = other.get_fsid();
+    inc.old_pg_upmap.insert(pg0);
+    inc.new_pg_upmap[pg2] = {7, 8, 9};
+    inc.old_pg_upmap_items.insert(pg1);
+    inc.new_pg_upmap_items[pg2] = {{1, 6}};
+    inc.old_pg_upmap_primary.insert(pg0);
+    inc.new_pg_upmap_primary[pg2] = 9;
+    ASSERT_EQ(0, other.apply_incremental(inc));
+  }
+  bufferlist other_bl;
+  uint32_t other_crc = encode_with_crc(other, other_bl);
+
+  OSDMap copy4;
+  copy4.deepish_copy_from(copy2);
+  copy4.decode(other_bl);
+  EXPECT_NE(&copy2.get_pg_upmap(), &copy4.get_pg_upmap());
+  EXPECT_NE(&copy2.get_pg_upmap_items(), &copy4.get_pg_upmap_items());
+  EXPECT_NE(&copy2.get_pg_upmap_primaries(), &copy4.get_pg_upmap_primaries());
+  EXPECT_EQ(other.get_pg_upmap(), copy4.get_pg_upmap());
+  EXPECT_EQ(other.get_pg_upmap_items(), copy4.get_pg_upmap_items());
+  EXPECT_EQ(other.get_pg_upmap_primaries(), copy4.get_pg_upmap_primaries());
+  {
+    bufferlist copy4_bl;
+    uint32_t copy4_crc = encode_with_crc(copy4, copy4_bl);
+    EXPECT_EQ(other_crc, copy4_crc);
+    EXPECT_TRUE(other_bl.contents_equal(copy4_bl));
+  }
+  {
+    bufferlist copy2_bl_after;
+    uint32_t copy2_crc_after = encode_with_crc(copy2, copy2_bl_after);
+    EXPECT_EQ(copy2_crc_before, copy2_crc_after);
+    EXPECT_TRUE(copy2_bl_before.contents_equal(copy2_bl_after));
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
   OSDMap,
   OSDMapTest,
