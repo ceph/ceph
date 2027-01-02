@@ -733,7 +733,8 @@ get_v4_canonical_headers(CephContext* cct,
                          const req_info& info,
                          const std::string_view& signedheaders,
                          const bool using_qs,
-                         const bool force_boto2_compat)
+                         const bool force_boto2_compat,
+                         std::string* const err_msg)
 {
   std::map<std::string_view, std::string> canonical_hdrs_map;
   for (const auto& token : get_str_vec<5>(signedheaders, ";")) {
@@ -833,6 +834,10 @@ get_v4_canonical_headers(CephContext* cct,
         if (!canonical_hdrs_map.contains(lower_key)) {
         dout(5) << "Signature rejected: '" << lower_key
         << "' supplied, but not in CanonicalHeaders." << dendl;
+        if (err_msg) {
+          *err_msg = fmt::format("There were headers present in the request "
+                                 "which were not signed: {}", lower_key);
+        }
         return boost::none;
         }
     }
