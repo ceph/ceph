@@ -6354,6 +6354,17 @@ int OSDMap::calc_pg_upmaps(
     lderr(cct) << __func__ << " abort due to osd_weight_total == 0" << dendl;
     return 0;
   }
+  for (auto& [osd, pgs] : pgs_by_osd) {
+    // CRUSH can map to an OSD with no weight: straw2 picks one from a bucket
+    // whose items all have weight 0, and chooseleaf indep keeps a leaf that
+    // is_out() rejected in a position it cannot fill
+    if (!osd_weight.count(osd)) {
+      lderr(cct) << __func__ << " abort due to osd." << osd
+                 << " with no weight under the crush rule in the up set of "
+                 << pgs.size() << " pgs" << dendl;
+      return 0;
+    }
+  }
 
   float pgs_per_weight = total_pgs / osd_weight_total;
   ldout(cct, 10) << " osd_weight_total " << osd_weight_total << dendl;
@@ -6951,7 +6962,10 @@ bool OSDMap::try_drop_remap_overfull(
       auto& um_to = um_pair.second;
       // +1: dropping this pair moves one PG from um_to back to um_from. Skip
       // the drop if it would leave um_from at least as overfull as osd is today.
-      if (um_to == osd && osd_deviation.at(um_from) + 1 < osd_dev) {
+      // um_from has no deviation if it has no weight under the rule
+      auto from_dev = osd_deviation.find(um_from);
+      if (um_to == osd && from_dev != osd_deviation.end() &&
+          from_dev->second + 1 < osd_dev) {
         ldout(cct, 10) << " will try dropping existing"
                        << " remapping pair "
                        << um_from << " -> " << um_to
