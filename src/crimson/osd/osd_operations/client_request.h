@@ -283,6 +283,12 @@ private:
 
   bool is_misdirected_replica_read(const PG& pg) const;
 
+  // The pg_committed_to that a read on a non-primary was checked against
+  std::optional<eversion_t> replica_read_bound;
+  // A write since replica_read_bound may have changed what a read on a
+  // non-primary returned
+  bool has_write_since_replica_read_check(const PG& pg) const;
+
   const SnapContext get_snapc(
     PG &pg,
     crimson::osd::ObjectContextRef obc) const;
