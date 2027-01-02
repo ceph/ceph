@@ -142,20 +142,36 @@ static constexpr auto max_list_entries = 1000u;
 		    in = std::move(in)](ReadOp& op) {
     op.exec(method::list, in,
 	    [entries, result, out_marker](error_code ec, const buffer::list& bl) {
-	      ::cls::log::ops::list_ret ret;
-	      if (!ec) {
-		auto iter = bl.cbegin();
-		decode(ret, iter);
+	      if (ec) {
+		return;
+	      }
+	      if (bl.length() == 0) {
+		// The object does not exist, so the OSD answered the whole
+		// operation with -ENOENT without ever calling the class
+		// method. The per-op return code is zero and the reply is
+		// empty. Decoding it would throw `buffer::errc::end_of_buffer`,
+		// and a handler error replaces the return code of the
+		// operation, hiding the -ENOENT callers check for.
 		if (result) {
-		  *result = entries.first(ret.entries.size());
-		  std::move(ret.entries.begin(), ret.entries.end(),
-			    entries.begin());
+		  *result = entries.first(0);
 		}
 		if (out_marker) {
-		  *out_marker = (ret.truncated ?
-				 std::move(ret.marker) :
-				 std::string{});
+		  out_marker->clear();
 		}
+		return;
+	      }
+	      ::cls::log::ops::list_ret ret;
+	      auto iter = bl.cbegin();
+	      decode(ret, iter);
+	      if (result) {
+		*result = entries.first(ret.entries.size());
+		std::move(ret.entries.begin(), ret.entries.end(),
+			  entries.begin());
+	      }
+	      if (out_marker) {
+		*out_marker = (ret.truncated ?
+			       std::move(ret.marker) :
+			       std::string{});
 	      }
 	    });
   }};
@@ -223,11 +239,19 @@ auto list(RADOS& r, Object o, IOContext ioc, ceph::real_time from,
     op.exec(method::info, in,
 	    [header](error_code ec,
 		     const buffer::list& bl) {
+	      // An empty reply with a zero return code means the object does
+	      // not exist: the OSD answered the operation with -ENOENT and
+	      // never called the class method. Leave the header alone and let
+	      // the -ENOENT of the operation through, rather than throwing
+	      // `buffer::errc::end_of_buffer` out of the handler, which would
+	      // replace it.
+	      if (ec || bl.length() == 0) {
+		return;
+	      }
 	      ::cls::log::ops::info_ret ret;
-	      if (!ec) {
-		auto iter = bl.cbegin();
-		decode(ret, iter);
-		if (header)
+	      auto iter = bl.cbegin();
+	      decode(ret, iter);
+	      if (header) {
 		*header = std::move(ret.header);
 	      }
 	    });
