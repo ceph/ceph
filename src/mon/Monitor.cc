@@ -91,6 +91,7 @@
 #include "MonmapMonitor.h"
 #include "LogMonitor.h"
 #include "AuthMonitor.h"
+#include "MonPeerKeyStore.h"
 #include "MgrMonitor.h"
 #include "MgrStatMonitor.h"
 #include "ConfigMonitor.h"
@@ -6755,9 +6756,12 @@ int Monitor::handle_auth_request(
     }
     bool was_challenge = (bool)auth_meta->authorizer_challenge;
     dout(20) << __func__ << ": verify authorizer was_challenge=" << was_challenge << dendl;
+    const MonPeerKeyStore mon_peer_keys(
+      use_mon_keyring ? static_cast<KeyStore&>(keyring)
+                      : static_cast<KeyStore&>(*this));
     bool isvalid = ah->verify_authorizer(
       cct,
-      use_mon_keyring ? static_cast<KeyStore&>(keyring) : static_cast<KeyStore&>(*this),
+      mon_peer_keys,
       payload,
       auth_meta->get_connection_secret_length(),
       reply,
