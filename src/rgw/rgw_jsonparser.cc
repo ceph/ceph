@@ -76,15 +76,15 @@ int main(int argc, char **argv) {
     }
     done = feof(stdin);
 
-    bool ret = parser.parse(buf, len);
-    if (!ret)
-      cerr << "parse error" << std::endl;
+    bl.append(buf, len);
 
-    if (done) {
-      bl.append(buf, len);
+    if (done)
       break;
-    }
   }
+
+  bool ret = parser.parse(bl);
+  if (!ret)
+    cerr << "parse error" << std::endl;
 
   JSONObjIter iter = parser.find_first();
 

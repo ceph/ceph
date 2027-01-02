@@ -570,7 +570,7 @@ concept json_val_seq = requires
 
 class JSONObjIter final {
 
-  using map_iter_t = boost::container::flat_multimap<std::string, std::unique_ptr<JSONObj>, std::less<>>::iterator;
+  using map_iter_t = boost::container::flat_multimap<std::string_view, std::unique_ptr<JSONObj>, std::less<>>::iterator;
 
   map_iter_t cur;
   map_iter_t last;
@@ -620,45 +620,42 @@ public:
 protected:
   std::string name; // corresponds to obj_type in XMLObj
 
-  ceph_json::detail::tree_value data;
+  // This node's value, inside the tree that the JSONParser owns:
+  const ceph_json::detail::tree_value *node = nullptr;
 
-  data_val val;
+  mutable data_val val;
+  mutable bool text_deferred{false};
 
   bool data_quoted{false};
 
-  boost::container::flat_multimap<std::string, std::unique_ptr<JSONObj>, std::less<>> children;
+  // The names point into the tree that the JSONParser owns:
+  boost::container::flat_multimap<std::string_view, std::unique_ptr<JSONObj>, std::less<>> children;
 
-  void handle_value(const ceph_json::detail::tree_value& v);
+  void build_children();
 
-public:
+  // Write out this node's text the first time it is asked for:
+  void write_deferred_text() const;
+
+  // Only a JSONParser creates nodes, because they point into its tree:
   JSONObj() = default;
 
   JSONObj(JSONObj *parent_node, std::string_view name_in, const ceph_json::detail::tree_value& data_in)
    : parent { parent_node },
      name { name_in },
-     data(data_in)
+     node { &data_in },
+     text_deferred { true }
   {
-	handle_value(data);
-	
-	if (data_in.is_string())
-         val.set(data_in.as<std::string>(), true);
-	else {
-         std::string json_data;
-	 if(auto ec = glz::write_json(data, json_data); ec) {
-          throw JSONDecoderErr(fmt::format("failed to parse JSON input: {}", glz::format_error(ec, name)));
-         }
-         val.set(json_data, false);
-        }
-
+	build_children();
   }
 
+public:
   virtual ~JSONObj() = default;
 
 public:
   std::string& get_name() noexcept { return name; }
-  data_val& get_data_val() noexcept { return val; }
+  data_val& get_data_val() { write_deferred_text(); return val; }
 
-  const std::string& get_data() const noexcept { return val.str; }
+  const std::string& get_data() const { write_deferred_text(); return val.str; }
 
   bool get_data(std::string_view key, data_val *dest) {
 
@@ -677,7 +674,7 @@ public:
 	if (name != attr_name)
 	 return false;
 
-	attr = val;
+	attr = get_data_val();
 	return true;
  }
 
@@ -707,8 +704,8 @@ public:
   friend std::ostream& operator<<(std::ostream &out,
                                   const JSONObj &obj); // does not work, FIXME
 
-  bool is_array() const noexcept  { return data.is_array(); }
-  bool is_object() const noexcept { return data.is_object(); }
+  bool is_array() const noexcept  { return node->is_array(); }
+  bool is_object() const noexcept { return node->is_object(); }
 
   std::vector<std::string> get_array_elements();
 };
@@ -721,19 +718,15 @@ inline std::ostream& operator<<(std::ostream &out, const JSONObj::data_val& dv) 
 
 class JSONParser final : public JSONObj
 {
-  int buf_len = 0;
-  std::string json_buffer;
   ceph_json::parse_options options;
+
+  ceph_json::detail::tree_value data;
 
 public:
   explicit JSONParser(ceph_json::parse_options options = {})
-    : options(options) {}
+    : options(options) { node = &data; }
 
   ~JSONParser() override = default;
-
-  // operate on the internal buffer:
-  bool parse();
-  bool parse(int len);
 
   // operate on a string/stringlike range or object:
   bool parse(std::string_view sv);
@@ -754,9 +747,6 @@ public:
   }
 
   [[deprecated("this may not be reliable")]] bool parse_file(const std::filesystem::path file_name); 
-
-public:
-  const char *get_json() const noexcept{ return json_buffer.c_str(); }
 };
 
 class JSONDecoder final {
