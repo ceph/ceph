@@ -294,7 +294,13 @@ public:
 
         if (op_ret < 0) {
           if (op_ret == -ERR_INTERNAL_ERROR && tries < NUM_ENPOINT_IOERROR_RETRIES - 1) {
-            ldpp_dout(dpp, 20) << "failed to fetch remote datalog shard info. retry. shard_id=" << shard_id << dendl;
+            ldpp_dout(dpp, 20) << "failed to fetch remote datalog shard info. retry in "
+                << cct->_conf->rgw_data_sync_poll_interval << "s. shard_id="
+                << shard_id << dendl;
+            /* the peer can keep answering with an error for as long as the
+             * condition behind it lasts. wait between retries so that a
+             * failing shard does not poll more often than a healthy one */
+            yield wait(utime_t(cct->_conf->rgw_data_sync_poll_interval, 0));
             continue;
           } else {
             return set_cr_error(op_ret);
@@ -397,7 +403,12 @@ public:
 
         if (op_ret < 0) {
           if (op_ret == -ERR_INTERNAL_ERROR && tries < NUM_ENPOINT_IOERROR_RETRIES - 1) {
-            ldpp_dout(dpp, 20) << "failed to read remote datalog shard. retry. shard_id=" << shard_id << dendl;
+            ldpp_dout(dpp, 20) << "failed to read remote datalog shard. retry in "
+                << cct->_conf->rgw_data_sync_poll_interval << "s. shard_id="
+                << shard_id << dendl;
+            /* see RGWReadRemoteDataLogShardInfoCR: do not retry without a
+             * delay, the error may be persistent */
+            yield wait(utime_t(cct->_conf->rgw_data_sync_poll_interval, 0));
             continue;
           } else {
             if (sync_env->counters && op_ret != -ENOENT) {
