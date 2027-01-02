@@ -1,0 +1,17 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          A new, off-by-default option `rgw_crypt_s3_kms_key_scope` can be set to
+          `tenant` or `owner` to require that SSE-KMS key ids be prefixed with the
+          requesting tenant's or the destination bucket owner's id, followed by
+          `rgw_crypt_s3_kms_key_scope_separator` (`.` by default). When enabled,
+          requests that reference a KMS key id that isn't prefixed for the right
+          owner are rejected with `AccessDenied`, both on object writes and on
+          `PutBucketEncryption`. This closes a gap where any authenticated user could
+          encrypt objects with any KMS key id known to them, regardless of which
+          tenant the external KMS considers that key to belong to. The default
+          (`none`) preserves prior behavior. The option cannot be used with the
+          Barbican KMS backend, whose key ids are server-generated UUIDs that cannot
+          carry a chosen prefix.
