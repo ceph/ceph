@@ -2142,6 +2142,7 @@ bool RGWFormPost::is_integral()
       return false;
     }
     s->auth.identity = std::move(result).value();
+    s->owner = s->auth.identity->get_aclowner();
   } catch (...) {
     ldpp_dout(this, 5) << "cannot get user_info of account's owner" << dendl;
     return false;
@@ -2256,8 +2257,6 @@ int RGWFormPost::get_params(optional_yield y)
     return ret;
   }
 
-  policy.create_default(s->owner.id, s->owner.display_name);
-
   /* Let's start parsing the HTTP body by parsing each form part step-
    * by-step till encountering the first part with file data. */
   do {
@@ -2332,6 +2331,8 @@ int RGWFormPost::get_params(optional_yield y)
     err_msg = "FormPost: Invalid Signature";
     return -EPERM;
   }
+
+  policy.create_default(s->owner.id, s->owner.display_name);
 
   return 0;
 }
