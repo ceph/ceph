@@ -73,7 +73,7 @@ class UnsupportedKeyring : public Keyring {
 
 /// RAII style wrapper around a secret stored in the Linux Key
 /// Retention Service.
-/// See: add_key(2), keyctl_read(3), keyctl_invalidate(3)
+/// See: add_key(2), keyctl_read(3), keyctl_unlink(3)
 class LinuxKeyringSecret : public KeyringSecret {
   size_t _len;
   int _serial;

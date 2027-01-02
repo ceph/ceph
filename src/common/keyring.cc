@@ -126,7 +126,9 @@ std::error_code LinuxKeyringSecret::initialize_process_keyring() noexcept {
 }
 
 [[nodiscard]] std::error_code LinuxKeyringSecret::remove() const {
-  const auto ret = keyctl_invalidate(_serial);
+  // the kernel never returns the keyring's quota for the link to an
+  // invalidated key. unlinking returns it, and frees the key too
+  const auto ret = keyctl_unlink(_serial, KEY_SPEC_PROCESS_KEYRING);
   if (ret != 0) {
     return {errno, std::system_category()};
   }

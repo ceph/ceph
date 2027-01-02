@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The SSE-KMS key cache no longer leaks kernel keyring quota. The leak
+          grew with each cached key, until a request failed with a `500` error and
+          RGW disabled the cache.
