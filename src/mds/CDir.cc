@@ -228,7 +228,12 @@ CDir::CDir(CInode *in, frag_t fg, MDCache *mdc, bool auth) :
     state_set(STATE_AUTH);
 }
 
-CDir::~CDir() noexcept = default;
+CDir::~CDir() noexcept
+{
+  mdcache->mds->balancer->forget_dir(this);
+  if (is_subtree_root())
+    CInode::ancestry_changed();  // no cached subtree root may point here
+}
 
 /**
  * Check the recursive statistics on size for consistency.
@@ -3122,8 +3127,33 @@ mds_authority_t CDir::authority() const
 {
   if (is_subtree_root()) 
     return dir_auth;
-  else
-    return inode->authority();
+
+  const uint64_t gen = CInode::ancestry_gen.load(std::memory_order_relaxed);
+  const bool cache = CInode::cache_ancestry.load(std::memory_order_relaxed);
+  if (cache && auth_cache_gen == gen) {
+    if (CInode::verify_ancestry.load(std::memory_order_relaxed)) [[unlikely]] {
+      if (mds_authority_t w = authority_walk(); w != auth_cache) {
+        // not *this: printing a dirfrag calls authority() again
+        derr << __func__ << " cached " << auth_cache << " != " << w
+             << " found walking up, on " << dirfrag() << dendl;
+        ceph_abort_msg("stale CDir::authority() cache");
+      }
+    }
+    return auth_cache;
+  }
+  mds_authority_t a = inode->authority();
+  if (cache) {
+    auth_cache = a;
+    auth_cache_gen = gen;
+  }
+  return a;
+}
+
+mds_authority_t CDir::authority_walk() const
+{
+  if (is_subtree_root())
+    return dir_auth;
+  return inode->authority_walk();
 }
 
 /** is_subtree_root()
@@ -3190,6 +3220,8 @@ void CDir::set_dir_auth(const mds_authority_t &a)
   bool was_ambiguous = dir_auth.second >= 0;
 
   // set it.
+  if (a != dir_auth)
+    CInode::ancestry_changed();
   dir_auth = a;
 
   // new subtree root?

@@ -9043,7 +9043,7 @@ void Server::_unlink_local(const MDRequestRef& mdr, CDentry *dn, CDentry *strayd
   auto pi = in->project_inode(mdr);
   {
     std::string t;
-    dn->make_path_string(t, true);
+    dn->make_stray_prior_path(t);
     dout(20) << " stray_prior_path = " << t << dendl;
     pi.inode->stray_prior_path = std::move(t);
   }
@@ -10404,7 +10404,7 @@ void Server::_rename_prepare(const MDRequestRef& mdr,
       tpi->change_attr++;
       {
         std::string t;
-        destdn->make_path_string(t, true);
+        destdn->make_stray_prior_path(t);
 
 	/* Log only 10 final components fo the path to since logging entire
 	 * path is not useful and also reduces readability. */

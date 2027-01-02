@@ -791,6 +791,19 @@ options:
   max: 100
   flags:
   - runtime
+- name: mds_bal_pop_interval
+  type: float
+  level: dev
+  desc: Interval in seconds between updates of the popularity of the ancestors
+    of the directories that requests hit
+  long_desc: Updating every ancestor for every request costs as much as the
+    directory is deep.  The hits are collected for this long, and then added up
+    the tree at once.  With 0 every request updates every ancestor.
+  default: 0.25
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_bal_sample_interval
   type: float
   level: advanced
@@ -912,6 +925,36 @@ options:
   services:
   - mds
   with_legacy: true
+- name: mds_cache_ancestry
+  type: bool
+  level: dev
+  desc: Cache what an inode's authority and snaprealm are, instead of walking up its parents every time
+  default: true
+  services:
+  - mds
+  flags:
+  - runtime
+- name: mds_cache_ancestry_verify
+  type: bool
+  level: dev
+  desc: Check every cached authority and snaprealm against a walk up the parents
+  long_desc: With mds_cache_ancestry on, every time a cached authority or
+    snaprealm is used, also walk up the parents and abort if the two differ.
+    For testing only; it costs the walk the cache saves.
+  default: false
+  services:
+  - mds
+  flags:
+  - runtime
+- name: mds_lazy_quarantine_path
+  type: bool
+  level: dev
+  desc: Build an inode's path for the quarantine cap check only when the inode is under quarantine
+  default: true
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_allow_batched_ops
   type: bool
   level: advanced

@@ -539,6 +539,16 @@ void EMetaBlob::add_dir_context(CDir *dir, int mode)
 		 << *diri << dendl;
 	maybenot = true;
       }
+
+      // From here on all that matters is what the subtree root is like, so
+      // don't walk there if that is known.
+      if (maybenot && CInode::cache_ancestry.load(std::memory_order_relaxed) &&
+	  mds->mdcache->is_in_unambiguous_auth_subtree(dir)) {
+	dout(20) << "EMetaBlob::add_dir_context(" << dir << ") in unambig auth subtree, don't need "
+		 << maybe << dendl;
+	maybe.clear();
+	break;
+      }
     }
 
     if (!parent)

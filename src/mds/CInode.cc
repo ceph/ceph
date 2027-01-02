@@ -1112,34 +1112,60 @@ void CInode::make_path_string(string& s, bool projected,
 			      const CDentry *use_parent,
 			      int path_comp_count) const
 {
-  if (!use_parent) {
-    use_parent = projected ? get_projected_parent_dn() : parent;
+  // no recursion here: nothing limits how deep a tree is
+  std::vector<const CDentry*> dns;
+  const CInode *in = this;
+  const CDentry *dn = use_parent;
+  if (!dn)
+    dn = projected ? get_projected_parent_dn() : parent;
+  while (dn && path_comp_count != 0) {
+    if (path_comp_count > 0)
+      --path_comp_count;
+    dns.push_back(dn);
+    if (!dn->get_dir())
+      break;
+    in = dn->get_dir()->get_inode();
+    dn = projected ? in->get_projected_parent_dn() : in->parent;
   }
 
-  if (use_parent) {
-    if (path_comp_count == -1) {
-      use_parent->make_path_string(s, projected, path_comp_count);
-    } else if (path_comp_count >= 1) {
-      --path_comp_count;
-      use_parent->make_path_string(s, projected, path_comp_count);
-    } else if (path_comp_count == 0) {
-      // this indicates that path has been shortened.
-      s = "...";
-      return;
-    }
-  } else if (is_root()) {
+  if (dn && path_comp_count == 0) {
+    // this indicates that path has been shortened.
+    s = "...";
+  } else if (dn) {
+    s = "???";
+  } else if (in->is_root()) {
     s = "";
-  } else if (is_mdsdir()) {
+  } else if (in->is_mdsdir()) {
     char t[40];
-    uint64_t eino(ino());
+    uint64_t eino(in->ino());
     eino -= MDS_INO_MDSDIR_OFFSET;
     snprintf(t, sizeof(t), "~mds%" PRId64, eino);
     s = t;
   } else {
     char n[40];
-    uint64_t eino(ino());
+    uint64_t eino(in->ino());
     snprintf(n, sizeof(n), "#%" PRIx64, eino);
     s += n;
+  }
+
+  for (auto it = dns.rbegin(); it != dns.rend(); ++it) {
+    s += "/";
+    s.append((*it)->get_name());
+  }
+}
+
+void CInode::make_path_prefix(string& s, bool projected, size_t len) const
+{
+  std::vector<const CDentry*> dns;
+  const CInode *in = this;
+  while (const CDentry *dn = projected ? in->get_projected_parent_dn() : in->parent) {
+    dns.push_back(dn);
+    in = dn->get_dir()->get_inode();
+  }
+  in->make_path_string(s, projected);
+  for (auto it = dns.rbegin(); it != dns.rend() && s.length() < len; ++it) {
+    s += "/";
+    s.append((*it)->get_name());
   }
 }
 
@@ -1164,13 +1190,24 @@ void CInode::make_trimmed_path_string(string& s, bool projected,
 
 void CInode::make_path(filepath& fp, bool projected, int path_comp_count) const
 {
-  const CDentry *use_parent = projected ? get_projected_parent_dn() : parent;
-  if (use_parent) {
-    ceph_assert(!is_base());
-    use_parent->make_path(fp, projected, path_comp_count);
-  } else {
-    fp = filepath(ino());
+  // no recursion here: nothing limits how deep a tree is
+  std::vector<const CDentry*> dns;
+  const CInode *in = this;
+  const CDentry *dn = projected ? get_projected_parent_dn() : parent;
+  while (dn && path_comp_count != 0) {
+    ceph_assert(!in->is_base());
+    if (path_comp_count > 0)
+      --path_comp_count;
+    dns.push_back(dn);
+    in = dn->get_dir()->get_inode();
+    dn = projected ? in->get_projected_parent_dn() : in->parent;
   }
+  if (dn)
+    fp.set_trimmed();
+  else
+    fp = filepath(in->ino());
+  for (auto it = dns.rbegin(); it != dns.rend(); ++it)
+    fp.push_dentry((*it)->get_name());
 }
 
 void CInode::name_stray_dentry(string& dname)
@@ -3204,20 +3241,140 @@ void CInode::auth_unpin(void *by)
 
 // authority
 
+std::atomic<uint64_t> CInode::ancestry_gen{1};
+std::atomic<bool> CInode::cache_ancestry{true};
+std::atomic<bool> CInode::verify_ancestry{false};
+
 mds_authority_t CInode::authority() const
 {
   if (inode_auth.first >= 0) 
     return inode_auth;
 
-  if (parent)
-    return parent->dir->authority();
+  const uint64_t gen = ancestry_gen.load(std::memory_order_relaxed);
+  const bool cache = cache_ancestry.load(std::memory_order_relaxed);
+  if (cache && auth_cache_gen == gen) {
+    if (verify_ancestry.load(std::memory_order_relaxed)) [[unlikely]] {
+      if (mds_authority_t w = authority_walk(); w != auth_cache) {
+        // not *this: printing an inode calls authority() again
+        derr << __func__ << " cached " << auth_cache << " != " << w
+             << " found walking up, on " << ino() << dendl;
+        ceph_abort_msg("stale CInode::authority() cache");
+      }
+    }
+    return auth_cache;
+  }
 
-  // new items that are not yet linked in (in the committed plane) belong
-  // to their first parent.
-  if (!projected_parent.empty())
-    return projected_parent.front()->dir->authority();
+  mds_authority_t a = find_authority(cache, gen);
+  if (cache && verify_ancestry.load(std::memory_order_relaxed)) [[unlikely]] {
+    // the walk may have stopped at the cached value of an ancestor
+    if (mds_authority_t w = authority_walk(); w != a) {
+      derr << __func__ << " found " << a << " != " << w
+	   << " found walking all the way up, on " << ino() << dendl;
+      ceph_abort_msg("stale CInode::authority() cache");
+    }
+  }
+  return a;
+}
 
-  return CDIR_AUTH_UNDEF;
+/*
+ * Walk up to the first dirfrag or inode that has its own authority, or,
+ * with cache set, to the first one that has a cached value.
+ *
+ * New items that are not yet linked in (in the committed plane) belong to
+ * their first parent, which is what get_oldest_parent_dn() returns.
+ */
+mds_authority_t CInode::find_authority(bool cache, uint64_t gen) const
+{
+  mds_authority_t a = CDIR_AUTH_UNDEF;
+  const CInode *in = this;
+  while (true) {
+    if (in->inode_auth.first >= 0) {
+      a = in->inode_auth;
+      break;
+    }
+    if (cache && in->auth_cache_gen == gen) {
+      a = in->auth_cache;
+      break;
+    }
+    const CDentry *pdn = in->get_oldest_parent_dn();
+    if (!pdn)
+      break;
+    const CDir *dir = pdn->get_dir();
+    if (dir->is_subtree_root()) {
+      a = dir->get_dir_auth();
+      break;
+    }
+    if (cache && dir->auth_cache_gen == gen) {
+      a = dir->auth_cache;
+      break;
+    }
+    in = dir->get_inode();
+  }
+  if (!cache)
+    return a;
+
+  // the same way again, to fill the caches up to where the walk stopped
+  in = this;
+  while (in->inode_auth.first < 0 && in->auth_cache_gen != gen) {
+    in->auth_cache = a;
+    in->auth_cache_gen = gen;
+    const CDentry *pdn = in->get_oldest_parent_dn();
+    if (!pdn)
+      break;
+    const CDir *dir = pdn->get_dir();
+    if (dir->is_subtree_root() || dir->auth_cache_gen == gen)
+      break;
+    dir->auth_cache = a;
+    dir->auth_cache_gen = gen;
+    in = dir->get_inode();
+  }
+  return a;
+}
+
+/*
+ * What authority() and find_snaprealm() return below this inode depends
+ * on get_oldest_parent_dn() only.  Committing a projected link of a new
+ * inode, or projecting another link of an inode that has one, does not
+ * change that.
+ */
+void CInode::parent_changed(const CDentry *old)
+{
+  if (get_oldest_parent_dn() == old)
+    return;
+
+  auth_cache_gen = 0;
+  realm_cache_gen = 0;
+  if (has_inodes_below()) {
+    ancestry_changed();
+    return;
+  }
+  for (const auto& p : dirfrags) {
+    p.second->auth_cache_gen = 0;
+    p.second->root_cache_gen = 0;
+  }
+}
+
+/*
+ * An inode is below a dirfrag if a dentry links to it, or will once a
+ * create commits.  The latter projects the fnode until then.
+ */
+bool CInode::has_inodes_below() const
+{
+  for (const auto& p : dirfrags) {
+    const CDir *dir = p.second;
+    if (dir->get_num_head_items() || dir->get_num_snap_items() ||
+	dir->is_projected())
+      return true;
+  }
+  return false;
+}
+
+// a snaprealm is opened or closed here
+void CInode::realm_changed()
+{
+  realm_cache_gen = 0;
+  if (has_inodes_below())
+    ancestry_changed();
 }
 
 
@@ -3373,6 +3530,7 @@ void CInode::open_snaprealm(bool nosplit)
   if (!snaprealm) {
     SnapRealm *parent = find_snaprealm();
     snaprealm = new SnapRealm(mdcache, this);
+    realm_changed();
     if (parent) {
       dout(10) << __func__ << " " << *snaprealm
 	       << " parent is " << *parent
@@ -3389,6 +3547,7 @@ void CInode::close_snaprealm(bool nojoin)
 {
   if (snaprealm) {
     dout(15) << __func__ << " " << *snaprealm << dendl;
+    realm_changed();
     if (snaprealm->parent) {
       snaprealm->parent->open_children.erase(snaprealm);
       //if (!nojoin)
@@ -3400,6 +3559,62 @@ void CInode::close_snaprealm(bool nojoin)
 }
 
 SnapRealm *CInode::find_snaprealm() const
+{
+  if (snaprealm)
+    return snaprealm;
+
+  const uint64_t gen = ancestry_gen.load(std::memory_order_relaxed);
+  const bool cache = cache_ancestry.load(std::memory_order_relaxed);
+  if (cache && realm_cache_gen == gen) {
+    if (verify_ancestry.load(std::memory_order_relaxed)) [[unlikely]]
+      verify_realm_cache(realm_cache);
+    return realm_cache;
+  }
+
+  // walk up to the nearest realm, or to an ancestor that knows it
+  SnapRealm *r = nullptr;
+  const CInode *cur = this;
+  while (true) {
+    const CDentry *pdn = cur->get_oldest_parent_dn();
+    if (!pdn)
+      break;
+    cur = pdn->get_dir()->get_inode();
+    if (cur->snaprealm) {
+      r = cur->snaprealm;
+      break;
+    }
+    if (cache && cur->realm_cache_gen == gen) {
+      r = cur->realm_cache;
+      break;
+    }
+  }
+
+  if (cache) {
+    if (verify_ancestry.load(std::memory_order_relaxed)) [[unlikely]]
+      verify_realm_cache(r);
+    // fill the caches up to where the walk stopped
+    for (cur = this; !cur->snaprealm && cur->realm_cache_gen != gen; ) {
+      cur->realm_cache = r;
+      cur->realm_cache_gen = gen;
+      const CDentry *pdn = cur->get_oldest_parent_dn();
+      if (!pdn)
+	break;
+      cur = pdn->get_dir()->get_inode();
+    }
+  }
+  return r;
+}
+
+void CInode::verify_realm_cache(SnapRealm *r) const
+{
+  if (SnapRealm *w = find_snaprealm_walk(); w != r) {
+    derr << __func__ << " cached " << r << " != " << w
+         << " found walking up, on " << ino() << dendl;
+    ceph_abort_msg("stale CInode::find_snaprealm() cache");
+  }
+}
+
+SnapRealm *CInode::find_snaprealm_walk() const
 {
   const CInode *cur = this;
   while (!cur->snaprealm) {
@@ -3533,11 +3748,8 @@ bool CInode::try_drop_loner()
     set_loner_cap(-1);
     return true;
   }
-  auto fs_name = mdcache->mds->get_mds_map()->get_fs_name();
-  std::string path;
-  make_path_string(path, true);
   auto session = mdcache->mds->sessionmap.get_session(entity_name_t::CLIENT(cap->get_client().v));
-  bool has_qtine_auth_caps = session->auth_caps.quarantine_access_in_caps(fs_name, path);
+  bool has_qtine_auth_caps = has_quarantine_access(session);
 
   int other_allowed = get_caps_allowed_by_type(has_qtine_auth_caps, CAP_ANY);
   if (!cap ||
@@ -3759,6 +3971,25 @@ void CInode::export_client_caps(map<client_t,Capability::Export>& cl)
   }
 }
 
+std::atomic<bool> CInode::lazy_quarantine_path{true};
+
+/*
+ * Whether this session's auth caps grant quarantine access to this inode.
+ * That only matters for an inode under quarantine (see
+ * get_caps_quarantine_mask()), and building the inode's path for the cap
+ * match is not cheap, so don't do it otherwise.
+ */
+bool CInode::has_quarantine_access(Session *session) const
+{
+  if (lazy_quarantine_path.load(std::memory_order_relaxed) &&
+      !is_under_quarantine())
+    return false;
+  std::string path;
+  make_path_string(path, true);
+  return session->auth_caps.quarantine_access_in_caps(
+    mdcache->mds->get_mds_map()->get_fs_name(), path);
+}
+
 int CInode::get_caps_quarantine_mask(bool has_qtine_auth_caps) const
 {
   if (is_under_quarantine()) {
@@ -3836,10 +4067,7 @@ int CInode::get_caps_careful(bool has_qtine_auth_caps) const
 int CInode::get_xlocker_mask(client_t client) const
 {
   Session *session = mdcache->mds->sessionmap.get_session(entity_name_t::CLIENT(client.v));
-  auto fs_name = mdcache->mds->get_mds_map()->get_fs_name();
-  std::string path;
-  make_path_string(path, true);
-  bool has_qtine_auth_caps = session->auth_caps.quarantine_access_in_caps(fs_name, path);
+  bool has_qtine_auth_caps = has_quarantine_access(session);
 
   return get_caps_quarantine_mask(has_qtine_auth_caps) & get_caps_quiesce_mask() & (
     (filelock.gcaps_xlocker_mask(client) << CEPH_CAP_SFILE) |
@@ -3854,11 +4082,7 @@ int CInode::get_caps_allowed_for_client(Session *session, Capability *cap,
 {
   client_t client = session->get_client();
   int allowed;
-  std::string path;
-
-  make_path_string(path, true);
-  auto fs_name = mdcache->mds->get_mds_map()->get_fs_name();
-  bool has_qtine_auth_caps = session->auth_caps.quarantine_access_in_caps(fs_name, path);
+  bool has_qtine_auth_caps = has_quarantine_access(session);
 
   if (client == get_loner()) {
     // as the loner, we get the loner_caps AND any xlocker_caps for things we have xlocked
@@ -4245,10 +4469,7 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
      * tracks caps per-snap and the mds does either per-interval or
      * multiversion.
      */
-    auto fs_name = mdcache->mds->get_mds_map()->get_fs_name();
-    std::string path;
-    make_path_string(path, true);
-    bool has_qtine_auth_caps = session->auth_caps.quarantine_access_in_caps(fs_name, path);
+    bool has_qtine_auth_caps = has_quarantine_access(session);
 
     ecap.caps = valid ? get_caps_allowed_by_type(has_qtine_auth_caps, CAP_ANY) : CEPH_STAT_CAP_INODE;
     if (last == CEPH_NOSNAP || is_any_caps())
@@ -5792,14 +6013,22 @@ void CInode::maybe_ephemeral_rand(double threshold)
     return;
   }
 
-  /* not precomputed? */
-  if (threshold < 0.0) {
-    threshold = get_ephemeral_rand();
-  }
-  if (threshold <= 0.0) {
+  if (threshold == 0.0) {
     return;
   }
   double n = ceph::util::generate_random_number(0.0, 1.0);
+  /* not precomputed? */
+  if (threshold < 0.0) {
+    /* It is never above the maximum, so most of the time there is no need to
+     * look for a random pin on all the parents. */
+    if (n > mdcache->export_ephemeral_random_max) {
+      return;
+    }
+    threshold = get_ephemeral_rand();
+    if (threshold <= 0.0) {
+      return;
+    }
+  }
 
   dout(15) << __func__ << " rand " << n << " <?= " << threshold
            << " " << *this << dendl;

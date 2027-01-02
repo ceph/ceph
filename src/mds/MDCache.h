@@ -394,6 +394,9 @@ class MDCache {
   void try_subtree_merge_at(CDir *root, std::set<CInode*> *to_eval, bool adjust_pop=true);
   void eval_subtree_root(CInode *diri);
   CDir *get_subtree_root(CDir *dir);
+  // for EMetaBlob::add_dir_context(): dir is below a subtree root of ours
+  // that has another authority above it, also with projected renames done
+  bool is_in_unambiguous_auth_subtree(CDir *dir);
   CDir *get_projected_subtree_root(CDir *dir);
   bool is_leaf_subtree(CDir *dir) {
     ceph_assert(subtrees.count(dir));
@@ -1431,6 +1434,8 @@ private:
   /* subtree keys and each tree's non-recursive nested subtrees (the "bounds") */
   std::map<CDir*,std::set<CDir*> > subtrees;
   std::map<CInode*,std::list<std::pair<CDir*,CDir*> > > projected_subtree_renames;  // renamed ino -> target dir
+  // how many of them do not go to a stray directory
+  uint64_t num_projected_dir_moves = 0;
 
   // -- requests --
   std::unordered_map<metareqid_t, MDRequestRef> active_requests;

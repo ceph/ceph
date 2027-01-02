@@ -766,6 +766,9 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   void make_trimmed_path_string(std::string& s, bool projected=false,
 				const CDentry *use_parent=NULL,
 				int path_comp_count=10) const;
+  // the path from the root, cut after the first component that makes it at
+  // least len long
+  void make_path_prefix(std::string& s, bool projected, size_t len) const;
   void make_path(filepath& s, bool projected=false,
 		 int path_comp_count=-1) const;
   void name_stray_dentry(std::string& dname);
@@ -892,6 +895,9 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   void open_snaprealm(bool no_split=false);
   void close_snaprealm(bool no_join=false);
   SnapRealm *find_snaprealm() const;
+  // the same, always walking up, for mds_cache_ancestry_verify
+  SnapRealm *find_snaprealm_walk() const;
+  void verify_realm_cache(SnapRealm *r) const;
   void encode_snap(ceph::buffer::list& bl);
   void decode_snap(ceph::buffer::list::const_iterator& p);
 
@@ -921,6 +927,9 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
 
   int get_caps_quiesce_mask() const;
   int get_caps_quarantine_mask(bool has_qtine_auth_caps) const;
+  bool has_quarantine_access(Session *session) const;
+  // mds_lazy_quarantine_path
+  static std::atomic<bool> lazy_quarantine_path;
 
   bool is_any_caps() { return !client_caps.empty(); }
   bool is_any_nonstale_caps() { return count_nonstale_caps(); }
@@ -980,6 +989,10 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
 
   // -- authority --
   mds_authority_t authority() const override;
+  // the same, always walking up, for mds_cache_ancestry_verify
+  mds_authority_t authority_walk() const {
+    return find_authority(false, 0);
+  }
 
   // -- auth pins --
   bool can_auth_pin(int *err_ret=nullptr) const override;
@@ -1014,11 +1027,15 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   void set_primary_parent(CDentry *p) {
     ceph_assert(parent == 0 ||
 	   g_conf().get_val<bool>("mds_hack_allow_loading_invalid_metadata"));
+    const CDentry *old = get_oldest_parent_dn();
     parent = p;
+    parent_changed(old);
   }
   void remove_primary_parent(CDentry *dn) {
     ceph_assert(dn == parent);
+    const CDentry *old = get_oldest_parent_dn();
     parent = 0;
+    parent_changed(old);
   }
   void add_remote_parent(CDentry *p);
   void remove_remote_parent(CDentry *p);
@@ -1027,13 +1044,47 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   }
 
   void push_projected_parent(CDentry *dn) {
+    const CDentry *old = get_oldest_parent_dn();
     projected_parent.push_back(dn);
+    parent_changed(old);
   }
   void pop_projected_parent() {
     ceph_assert(projected_parent.size());
+    const CDentry *old = get_oldest_parent_dn();
     parent = projected_parent.front();
     projected_parent.pop_front();
+    parent_changed(old);
   }
+
+  /*
+   * authority() and find_snaprealm() walk up the parent chain, to the
+   * subtree root and to the nearest snaprealm, which costs as many cache
+   * misses as the inode is deep, and they are called several times for
+   * every request.  Their results are cached on each inode and dirfrag,
+   * tagged with ancestry_gen, which goes up whenever anything happens that
+   * may change them for a whole subtree: a dirfrag's dir_auth or an
+   * inode's inode_auth changes, a directory with inodes below it in cache
+   * is linked somewhere else, or a snaprealm is opened or closed there.  A
+   * file or an empty directory has nothing below it, so then only its own
+   * caches are dropped (see parent_changed()).  Fragmenting a
+   * directory changes neither: its dentries stay under the same inode, in
+   * new dirfrags with the same dir_auth.
+   *
+   * A walk fills the caches of everything it passes, so after a bump the
+   * way up from a deep directory is walked once, not once for each inode
+   * below it.  The walks must not recurse: nothing limits how deep a tree
+   * is, but the stack is limited.
+   */
+  static std::atomic<uint64_t> ancestry_gen;
+  static std::atomic<bool> cache_ancestry;   // mds_cache_ancestry
+  static std::atomic<bool> verify_ancestry;  // mds_cache_ancestry_verify
+  static void ancestry_changed() {
+    ancestry_gen.fetch_add(1, std::memory_order_relaxed);
+  }
+  // old: what get_oldest_parent_dn() was before the change
+  void parent_changed(const CDentry *old);
+  void realm_changed();
+  bool has_inodes_below() const;
   bool is_parent_projected() const {
     return !projected_parent.empty();
   }
@@ -1239,6 +1290,12 @@ protected:
   mempool::mds_co::list<CDentry*>   projected_parent;   // for in-progress rename, (un)link, etc.
 
   mds_authority_t inode_auth = CDIR_AUTH_DEFAULT;
+  mds_authority_t find_authority(bool cache, uint64_t gen) const;
+  // see ancestry_gen
+  mutable uint64_t auth_cache_gen = 0;
+  mutable mds_authority_t auth_cache;
+  mutable uint64_t realm_cache_gen = 0;
+  mutable SnapRealm *realm_cache = nullptr;
 
   // -- distributed state --
   // file capabilities

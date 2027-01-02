@@ -1355,13 +1355,56 @@ void MDCache::map_dirfrag_set(const list<dirfrag_t>& dfs, set<CDir*>& result)
 CDir *MDCache::get_subtree_root(CDir *dir)
 {
   // find the underlying dir that delegates (or is about to delegate) auth
-  while (true) {
-    if (dir->is_subtree_root()) 
-      return dir;
-    dir = dir->get_inode()->get_parent_dir();
-    if (!dir) 
-      return 0;             // none
+  if (dir->is_subtree_root())
+    return dir;
+
+  // see CInode::ancestry_gen
+  const uint64_t gen = CInode::ancestry_gen.load(std::memory_order_relaxed);
+  const bool cache = CInode::cache_ancestry.load(std::memory_order_relaxed);
+  CDir *root = dir;
+  while (root && !root->is_subtree_root()) {
+    if (cache && root->root_cache_gen == gen) {
+      root = root->root_cache;
+      break;
+    }
+    root = root->get_inode()->get_parent_dir();
   }
+  // Committing the first link of an inode does not bump the generation, so
+  // a dirfrag below one that has none yet must not be cached.
+  if (!cache || !root)
+    return root;
+
+  if (CInode::verify_ancestry.load(std::memory_order_relaxed)) [[unlikely]] {
+    CDir *w = dir;
+    while (w && !w->is_subtree_root())
+      w = w->get_inode()->get_parent_dir();
+    if (w != root) {
+      derr << __func__ << " cached root is not the one found walking up, on "
+	   << dir->dirfrag() << dendl;
+      ceph_abort_msg("stale MDCache::get_subtree_root() cache");
+    }
+  }
+  for (CDir *d = dir; !d->is_subtree_root() && d->root_cache_gen != gen;
+       d = d->get_inode()->get_parent_dir()) {
+    d->root_cache = root;
+    d->root_cache_gen = gen;
+  }
+  return root;
+}
+
+bool MDCache::is_in_unambiguous_auth_subtree(CDir *dir)
+{
+  // A directory with something below it is being renamed: the projected
+  // parents may lead to another subtree.  (One that goes to a stray
+  // directory is empty.)
+  if (num_projected_dir_moves > 0)
+    return false;
+
+  CDir *root = get_subtree_root(dir);
+  if (!root || root->get_dir_auth().first != mds->get_nodeid())
+    return false;
+  const CDentry *parent = root->get_inode()->get_projected_parent_dn();
+  return !parent || parent->authority().first != mds->get_nodeid();
 }
 
 CDir *MDCache::get_projected_subtree_root(CDir *dir)
@@ -1465,6 +1508,8 @@ void MDCache::project_subtree_rename(CInode *diri, CDir *olddir, CDir *newdir)
   dout(10) << "project_subtree_rename " << *diri << " from " << *olddir
 	   << " to " << *newdir << dendl;
   projected_subtree_renames[diri].push_back(pair<CDir*,CDir*>(olddir, newdir));
+  if (!newdir->get_inode()->is_stray())
+    ++num_projected_dir_moves;
 }
 
 void MDCache::adjust_subtree_after_rename(CInode *diri, CDir *olddir, bool pop)
@@ -1480,6 +1525,10 @@ void MDCache::adjust_subtree_after_rename(CInode *diri, CDir *olddir, bool pop)
     ceph_assert(p->second.front().first == olddir);
     ceph_assert(p->second.front().second == newdir);
     p->second.pop_front();
+    if (!newdir->get_inode()->is_stray()) {
+      ceph_assert(num_projected_dir_moves > 0);
+      --num_projected_dir_moves;
+    }
     if (p->second.empty())
       projected_subtree_renames.erase(p);
   }
@@ -3929,6 +3978,7 @@ void MDCache::recalc_auth_bits(bool replay)
 
   if (root) {
     root->inode_auth.first = mds->mdsmap->get_root();
+    CInode::ancestry_changed();
     bool auth = mds->get_nodeid() == root->inode_auth.first;
     if (auth) {
       root->state_set(CInode::STATE_AUTH);
@@ -5257,9 +5307,11 @@ void MDCache::handle_cache_rejoin_ack(const cref_t<MMDSCacheRejoin> &ack)
 	add_inode(diri);
 	if (MDS_INO_MDSDIR(from) == p.first.ino) {
 	  diri->inode_auth = mds_authority_t(from, CDIR_AUTH_UNKNOWN);
+	  CInode::ancestry_changed();
 	  dout(10) << " add inode " << *diri << dendl;
 	} else {
 	  diri->inode_auth = CDIR_AUTH_DEFAULT;
+	  CInode::ancestry_changed();
 	  isolated_inodes.insert(diri);
 	  dout(10) << " unconnected dirfrag " << p.first << dendl;
 	}

@@ -248,6 +248,10 @@ public:
   // misc
   void make_trimmed_path_string(std::string& s, bool projected,
 				int path_comp_count=10) const;
+  // for inode_t::stray_prior_path, which is compared with the paths of auth
+  // caps only: the start of the path if it is longer than PATH_MAX, as it is
+  // journaled and stored with every directory removed from a deep tree
+  void make_stray_prior_path(std::string& s) const;
   void make_path_string(std::string& s, bool projected=false,
 		        int path_comp_count=-1) const;
   void make_path(filepath& fp, bool projected=false,
