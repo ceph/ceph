@@ -378,7 +378,8 @@ class Module(MgrModule):
         osdmap = self.get_osdmap()
         osdmap.get_epoch()
         osdmap.get_crush_version()
-        osdmap.dump()
+        assert all('read_balance' not in p for p in osdmap.dump()['pools'])
+        osdmap.dump(with_read_balance=True)
 
         inc = osdmap.new_incremental()
         osdmap.apply_incremental(inc)
