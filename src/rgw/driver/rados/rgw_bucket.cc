@@ -5,10 +5,15 @@
 #include "common/JSONFormatter.h"
 #include "common/errno.h"
 #include "include/function2.hpp"
+
+#include <unordered_set>
+#include <vector>
+
 #include "rgw_acl_s3.h"
 #include "rgw_tag_s3.h"
 
 #include "rgw_bucket.h"
+#include "rgw_multipart_index_check.h"
 #include "rgw_op.h"
 #include "rgw_bucket_sync.h"
 
@@ -376,16 +381,16 @@ static void dump_index_check(map<RGWObjCategory, RGWStorageStats> existing_stats
  * Looks for incomplete and damaged multipart uploads on a single
  * shard. While the parts are being uploaded, entries are kept in the
  * bucket index to track the components of the upload. There is one
- * ".meta" entry and the part entries, all with the same prefix in
- * their keys. If we find the part entries but not their corresponding
- * shared ".meta" entry we can safely remove the part entries from the
- * index shard.
+ * ".meta" entry and part entries named "<key>.<upload id>.<n>". A part
+ * that does not share that prefix with a ".meta" entry is an orphan and
+ * can be removed.
  *
- * We take advantage of the fact that since all entries for the same
- * upload have the same prefix, they're sequential in the index, with
- * the ".meta" coming last in the sequence. So we only need a small
- * window to track entries until either their ".meta" does or does not
- * come up.
+ * Two cases break a walk that pairs a part with the next ".meta" of the
+ * same prefix. Uploading a part again stores it as "<key>.<random>.<n>"
+ * (MultipartObjectProcessor), which never has its own ".meta". Another
+ * key can also sort between a part and its ".meta". The shard is listed
+ * fully before anything is reported or removed; see
+ * rgw::multipart_index::invalid_entries().
  */
 static int check_bad_index_multipart(rgw::sal::RadosStore* const rados_store,
 				     rgw::sal::Bucket* const bucket,
@@ -415,14 +420,14 @@ static int check_bad_index_multipart(rgw::sal::RadosStore* const rados_store,
   bool is_truncated = true;
   std::list<rgw_cls_bi_entry> entries_read;
 
-  // holds part entries w/o ".meta"
-  std::list<rgw_obj_index_key> entries_to_unlink;
+  // object name (no namespace) and its index key, in listing order
+  struct shard_entry {
+    std::string name;
+    rgw_obj_index_key index_key;
+  };
+  std::vector<shard_entry> shard_entries;
+  int list_error = 0;
 
-  // holds entries pending finding of ".meta"
-  std::list<rgw_obj_index_key> entries_window;
-
-  // tracks whether on same multipart upload or not
-  std::string prev_entry_prefix;
   do {
     entries_read.clear();
     ret = store->bi_list(bs, "", marker, -1,
@@ -430,6 +435,7 @@ static int check_bad_index_multipart(rgw::sal::RadosStore* const rados_store,
     if (ret < 0) {
       ldpp_dout(dpp, -1) << "ERROR bi_list(): " << cpp_strerror(-ret) <<
 	dendl;
+      list_error = ret;
       break;
     }
 
@@ -462,66 +468,51 @@ static int check_bad_index_multipart(rgw::sal::RadosStore* const rados_store,
 	continue;
       }
 
-      const std::string entry_prefix = name.substr(0, period);
-      const std::string entry_suffix = name.substr(1 + period);
-
-      // the entries for a given multipart upload will appear
-      // sequentially with the ".meta" will being the last. So we'll
-      // cache the entries until we either find the "meta" entry or
-      // switch to a different upload
-      if (entry_suffix == "meta") {
-	if (entry_prefix != prev_entry_prefix) {
-	  entries_to_unlink.insert(entries_to_unlink.end(),
-				   entries_window.cbegin(),
-				   entries_window.cend());
-	}
-
-	// either way start over
-	entries_window.clear();
-	prev_entry_prefix.clear();
-      } else {
-	if (entry_prefix != prev_entry_prefix) {
-	  entries_to_unlink.insert(entries_to_unlink.end(),
-				   entries_window.cbegin(),
-				   entries_window.cend());
-	  entries_window.clear();
-	  prev_entry_prefix = entry_prefix;
-	}
-
-	// create an rgw_obj_index_key to store in window
-	rgw_obj_index_key obj_index_key;
-	obj_key.get_index_key(&obj_index_key);
-	entries_window.push_back(obj_index_key);
-      }
-
-      // check if this is a good point for intermediate index clean-up
-      if (entries_to_unlink.size() >= listing_max_entries) {
-	dump_multipart_index_results(entries_to_unlink,
-				     flusher.get_formatter());
-	if (fix_index) {
-	  store->remove_objs_from_index(dpp, bucket->get_info(),
-					entries_to_unlink);
-	}
-	entries_to_unlink.clear();
-      }
+      shard_entry ent;
+      ent.name = name;
+      obj_key.get_index_key(&ent.index_key);
+      shard_entries.push_back(std::move(ent));
     } // for
   } while (is_truncated);
 
-  // any entries left over at the end can be unlinked
-  entries_to_unlink.insert(entries_to_unlink.end(),
-			   entries_window.cbegin(),
-			   entries_window.cend());
-  entries_window.clear();
-
-  if (! entries_to_unlink.empty()) {
-    dump_multipart_index_results(entries_to_unlink,
-				 flusher.get_formatter());
-    if (fix_index) {
-      store->remove_objs_from_index(dpp, bucket->get_info(),
-				    entries_to_unlink);
-    }
-    entries_to_unlink.clear();
+  // A partial listing can hide a ".meta" that would keep a live part.
+  if (list_error < 0) {
+    flusher.flush();
+    return 0;
   }
+
+  std::vector<std::string> names;
+  names.reserve(shard_entries.size());
+  for (const auto& ent : shard_entries) {
+    names.push_back(ent.name);
+  }
+  const auto invalid =
+      rgw::multipart_index::invalid_entries(names);
+  const std::unordered_set<std::string> invalid_names(invalid.begin(),
+						      invalid.end());
+
+  std::list<rgw_obj_index_key> entries_to_unlink;
+  auto report_and_maybe_remove = [&](std::list<rgw_obj_index_key>& entries) {
+    if (entries.empty()) {
+      return;
+    }
+    dump_multipart_index_results(entries, flusher.get_formatter());
+    if (fix_index) {
+      store->remove_objs_from_index(dpp, bucket->get_info(), entries);
+    }
+    entries.clear();
+  };
+
+  for (const auto& ent : shard_entries) {
+    if (!invalid_names.contains(ent.name)) {
+      continue;
+    }
+    entries_to_unlink.push_back(ent.index_key);
+    if (entries_to_unlink.size() >= listing_max_entries) {
+      report_and_maybe_remove(entries_to_unlink);
+    }
+  }
+  report_and_maybe_remove(entries_to_unlink);
 
   flusher.flush();
 
