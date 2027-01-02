@@ -1,0 +1,24 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Cloud transitions now preserve the original part lengths of encrypted
+          objects created with S3 Multipart Upload. Earlier releases could discard
+          those lengths during transition, so restored objects returned corrupted
+          data (AES-CBC) or failed to decrypt (AES-GCM). Already-transitioned
+          objects with missing lengths remain affected.
+        - |
+          Encrypted objects are skipped during cloud-s3 lifecycle transitions when
+          `retain_head_object` is false, preserving their encryption attributes.
+        - |
+          Cloud-s3 lifecycle transitions now upload unencrypted compressed objects
+          decompressed.
+    upgrade:
+      notes:
+        - |
+          If RGW lifecycle rules transition objects to a cloud-s3 storage class,
+          keep lifecycle off (`rgw_enable_lc_threads=false`) on every cluster in the
+          zonegroup until all radosgw daemons run this release, then re-enable it and
+          restart them. An older radosgw transitioning a compressed object that a
+          newer one transitioned or restored can leave it unreadable after restore.
