@@ -110,4 +110,4 @@ daemon on the host.
 .. Need to be external links because the doc/releases pages are not in
    stable branches and we want to always use the main branch version
 .. _Ceph Releases (index): https://docs.ceph.com/en/latest/releases/
-.. _Ceph Releases (general): https://docs.ceph.com/en/latest/releases/general/
+.. _Ceph Releases (general): https://docs.ceph.com/en/latest/releases/

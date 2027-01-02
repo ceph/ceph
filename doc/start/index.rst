@@ -91,5 +91,5 @@ Read these before you install anything.
 
 .. Need to be external links because the doc/releases pages are not in
    stable branches and we want to always use the main branch version
-.. _Ceph Releases: https://docs.ceph.com/en/latest/releases/general/
+.. _Ceph Releases: https://docs.ceph.com/en/latest/releases/
 .. _Active Releases: https://docs.ceph.com/en/latest/releases/#active-releases
