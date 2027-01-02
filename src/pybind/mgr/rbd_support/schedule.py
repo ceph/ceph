@@ -329,13 +329,21 @@ class Schedule:
 
     def add(self,
             interval: Interval,
-            start_time: Optional[StartTime] = None) -> None:
-        self.items.add((interval, start_time))
+            start_time: Optional[StartTime] = None) -> bool:
+        item = (interval, start_time)
+        if item in self.items:
+            return False
+        self.items.add(item)
+        return True
 
     def remove(self,
                interval: Interval,
-               start_time: Optional[StartTime] = None) -> None:
-        self.items.discard((interval, start_time))
+               start_time: Optional[StartTime] = None) -> bool:
+        item = (interval, start_time)
+        if item not in self.items:
+            return False
+        self.items.remove(item)
+        return True
 
     @staticmethod
     def _compute_phase_offset_minutes(entity_id: str, period_minutes: int) -> int:
@@ -535,34 +543,45 @@ class Schedules:
     def add(self,
             level_spec: LevelSpec,
             interval: str,
-            start_time: Optional[str]) -> None:
+            start_time: Optional[str]) -> bool:
+        """
+        Returns False if the schedule was already in place, in which case
+        nothing is changed.
+        """
         schedule = self.schedules.get(level_spec.id, Schedule(level_spec.name))
-        schedule.add(Interval.from_string(interval),
-                     StartTime.from_string(start_time))
+        if not schedule.add(Interval.from_string(interval),
+                            StartTime.from_string(start_time)):
+            return False
         self.schedules[level_spec.id] = schedule
         self.level_specs[level_spec.id] = level_spec
         self.save(level_spec, schedule)
+        return True
 
     def remove(self,
                level_spec: LevelSpec,
                interval_str: Optional[str],
-               start_time_str: Optional[str]) -> None:
-        # from_string() may raise, so call it before popping the schedule (and
-        # unconditionally to ensure that invalid interval or start time always
-        # leads to an error)
+               start_time_str: Optional[str]) -> bool:
+        """
+        Returns False if there was no matching schedule, in which case
+        nothing is changed.
+        """
+        # call from_string() unconditionally to ensure that invalid interval
+        # or start time always leads to an error, even if there is no schedule
+        # to remove
         interval = Interval.from_string(interval_str) if interval_str else None
         start_time = StartTime.from_string(start_time_str)
-        schedule = self.schedules.pop(level_spec.id, None)
-        if schedule:
-            if interval is None:
-                schedule = None
-            else:
-                schedule.remove(interval, start_time)
-                if schedule:
-                    self.schedules[level_spec.id] = schedule
-            if not schedule:
-                del self.level_specs[level_spec.id]
+        schedule = self.schedules.get(level_spec.id)
+        if not schedule:
+            return False
+        if interval is None:
+            schedule = None
+        elif not schedule.remove(interval, start_time):
+            return False
+        if not schedule:
+            del self.schedules[level_spec.id]
+            del self.level_specs[level_spec.id]
         self.save(level_spec, schedule)
+        return True
 
     def find(self,
              pool_id: str,
