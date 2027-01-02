@@ -79,7 +79,7 @@ maybe_kill() {
 do_killcephadm() {
     local FSID=$($CEPH_BIN/ceph -c $conf_fn fsid)
     if [ -n "$FSID" ]; then
-        sudo $CEPHADM rm-cluster --fsid $FSID --force
+        $SUDO $CEPHADM rm-cluster --fsid $FSID --force
     fi
 }
 
@@ -104,7 +104,7 @@ do_umountall() {
       if [[ "$VSTART_IP_PORTS" == *"$IP_PORT1"* ]]
       then
         CEPH_MNT=${SRC_MNT_ARRAY[$((i+1))]}
-        [ -n "$CEPH_MNT" ] && sudo umount -f $CEPH_MNT
+        [ -n "$CEPH_MNT" ] && $SUDO umount -f $CEPH_MNT
       fi
     done
 
@@ -112,7 +112,7 @@ do_umountall() {
     num_of_ceph_mdss=$(ps -e | grep \ ceph-mds$ | wc -l)
     if test $num_of_ceph_mdss -ne 0; then
         CEPH_FUSE_MNTS=$("${CEPH_BIN}"/ceph -c $conf_fn tell mds.* client ls 2>/dev/null | grep mount_point | tr -d '",' | awk '{print $2}')
-        [ -n "$CEPH_FUSE_MNTS" ] && sudo umount -f $CEPH_FUSE_MNTS
+        [ -n "$CEPH_FUSE_MNTS" ] && $SUDO umount -f $CEPH_FUSE_MNTS
     fi
 }
 
@@ -186,7 +186,7 @@ if [ $stop_all -eq 1 ]; then
             # same goes for whitespace chars in names of the pools that
             # contain rbd images).
             DEV="$(echo "${DEV}" | tr -s '[:space:]' | awk '{ print $5 }')"
-            sudo "${CEPH_BIN}"/rbd device unmap "${DEV}" -c $conf_fn
+            $SUDO "${CEPH_BIN}"/rbd device unmap "${DEV}" -c $conf_fn
         done
 
         if [ -n "$("${CEPH_BIN}"/rbd device list -c $conf_fn)" ]; then
@@ -194,7 +194,7 @@ if [ $stop_all -eq 1 ]; then
         fi
     fi
 
-    daemons="$(sudo $CEPHADM ls 2> /dev/null)"
+    daemons="$($SUDO $CEPHADM ls 2> /dev/null)"
     if [ $? -eq 0 -a "$daemons" != "[]" ]; then
         do_killcephadm
     fi
