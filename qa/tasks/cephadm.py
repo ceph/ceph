@@ -670,6 +670,51 @@ def setup_ca_signed_keys(ctx, config):
     finally:
         pass
 
+def _wait_for_host_saved(ctx, cluster_name, bootstrap_remote, hostname):
+    """
+    Wait for cephadm to save a host it has just added.
+
+    cephadm saves the host's config-key entry when it first refreshes the
+    host, at the start of its next serve loop pass. On a new cluster the
+    pass running when the host is added can spend minutes pulling the
+    monitoring images, so allow 5 minutes.
+    """
+    try:
+        with contextutil.safe_while(sleep=5, timeout=300) as proceed:
+            while proceed():
+                # check host has been added
+                r = _shell(ctx, cluster_name, bootstrap_remote,
+                           ['ceph', 'orch', 'host', 'ls', '--format=json'],
+                           stdout=StringIO())
+                hosts = [node['hostname'] for node in json.loads(r.stdout.getvalue())]
+                # check host has been given config-key store entry
+                r = _shell(ctx, cluster_name, bootstrap_remote,
+                           ['ceph', 'config-key', 'ls'],
+                           stdout=StringIO())
+                key_entries = r.stdout.getvalue()
+                # check host has been added to config-key inventory entry
+                r = _shell(ctx, cluster_name, bootstrap_remote,
+                           ['ceph', 'config-key', 'get', 'mgr/cephadm/inventory'],
+                           stdout=StringIO())
+                stored_inventory = json.loads(r.stdout.getvalue())
+                if (
+                    hostname in hosts
+                    and  hostname in key_entries
+                    and hostname in stored_inventory
+                ):
+                    break
+                else:
+                    log.info(
+                        f'Host add for {hostname} incomplete\n'
+                        f'Host in host ls: {str(hostname in hosts)}\n'
+                        f'Host got config-key entry: {str(hostname in key_entries)}\n'
+                        f'Host in cephadm inventory config-key entry: {str(hostname in stored_inventory)}\n'
+                    )
+    except MaxWhileTries as e:
+        log.error(f'Hit timeout while adding host {hostname}: {str(e)}')
+        raise e
+
+
 @contextlib.contextmanager
 def ceph_bootstrap(ctx, config):
     """
@@ -855,40 +900,8 @@ def ceph_bootstrap(ctx, config):
                 'ceph', 'orch', 'host', 'add',
                 remote.shortname
             ])
-            try:
-                with contextutil.safe_while(sleep=5, tries=10) as proceed:
-                    while proceed():
-                        # check host has been added
-                        r = _shell(ctx, cluster_name, bootstrap_remote,
-                                   ['ceph', 'orch', 'host', 'ls', '--format=json'],
-                                   stdout=StringIO())
-                        hosts = [node['hostname'] for node in json.loads(r.stdout.getvalue())]
-                        # check host has been given config-key store entry
-                        r = _shell(ctx, cluster_name, bootstrap_remote,
-                                   ['ceph', 'config-key', 'ls'],
-                                   stdout=StringIO())
-                        key_entries = r.stdout.getvalue()
-                        # check host has been added to config-key inventory entry
-                        r = _shell(ctx, cluster_name, bootstrap_remote,
-                                   ['ceph', 'config-key', 'get', 'mgr/cephadm/inventory'],
-                                   stdout=StringIO())
-                        stored_inventory = json.loads(r.stdout.getvalue())
-                        if (
-                            remote.shortname in hosts
-                            and  remote.shortname in key_entries
-                            and remote.shortname in stored_inventory
-                        ):
-                            break
-                        else:
-                            log.info(
-                                f'Host add for {remote.shortname} incomplete\n'
-                                f'Host in host ls: {str(remote.shortname in hosts)}\n'
-                                f'Host got config-key entry: {str(remote.shortname in key_entries)}\n'
-                                f'Host in cephadm inventory config-key entry: {str(remote.shortname in stored_inventory)}\n'
-                            )
-            except MaxWhileTries as e:
-                log.error(f'Hit timeout while adding host {remote.shortname}: {str(e)}')
-                raise e
+            _wait_for_host_saved(ctx, cluster_name, bootstrap_remote,
+                                 remote.shortname)
 
         yield
 
