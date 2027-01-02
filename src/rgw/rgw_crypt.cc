@@ -3005,6 +3005,18 @@ int rgw_s3_prepare_decrypt(req_state* s, optional_yield y,
     return 0;
   }
 
+  if (attrs.count(RGW_ATTR_CRYPT_MODE)) {
+    /* a mode this gateway does not implement, e.g. one written by a newer
+     * radosgw in the same zone. Treating it as "not encrypted" would serve
+     * the stored ciphertext as data, copy it as plaintext, and store new
+     * multipart parts in the clear. */
+    ldpp_dout(s, 5) << "ERROR: object is encrypted with unsupported mode "
+                    << stored_mode << dendl;
+    s->err.message = "The object is encrypted with an algorithm this gateway "
+                     "does not support.";
+    return -ERR_NOT_IMPLEMENTED;
+  }
+
   /*no decryption*/
   return 0;
 }
