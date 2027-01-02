@@ -1322,9 +1322,11 @@ void rgw::auth::RoleApplier::modify_request_state(const DoutPrefixProvider *dpp,
       const rgw::IAM::Policy p(s->cct, policy_tenant, policy, false);
       s->iam_identity_policies.push_back(std::move(p));
     } catch (rgw::IAM::PolicyParseException& e) {
-      //Control shouldn't reach here as the policy has already been
-      //verified earlier
-      ldpp_dout(dpp, 20) << "failed to parse role policy: " << e.what() << dendl;
+      // the policy parsed when it was stored. carrying on without it would
+      // drop whatever it denies, so deny the request instead, as
+      // rgw_build_bucket_policies() does for a bucket policy
+      ldpp_dout(dpp, 0) << "ERROR: failed to parse role policy: " << e.what() << dendl;
+      throw -EACCES;
     }
   }
   for (const auto& arn : role.managed_policies) {
@@ -1333,9 +1335,11 @@ void rgw::auth::RoleApplier::modify_request_state(const DoutPrefixProvider *dpp,
         s->iam_identity_policies.push_back(std::move(*p));
       }
     } catch (rgw::IAM::PolicyParseException& e) {
-      //Control shouldn't reach here as the policy has already been
-      //verified earlier
-      ldpp_dout(dpp, 20) << "failed to parse role policy: " << e.what() << dendl;
+      // the policy parsed when it was stored. carrying on without it would
+      // drop whatever it denies, so deny the request instead, as
+      // rgw_build_bucket_policies() does for a bucket policy
+      ldpp_dout(dpp, 0) << "ERROR: failed to parse role policy: " << e.what() << dendl;
+      throw -EACCES;
     }
   }
 
@@ -1345,9 +1349,10 @@ void rgw::auth::RoleApplier::modify_request_state(const DoutPrefixProvider *dpp,
       const rgw::IAM::Policy p(s->cct, policy_tenant, policy, false);
       s->session_policies.push_back(std::move(p));
     } catch (rgw::IAM::PolicyParseException& e) {
-      //Control shouldn't reach here as the policy has already been
-      //verified earlier
-      ldpp_dout(dpp, 20) << "failed to parse token policy: " << e.what() << dendl;
+      // without its session policy the session would get all that the role
+      // allows
+      ldpp_dout(dpp, 0) << "ERROR: failed to parse session policy: " << e.what() << dendl;
+      throw -EACCES;
     }
   }
 
