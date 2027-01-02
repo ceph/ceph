@@ -557,6 +557,61 @@ TEST_F(TestMockLeaderWatcher, AcquireError) {
   leader_watcher.shut_down();
 }
 
+TEST_F(TestMockLeaderWatcher, AcquireErrorMissingObject) {
+  EXPECT_EQ(0, _rados->conf_set("rbd_mirror_leader_heartbeat_interval", "1"));
+  EXPECT_EQ(0, _rados->conf_set("rbd_mirror_leader_max_missed_heartbeats",
+                                "1"));
+
+  MockManagedLock mock_managed_lock;
+  MockInstances mock_instances;
+  MockListener listener;
+
+  expect_is_shutdown(mock_managed_lock);
+  expect_is_leader(mock_managed_lock);
+  expect_destroy(mock_managed_lock);
+
+  InSequence seq;
+
+  expect_construct(mock_managed_lock);
+  MockLeaderWatcher leader_watcher(m_mock_threads, m_local_io_ctx, &listener);
+
+  // Init: a missing leader object must not send it to get_locker(), which
+  // would report it unlocked and retry the acquire immediately.
+  ceph::mono_time failed_at;
+  ceph::mono_time retried_at;
+  C_SaferCond on_heartbeat_finish;
+  expect_is_leader(mock_managed_lock, false, false);
+  EXPECT_CALL(mock_managed_lock, try_acquire_lock(_))
+    .WillOnce(Invoke([&failed_at](Context *ctx) {
+                       failed_at = ceph::mono_clock::now();
+                       ctx->complete(-ENOENT);
+                     }));
+  EXPECT_CALL(mock_managed_lock, try_acquire_lock(_))
+    .WillOnce(Invoke([&retried_at](Context *ctx) {
+                       retried_at = ceph::mono_clock::now();
+                       ctx->complete(0);
+                     }));
+  expect_set_state_post_acquiring(mock_managed_lock);
+  expect_init(mock_instances, 0);
+  expect_acquire_notify(mock_managed_lock, listener, 0);
+  expect_unblock_listener(mock_instances);
+  expect_notify_heartbeat(mock_managed_lock, &on_heartbeat_finish);
+  expect_instances_acked(mock_instances);
+
+  ASSERT_EQ(0, leader_watcher.init());
+  ASSERT_EQ(0, on_heartbeat_finish.wait());
+  ASSERT_GE(retried_at - failed_at, std::chrono::milliseconds(500));
+
+  // Shutdown
+  expect_release_notify(mock_managed_lock, listener, 0);
+  expect_shut_down(mock_instances, 0);
+  expect_release_lock(mock_managed_lock, 0);
+  expect_shut_down(mock_managed_lock, true, 0);
+  expect_is_leader(mock_managed_lock, false, false);
+
+  leader_watcher.shut_down();
+}
+
 TEST_F(TestMockLeaderWatcher, Break) {
   EXPECT_EQ(0, _rados->conf_set("rbd_mirror_leader_heartbeat_interval", "1"));
   EXPECT_EQ(0, _rados->conf_set("rbd_mirror_leader_max_missed_heartbeats",
