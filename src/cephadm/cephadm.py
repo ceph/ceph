@@ -94,6 +94,7 @@ from cephadmlib.container_engines import (
     Podman,
     check_container_engine,
     find_container_engine,
+    probe_container_engine,
     normalize_container_id,
     parsed_container_mem_usage,
     pull_command,
@@ -3649,6 +3650,10 @@ def command_bootstrap(ctx):
         command_prepare_host(ctx)
     else:
         logger.info('Skip prepare_host')
+        # Packages, time sync, and hostname are skipped. Podman version
+        # is not: container setup reads it and crashes if it was never
+        # loaded.
+        probe_container_engine(ctx)
 
     logger.info('Cluster fsid: %s' % fsid)
     hostname = get_hostname()
@@ -6549,7 +6554,7 @@ def _get_parser():
     parser_bootstrap.add_argument(
         '--skip-prepare-host',
         action='store_true',
-        help='Do not prepare host')
+        help='Do not prepare host (container engine version is still checked)')
     parser_bootstrap.add_argument(
         '--orphan-initial-daemons',
         action='store_true',
