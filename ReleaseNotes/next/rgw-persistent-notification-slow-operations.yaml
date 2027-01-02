@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Fixed a bug where a persistent bucket notification could be lost when
+          the operation that triggered it, for example `PutObject`, `CopyObject`
+          or a lifecycle transition, took more than two minutes, even though the
+          operation itself succeeded. See
+          [issue 84018](https://tracker.ceph.com/issues/84018).
