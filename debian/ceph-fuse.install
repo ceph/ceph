@@ -1,5 +1,5 @@
 {usr/,}lib/systemd/system/ceph-fuse*
 usr/bin/ceph-fuse
-usr/sbin/mount.fuse.ceph sbin
+usr/sbin/mount.fuse.ceph
 usr/share/man/man8/ceph-fuse.8
 usr/share/man/man8/mount.fuse.ceph.8

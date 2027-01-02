@@ -31,7 +31,7 @@ usr/bin/rbd
 usr/bin/rbdmap
 usr/bin/rbd-replay*
 usr/bin/ceph-post-file
-usr/sbin/mount.ceph sbin
+usr/sbin/mount.ceph
 usr/lib/ceph/compressor/*
 usr/lib/ceph/denc/*
 usr/lib/ceph/crypto/* [amd64]
@@ -60,4 +60,4 @@ usr/share/ceph/known_hosts_drop.ceph.com
 usr/share/ceph/id_rsa_drop.ceph.com
 usr/share/ceph/id_rsa_drop.ceph.com.pub
 etc/ceph/rbdmap
-lib/udev/rules.d/50-rbd.rules
+usr/lib/udev/rules.d/50-rbd.rules
