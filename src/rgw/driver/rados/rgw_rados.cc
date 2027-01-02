@@ -3766,14 +3766,21 @@ done_cancel:
    * - existing object was rewritten (ECANCELED)
    * - nonexistent object was created (EEXIST)
    * - object was removed (ENOENT)
-   * should treat it as a success
+   *
+   * ECANCELED/EEXIST mean another writer left an object in place, so an
+   * unconditional PUT can treat the race as success. ENOENT means the head
+   * vanished (e.g. a concurrent conditional DeleteObject won) and our write
+   * did not land — map it to ERR_SERVICE_UNAVAILABLE (503) so clients retry;
+   * bare ENOENT would answer 404 NoSuchKey, which many PUT SDKs do not retry.
    */
   if (meta.if_match == NULL && meta.if_nomatch == NULL) {
-    if (r == -ECANCELED || r == -ENOENT || r == -EEXIST) {
+    if (r == -ECANCELED || r == -EEXIST) {
       if (meta.mtime) {
         *meta.mtime = meta.set_mtime;
       }
       r = 0;
+    } else if (r == -ENOENT) {
+      r = -ERR_SERVICE_UNAVAILABLE;
     }
   } else {
     if (meta.if_match != NULL) {
@@ -3813,7 +3820,8 @@ int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
   index_op.set_zones_trace(meta.zones_trace);
   
   // a guarded write expects the head it names; an exclusive create would
-  // recreate it if it was deleted meanwhile
+  // recreate it if it was deleted meanwhile. Unconditional puts still must
+  // not report success when the final cmpxattr fails with ENOENT.
   bool assume_noent = (meta.if_match == NULL && meta.if_nomatch == NULL &&
                        meta.id_tag_guard == nullptr);
   int r = 0;
