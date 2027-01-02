@@ -3698,6 +3698,62 @@ Traceback (most recent call last):
                 pass
 
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_deploy_osds_skips_osds_without_osdspec_affinity_tag(
+            self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        """
+        Legacy OSDs may lack the ceph.osdspec_affinity LVM tag entirely.
+        With a non-empty service_id they must be skipped, not raise KeyError.
+        """
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+        with with_host(cephadm_module, 'test', refresh_hosts=False):
+            cephadm_module.mock_store_set('_ceph_get', 'osd_map', {
+                'osds': [
+                    {'osd': i, 'up_from': 0, 'up': 0, 'uuid': f'uuid{i}'}
+                    for i in range(4)
+                ]
+            })
+            fsid = cephadm_module._cluster_fsid
+
+            def lv(osd_id, **extra_tags):
+                return [{
+                    'type': 'block',
+                    'tags': {
+                        'ceph.cluster_fsid': fsid,
+                        'ceph.osd_fsid': f'uuid{osd_id}',
+                        **extra_tags,
+                    },
+                }]
+
+            ceph_volume_lvm_list = {
+                '0': lv(0),                                      # tag key absent
+                '1': lv(1, **{'ceph.osdspec_affinity': ''}),     # empty value
+                '2': lv(2, **{'ceph.osdspec_affinity': 'None'}),  # literal "None"
+                '3': lv(3, **{'ceph.osdspec_affinity': 'foo'}),  # matches spec
+            }
+            deployed = []
+
+            async def _r_c(*args, **kwargs):
+                if 'ceph-volume' in args:
+                    if 'lvm' in args[3]:
+                        return json.dumps(ceph_volume_lvm_list), '', 0
+                    return '{}', '', 0
+                assert ['_orch', 'deploy'] in args
+                deployed.append(args[1])
+                return '{}', '', 0
+
+            _run_cephadm.reset_mock(return_value=True, side_effect=True)
+            _run_cephadm.side_effect = _r_c
+
+            out = cephadm_module.wait_async(
+                cephadm_module.osd_service.deploy_osd_daemons_for_existing_osds(
+                    'test',
+                    DriveGroupSpec(service_type='osd', service_id='foo'),
+                    replace_osd_ids=[]))
+
+            assert out == "Created osd(s) 3 on host 'test'"
+            assert deployed == ['osd.3']
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
     def test_osd_count(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
         _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
         dg = DriveGroupSpec(service_id='', data_devices=DeviceSelection(all=True))
