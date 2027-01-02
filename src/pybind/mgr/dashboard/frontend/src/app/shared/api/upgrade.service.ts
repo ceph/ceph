@@ -54,17 +54,19 @@ export class UpgradeService extends ApiClient {
   versionAvailableForUpgrades(upgradeInfo: UpgradeInfoInterface): UpgradeInfoInterface {
     let version = '';
     this.summaryService.subscribe((summary) => {
-      version = summary.version.replace(`${VERSION_PREFIX}`, '').split('-')[0];
+      version = summary.version.replace(VERSION_PREFIX, '').trim().split(/[-\s]/)[0];
     });
 
-    const upgradableVersions = upgradeInfo.versions.filter((targetVersion) => {
-      const cVersion = version.split('.');
-      const tVersion = targetVersion.split('.');
-      return (
-        cVersion[0] === tVersion[0] && (cVersion[1] < tVersion[1] || cVersion[2] < tVersion[2])
-      );
-    });
-    upgradeInfo.versions = upgradableVersions.sort();
+    const compareVersions = (a: string, b: string) =>
+      a.localeCompare(b, undefined, { numeric: true });
+    const major = version.split('.')[0];
+
+    upgradeInfo.versions = upgradeInfo.versions
+      .filter(
+        (targetVersion) =>
+          targetVersion.split('.')[0] === major && compareVersions(targetVersion, version) > 0
+      )
+      .sort(compareVersions);
     return upgradeInfo;
   }
 
