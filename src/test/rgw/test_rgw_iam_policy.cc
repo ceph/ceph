@@ -893,6 +893,44 @@ TEST_F(ManagedPolicyTest, AmazonS3ReadOnlyAccess)
   EXPECT_EQ(act, p->statements[0].action);
 }
 
+TEST_F(ManagedPolicyTest, NotLoadedForNonAccountUser)
+{
+  using ceph::encode;
+  const NoDoutPrefix dpp(cct.get(), ceph_subsys_rgw);
+
+  const std::map<std::string, std::string> inline_policies = {
+    {"GetObject", R"({"Version": "2012-10-17", "Statement": {
+        "Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}})"}};
+  rgw::IAM::ManagedPolicies managed;
+  managed.arns.insert("arn:aws:iam::aws:policy/AmazonS3FullAccess");
+  managed.arns.insert("arn:aws:iam::aws:policy/IAMFullAccess");
+
+  rgw::sal::Attrs attrs;
+  encode(inline_policies, attrs[RGW_ATTR_USER_POLICY]);
+  encode(managed, attrs[RGW_ATTR_MANAGED_POLICY]);
+
+  for (const std::string tenant : {"", "sometenant"}) {
+    RGWUserInfo info;
+    info.user_id = rgw_user{tenant, "someuser"};
+    std::optional<RGWAccountInfo> account;
+    std::vector<Policy> policies;
+    // a user outside an account needs no driver to load its policies
+    ASSERT_EQ(0, rgw::auth::load_account_and_policies(
+                     &dpp, null_yield, nullptr, info, attrs, account, policies));
+    EXPECT_FALSE(account);
+
+    // only the inline policy, its resource bound to the user's tenant
+    ASSERT_EQ(1u, policies.size());
+    ASSERT_EQ(1u, policies[0].statements.size());
+    const auto& statement = policies[0].statements[0];
+    Action_t act;
+    act[s3GetObject] = 1;
+    EXPECT_EQ(act, statement.action);
+    ASSERT_EQ(1u, statement.resource.size());
+    EXPECT_EQ(tenant, statement.resource.begin()->account);
+  }
+}
+
 const string PolicyTest::arbitrary_tenant = "arbitrary_tenant";
 string PolicyTest::example1 = R"(
 {
