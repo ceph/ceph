@@ -563,6 +563,45 @@ class TestClientRecovery(CephFSTestCase):
         self.mount_b.mount_wait()
         self.mount_b.run_shell(["ls", "subdir/childfile"])
 
+    def test_fsync_waits_for_flushing_caps(self):
+        """
+        That fsync waits for metadata that is already on its way to the MDS.
+        """
+        self.config_set('mon', 'mds_beacon_grace', 120)
+
+        # The chmod only dirties the caps of the client, which flushes them
+        # with a tick after client_caps_release_delay (5 s).  The MDS is
+        # stopped before that, so the flush is not acked.
+        p = self.mount_a._run_python(dedent("""
+            import os
+            import threading
+            import time
+
+            fd = os.open("{path}/file", os.O_CREAT | os.O_RDWR, 0o644)
+            os.write(fd, b"x")
+            os.fsync(fd)
+            os.mkdir("{path}/ready")
+            time.sleep(10)
+            os.fchmod(fd, 0o600)
+            time.sleep(10)
+            t = threading.Thread(target=os.fsync, args=(fd,))
+            t.start()
+            t.join(5)
+            print("waits" if t.is_alive() else "returned")
+            t.join()
+            """).format(path=self.mount_a.mountpoint))
+
+        self.wait_until_true(lambda: self.mount_a.run_shell(
+            ["test", "-d", "ready"], check_status=False).exitstatus == 0,
+            timeout=30)
+        self.fs.rank_signal(signal.SIGSTOP)
+        try:
+            time.sleep(30)
+        finally:
+            self.fs.rank_signal(signal.SIGCONT)
+        p.wait()
+        self.assertEqual(p.stdout.getvalue().strip(), "waits")
+
     def test_unmount_for_evicted_client(self):
         """Test if client hangs on unmount after evicting the client."""
         mount_a_client_id = self.mount_a.get_global_id()
