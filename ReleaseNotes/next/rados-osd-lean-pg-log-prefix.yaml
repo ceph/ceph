@@ -1,0 +1,13 @@
+release-notes:
+  section:
+    rados:
+      notes:
+        - |
+          With `debug_osd` below 20 (and its memory level not above its log
+          level), a PG's debug log lines print the full `pg[...]` state prefix
+          only when it changes, and at least every 1000 lines per PG; other
+          lines carry a compact `pg[<pgid>( v <last_update>) ... r=<role>
+          <state>]` prefix. `src/script/expand_pg_log_prefix.py` restores the
+          full prefix on every line. Tools that parse fields such as `les/c`,
+          `lpr=` or `crt=` out of `debug_osd = 10` logs should run that script
+          first.
