@@ -956,6 +956,8 @@ Options include:
 .. note:: You can specify time to a precision of minutes and seconds, but the
    specified time is stored only with a one-hour resolution.
 
+.. _rgw-show-usage:
+
 Show Usage
 ----------
 
@@ -974,6 +976,20 @@ ID, as in the following example command:
 .. prompt:: bash #
 
    radosgw-admin usage show --show-log-entries=false
+
+When the matching records include usage attributed to RGW accounts, the
+response includes ``account_summary`` alongside the existing user
+summary. Each entry has an ``account_id``, per-operation ``categories``, and a
+``total``. The same date and category filters apply. The account totals are a
+breakdown of the reported usage, not additional usage to add to the user
+summary. Omit the user and bucket filters for an account-wide view.
+
+Bucket requests are attributed to the bucket owner's account, except when the
+usage log charges the requester for a Requester Pays operation. In that case,
+the requester's account is used. Requests without a bucket use the requesting
+account. Legacy users without accounts and records written before account
+attribution are not included in ``account_summary``. For complete results,
+upgrade both the gateways and the OSDs that store the usage logs.
 
 .. note:: If ``usage show`` returns empty results even though usage logging is
    enabled and the cluster is active, verify that ``rgw_usage_max_shards`` is

@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin usage show` and the Admin Ops usage API now include a
+          separate `account_summary` for requests attributed to RGW accounts.
+          Usage recorded before the upgrade and the existing user summary are
+          unchanged.

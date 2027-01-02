@@ -11,16 +11,16 @@
 
 using namespace std;
 
-static void dump_usage_categories_info(Formatter *formatter, const rgw_usage_log_entry& entry, map<string, bool> *categories)
+static void dump_usage_categories_info(
+    Formatter* formatter, const map<string, rgw_usage_data>& usage_map,
+    const map<string, bool>* categories)
 {
   formatter->open_array_section("categories");
-  map<string, rgw_usage_data>::const_iterator uiter;
-  for (uiter = entry.usage_map.begin(); uiter != entry.usage_map.end(); ++uiter) {
-    if (categories && !categories->empty() && !categories->count(uiter->first))
+  for (const auto& [category, usage] : usage_map) {
+    if (categories && !categories->empty() && !categories->count(category))
       continue;
-    const rgw_usage_data& usage = uiter->second;
     formatter->open_object_section("entry");
-    formatter->dump_string("category", uiter->first);
+    formatter->dump_string("category", category);
     formatter->dump_unsigned("bytes_sent", usage.bytes_sent);
     formatter->dump_unsigned("bytes_received", usage.bytes_received);
     formatter->dump_unsigned("ops", usage.ops);
@@ -28,6 +28,51 @@ static void dump_usage_categories_info(Formatter *formatter, const rgw_usage_log
     formatter->close_section(); // entry
   }
   formatter->close_section(); // categories
+}
+
+static void dump_usage_total(Formatter* formatter, const rgw_usage_data& total,
+                             const rgw_s3select_usage_data& s3select)
+{
+  formatter->open_object_section("total");
+  formatter->dump_unsigned("bytes_sent", total.bytes_sent);
+  formatter->dump_unsigned("bytes_received", total.bytes_received);
+  formatter->dump_unsigned("ops", total.ops);
+  formatter->dump_unsigned("successful_ops", total.successful_ops);
+  formatter->dump_unsigned("bytes_processed", s3select.bytes_processed);
+  formatter->dump_unsigned("bytes_returned", s3select.bytes_returned);
+  formatter->close_section();
+}
+
+static void dump_account_summary(
+    Formatter* formatter, const map<string, rgw_usage_account_data>& accounts,
+    const map<string, bool>& categories)
+{
+  bool opened = false;
+  for (const auto& [id, usage] : accounts) {
+    rgw_usage_data total;
+    for (const auto& [category, data] : usage.categories) {
+      if (categories.empty() || categories.count(category)) {
+        total.aggregate(data);
+      }
+    }
+    const auto s3select = categories.empty() || categories.count("s3select")
+        ? usage.s3select : rgw_s3select_usage_data{};
+    if (!total.ops && !s3select.bytes_processed && !s3select.bytes_returned) {
+      continue;
+    }
+    if (!opened) {
+      formatter->open_array_section("account_summary");
+      opened = true;
+    }
+    formatter->open_object_section("account");
+    formatter->dump_string("account_id", id);
+    dump_usage_categories_info(formatter, usage.categories, &categories);
+    dump_usage_total(formatter, total, s3select);
+    formatter->close_section();
+  }
+  if (opened) {
+    formatter->close_section();
+  }
 }
 
 int RGWUsage::show(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver,
@@ -106,7 +151,7 @@ int RGWUsage::show(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver,
           formatter->dump_string("payer", payer);
         }
 
-        dump_usage_categories_info(formatter, entry, categories);
+        dump_usage_categories_info(formatter, entry.usage_map, categories);
 
         formatter->open_object_section("s3select");
         if (!categories || categories->empty() || categories->count("s3select")) {
@@ -132,29 +177,27 @@ int RGWUsage::show(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver,
 
   if (show_log_sum) {
     formatter->open_array_section("summary");
+    map<string, rgw_usage_account_data> account_summary;
     map<string, rgw_usage_log_entry>::iterator siter;
     for (siter = summary_map.begin(); siter != summary_map.end(); ++siter) {
       const rgw_usage_log_entry& entry = siter->second;
       formatter->open_object_section("user");
       formatter->dump_string("user", siter->first);
-      dump_usage_categories_info(formatter, entry, categories);
+      dump_usage_categories_info(formatter, entry.usage_map, categories);
       rgw_usage_data total_usage;
       entry.sum(total_usage, *categories);
-      formatter->open_object_section("total");
-      encode_json("bytes_sent", total_usage.bytes_sent, formatter);
-      encode_json("bytes_received", total_usage.bytes_received, formatter);
-      encode_json("ops", total_usage.ops, formatter);
-      encode_json("successful_ops", total_usage.successful_ops, formatter);
-      encode_json("bytes_processed", entry.s3select_usage.bytes_processed, formatter);
-      encode_json("bytes_returned", entry.s3select_usage.bytes_returned, formatter);
-      formatter->close_section(); // total
+      dump_usage_total(formatter, total_usage, entry.s3select_usage);
 
       formatter->close_section(); // user
 
       flusher.flush();
+      for (const auto& [id, usage] : entry.account_usage) {
+        account_summary[id].aggregate(usage);
+      }
     }
 
     formatter->close_section(); // summary
+    dump_account_summary(formatter, account_summary, *categories);
   }
 
   formatter->close_section(); // usage
