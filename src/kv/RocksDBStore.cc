@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <ctime>
@@ -1682,6 +1683,23 @@ void RocksDBStore::RocksDBTransactionImpl::put_bat(
   }
 }
 
+void RocksDBStore::RocksDBTransactionImpl::note_written(const string &prefix)
+{
+  if (!written_prefixes.empty() && written_prefixes.back() == prefix) {
+    return;
+  }
+  if (!wrote_under(prefix)) {
+    written_prefixes.push_back(prefix);
+  }
+}
+
+bool RocksDBStore::RocksDBTransactionImpl::wrote_under(
+  const string &prefix) const
+{
+  return std::find(written_prefixes.begin(), written_prefixes.end(),
+                   prefix) != written_prefixes.end();
+}
+
 string RocksDBStore::RocksDBTransactionImpl::get_summary_string(
   bool verbose) const
 {
@@ -1696,6 +1714,7 @@ void RocksDBStore::RocksDBTransactionImpl::set(
   const string &k,
   const bufferlist &to_set_bl)
 {
+  note_written(prefix);
   auto cf = db->get_cf_handle(prefix, k);
   if (cf) {
     put_bat(bat, cf, k, to_set_bl);
@@ -1710,6 +1729,7 @@ void RocksDBStore::RocksDBTransactionImpl::set(
   const char *k, size_t keylen,
   const bufferlist &to_set_bl)
 {
+  note_written(prefix);
   auto cf = db->get_cf_handle(prefix, k, keylen);
   if (cf) {
     string key(k, keylen);  // fixme?
@@ -1760,7 +1780,21 @@ void RocksDBStore::RocksDBTransactionImpl::rm_single_key(const string &prefix,
 void RocksDBStore::RocksDBTransactionImpl::rmkeys_by_prefix(const string &prefix)
 {
   auto p_iter = db->cf_handles.find(prefix);
-  if (p_iter == db->cf_handles.end()) {
+  if (wrote_under(prefix)) {
+    ldout(db->cct, 10) << __func__ << " batch wrote under " << prefix
+                       << ", resorting to DeleteRange" << dendl;
+    if (p_iter == db->cf_handles.end()) {
+      string endprefix = prefix;
+      endprefix.push_back('\x01');
+      bat.DeleteRange(db->default_cf,
+                      combine_strings(prefix, string()),
+                      combine_strings(endprefix, string()));
+    } else {
+      for (auto cf : p_iter->second.handles) {
+        bat.DeleteRange(cf, string(), "\xff\xff\xff\xff");
+      }
+    }
+  } else if (p_iter == db->cf_handles.end()) {
     uint64_t cnt = db->get_delete_range_threshold();
     bat.SetSavePoint();
     auto it = db->get_iterator(prefix);
@@ -1782,7 +1816,7 @@ void RocksDBStore::RocksDBTransactionImpl::rmkeys_by_prefix(const string &prefix
     for (auto cf : p_iter->second.handles) {
       uint64_t cnt = db->get_delete_range_threshold();
       bat.SetSavePoint();
-      auto it = db->new_shard_iterator(cf);
+      auto it = db->new_shard_iterator(cf, prefix, KeyValueDB::IteratorBounds());
       for (it->seek_to_first(); it->valid() && (--cnt) != 0; it->next()) {
 	bat.Delete(cf, it->key());
       }
@@ -1805,9 +1839,26 @@ void RocksDBStore::RocksDBTransactionImpl::rm_range_keys(const string &prefix,
                      << " enter prefix=" << prefix
                      << " start=" << pretty_binary_string(start)
 		     << " end=" << pretty_binary_string(end) << dendl;
+  if (start >= end) {
+    // Nothing is in this range, but RocksDB would fail the whole transaction
+    // for a DeleteRange with the end before the start
+    return;
+  }
   auto p_iter = db->cf_handles.find(prefix);
   uint64_t cnt = db->get_delete_range_threshold();
-  if (p_iter == db->cf_handles.end()) {
+  if (wrote_under(prefix)) {
+    ldout(db->cct, 10) << __func__ << " batch wrote under " << prefix
+                       << ", resorting to DeleteRange" << dendl;
+    if (p_iter == db->cf_handles.end()) {
+      bat.DeleteRange(db->default_cf,
+                      rocksdb::Slice(combine_strings(prefix, start)),
+                      rocksdb::Slice(combine_strings(prefix, end)));
+    } else {
+      for (auto cf : p_iter->second.handles) {
+        bat.DeleteRange(cf, rocksdb::Slice(start), rocksdb::Slice(end));
+      }
+    }
+  } else if (p_iter == db->cf_handles.end()) {
     uint64_t cnt0 = cnt;
     bat.SetSavePoint();
     auto it = db->get_iterator(prefix);
@@ -1872,6 +1923,7 @@ void RocksDBStore::RocksDBTransactionImpl::merge(
   const string &k,
   const bufferlist &to_set_bl)
 {
+  note_written(prefix);
   auto cf = db->get_cf_handle(prefix, k);
   if (cf) {
     // bufferlist::c_str() is non-constant, so we can't call c_str()
