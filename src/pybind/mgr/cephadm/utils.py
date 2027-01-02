@@ -37,7 +37,10 @@ class CephadmNoImage(Enum):
 CEPH_TYPES = ['mgr', 'mon', 'crash', 'osd', 'mds', 'rgw',
               'rbd-mirror', 'cephfs-mirror', 'ceph-exporter',
               'rgw-gap-list']
-GATEWAY_TYPES = ['iscsi', 'nfs', 'nvmeof', 'smb']
+# nvmeof is ahead of iscsi/nfs so a staggered --daemon-types nvmeof pass is
+# valid while leftover ceph-image gateways still exist. nvmeof does not
+# depend on iscsi/nfs; it still follows mgr/mon/osd (CEPH_TYPES).
+GATEWAY_TYPES = ['nvmeof', 'iscsi', 'nfs', 'smb']
 # rgw is a gateway too, but it uses the ceph container image and is therefore
 # listed in CEPH_TYPES, which also places it in the upgrade order. Use this
 # when you mean every gateway daemon type regardless of the image it uses.

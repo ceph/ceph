@@ -13,4 +13,5 @@ tasks:
       - ceph health detail
       - ceph versions | jq -e '.overall | length == 1'
       - ceph versions | jq -e '.overall | keys' | grep $sha1
+      - ceph orch ps --daemon-type nvmeof -f json | jq -e 'length > 0 and all(.status_desc == "running")'
       - ceph orch ls | grep 'osd'

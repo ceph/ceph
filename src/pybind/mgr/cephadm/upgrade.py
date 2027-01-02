@@ -562,6 +562,19 @@ class CephadmUpgrade:
             daemons = [d for d in daemons if d.hostname in self.upgrade_state.hosts]
         return daemons
 
+    def _upgrade_filter_includes_type(self, daemon_type: str) -> bool:
+        """True when --daemon-types/--services named this type. Full upgrade: False."""
+        assert self.upgrade_state is not None
+        if self.upgrade_state.daemon_types is not None:
+            return daemon_type in self.upgrade_state.daemon_types
+        if self.upgrade_state.services is not None:
+            prefix = daemon_type + '.'
+            return any(
+                svc == daemon_type or svc.startswith(prefix)
+                for svc in self.upgrade_state.services
+            )
+        return False
+
     def _get_bucket_scoped_osd_daemons(self) -> List[DaemonDescription]:
         assert self.upgrade_state is not None
         bset = self._get_osds_in_crush_bucket_names()
@@ -2358,7 +2371,15 @@ class CephadmUpgrade:
         num = 1
         if target_digests is None:
             target_digests = []
-        self._rotate_mgr_mon_auth_keys(target_image, target_digests)
+        # Key rotation redeploys mgr/mon. Skip it on a staggered pass that
+        # did not select those types (e.g. --daemon-types nvmeof).
+        if (
+            (self.upgrade_state.daemon_types is None
+             and self.upgrade_state.services is None)
+            or self._upgrade_filter_includes_type('mgr')
+            or self._upgrade_filter_includes_type('mon')
+        ):
+            self._rotate_mgr_mon_auth_keys(target_image, target_digests)
         for d_entry in to_upgrade:
             # d_entry[1] is True for redeploys, False for image upgrades.
             # For NON_CEPH_IMAGE_TYPES that are supported as --daemon-types
@@ -2875,7 +2896,20 @@ class CephadmUpgrade:
                     return False
 
         for d in daemons:
-            if d.daemon_type not in CEPH_IMAGE_TYPES:
+            if not d.daemon_type:
+                continue
+            if d.daemon_type in NON_CEPH_IMAGE_TYPES:
+                # Same criterion as _get_upgrade_info / _detect_need_upgrade:
+                # nvmeof is complete when deployed_by matches the target mgr.
+                if (
+                    d.daemon_type in SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES
+                    and not any(dig in target_digests for dig in (d.deployed_by or []))
+                ):
+                    logger.info(
+                        'Upgrade: Waiting for %s to be redeployed before completing',
+                        d.name(),
+                    )
+                    return False
                 continue
             if (
                 (self.mgr.use_repo_digest and d.matches_digests(target_digests))
@@ -3138,8 +3172,10 @@ class CephadmUpgrade:
                                 daemon_type) if d.name() not in need_upgrade_names]
                             _, ___, n2, ____ = self._detect_need_upgrade(dds, target_digests, target_image)
                             need_upgrade_deployer += n2
-                    else:
-                        # don't upgrade if ceph image daemons are not yet fully upgraded.
+                    elif not self._upgrade_filter_includes_type(daemon_type):
+                        # Full upgrade: wait until ceph-image daemons are done.
+                        # Do not drop the list when this staggered pass named
+                        # the type (nvmeof) — that no-op'd the gateway redeploy.
                         need_upgrade_deployer = []
 
             if any(d in target_digests for d in self.mgr.get_active_mgr_digests()):
