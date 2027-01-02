@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Fixed `CopyObject` from another zonegroup not checking the object's size
+          against the destination quota and `rgw_max_put_size`. Raise
+          `rgw_max_put_size` if users need to copy objects larger than 5 GiB between
+          zonegroups. See
+          [issue 85746](https://tracker.ceph.com/issues/85746).

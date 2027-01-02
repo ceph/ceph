@@ -6196,6 +6196,57 @@ def test_copy_obj_between_zonegroups(zonegroup):
             response = dest_zone.s3_client.get_object(Bucket=dest_bucket.name, Key=objname)
             assert_equal(response['Body'].read().decode('utf-8'), 'x' * size)
 
+@run_per_zonegroup
+def test_copy_obj_between_zonegroups_quota(zonegroup):
+    if len(realm.current_period.zonegroups) < 2:
+        raise SkipTest('need at least 2 zonegroups to run this test')
+
+    source_zone = ZonegroupConns(zonegroup).rw_zones[0]
+    source_bucket = source_zone.create_bucket(gen_bucket_name())
+    source_zone.s3_client.put_object(Bucket=source_bucket.name, Key='large', Body='x' * 12288)
+    source_zone.s3_client.put_object(
+        Bucket=source_bucket.name,
+        Key='encrypted',
+        Body='x' * 4096,
+        ServerSideEncryption='aws:kms',
+        SSEKMSKeyId='testkey-1'
+    )
+
+    meta_master_zone = realm.meta_master_zone()
+
+    for zg in realm.current_period.zonegroups:
+        if zg.name == zonegroup.name:
+            continue
+
+        dest_zone = ZonegroupConns(zg).rw_zones[0]
+        dest_bucket = dest_zone.create_bucket(gen_bucket_name())
+
+        cmd = ['quota', 'enable', '--max-size', '8192', '--bucket', dest_bucket.name] + meta_master_zone.zone_args()
+        cmd += ['--tenant', config.tenant, '--uid', user.id] if config.tenant else []
+        meta_master_zone.cluster.admin(cmd)
+        realm_meta_checkpoint(realm)
+
+        def copy_object(source_key, dest_key):
+            try:
+                dest_zone.s3_client.copy_object(
+                    Bucket=dest_bucket.name,
+                    CopySource=f'{source_bucket.name}/{source_key}',
+                    Key=dest_key
+                )
+                return 'OK'
+            except ClientError as e:
+                return e.response['Error']['Code']
+
+        assert_equal(copy_object('large', 'large'), 'QuotaExceeded')
+
+        # the quota counts the original size, so two encrypted objects fit
+        assert_equal(copy_object('encrypted', 'copy1'), 'OK')
+        assert_equal(copy_object('encrypted', 'copy2'), 'OK')
+        assert_equal(copy_object('encrypted', 'copy3'), 'QuotaExceeded')
+
+        response = dest_zone.s3_client.list_objects_v2(Bucket=dest_bucket.name)
+        assert_equal([o['Key'] for o in response['Contents']], ['copy1', 'copy2'])
+
 @allow_bucket_replication
 def test_bucket_replication_alt_user_delete_forbidden():
     zonegroup = realm.master_zonegroup()
