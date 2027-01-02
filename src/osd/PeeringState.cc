@@ -8575,7 +8575,7 @@ boost::statechart::result PeeringState::ReplicaActive::react(const MTrim& trim)
     // write can result in trim_to being ahead of crt
     trim_to = ps->pg_log.get_can_rollback_to();
   }
-  ps->pg_log.trim(trim.trim_to, ps->info, true, false, ps->pool.info.is_migration_src());
+  ps->pg_log.trim(trim_to, ps->info, true, false, ps->pool.info.is_migration_src());
   ps->dirty_info = true;
   return discard_event();
 }
