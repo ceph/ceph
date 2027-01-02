@@ -5469,8 +5469,9 @@ options:
 - name: bluestore_extent_map_inline_shard_prealloc_size
   type: size
   level: dev
-  desc: Preallocated buffer for inline shards
-  default: 256
+  desc: Bytes to preallocate for inline shards in each onode. Set to 0 to allocate
+    space on demand during encoding.
+  default: 0
   with_legacy: true
 - name: bluestore_debug_extent_map_encode_check
   type: bool

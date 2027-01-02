@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    bluestore:
+      notes:
+        - |
+          BlueStore now allocates space for inline extent maps on demand by
+          default. This reduces memory use when caching objects with sharded
+          extent maps. The default value of
+          `bluestore_extent_map_inline_shard_prealloc_size` changed from
+          256 bytes to 0.
