@@ -421,14 +421,27 @@ void RGWOp_User_Modify::execute(optional_yield y)
       return;
     }
     op_state.set_default_placement(target_rule);
+  } else if (!default_storage_class_str.empty()) {
+    // A storage class is validated against its placement target, so it
+    // cannot be set or cleared on its own.
+    ldpp_dout(this, 0) << "NOTICE: default-storage-class requires default-placement" << dendl;
+    op_ret = -EINVAL;
+    return;
+  } else if (s->info.args.exists("default-placement")) {
+    // Present but empty: clear the whole rule, storage class included.
+    // An absent parameter stays a no-change.
+    op_state.set_default_placement(rgw_placement_rule());
   }
 
   if (!placement_tags_str.empty()) {
     list<string> placement_tags_list;
     get_str_list(placement_tags_str, ",", placement_tags_list);
     op_state.set_placement_tags(placement_tags_list);
+  } else if (s->info.args.exists("placement-tags")) {
+    // Present but empty: clear the tag list. An absent parameter stays a no-change.
+    op_state.set_placement_tags(std::list<std::string>());
   }
-  
+
   if (!s->penv.site->is_meta_master()) {
     op_state.create_date.emplace();
     op_ret = fetch_access_keys_from_master(this, s, op_state.op_access_keys,
