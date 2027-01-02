@@ -2816,6 +2816,24 @@ EXPORT {
     def test_export_qos_bw_ops(self, qos_type, clust_bw_params, clust_ops_params, export_bw_params, export_ops_params):
         self._do_mock_test(self._do_test_export_qos_bw_ops, qos_type, clust_bw_params, clust_ops_params, export_bw_params, export_ops_params)
 
+    def _do_test_export_disable_qos_without_qos_block(self):
+        nfs_mod = Module('nfs', '', '')
+        export_mgr = ExportMgr(nfs_mod)
+        export = export_mgr._fetch_export(self.cluster_id, '/cephfs_a/')
+        assert export.qos_block is None
+        # Disabling BW or Ops on an export with no prior qos_block must not raise UnboundLocalError
+        export_mgr.disable_export_qos_bw(self.cluster_id, '/cephfs_a/')
+        assert export.qos_block is not None
+        assert export.qos_block.enable_qos is False
+        assert export.qos_block.bw_obj.enable_bw_ctrl is False
+
+        export_mgr.disable_export_qos_ops(self.cluster_id, '/cephfs_a/')
+        assert export.qos_block.enable_qos is False
+        assert export.qos_block.ops_obj.enable_iops_ctrl is False
+
+    def test_export_disable_qos_without_qos_block(self):
+        self._do_mock_test(self._do_test_export_disable_qos_without_qos_block)
+
     def _do_test_nfs_byok_export(self):
         nfs_mod = Module('nfs', '', '')
         conf = ExportMgr(nfs_mod)
