@@ -2499,6 +2499,11 @@ CtPtr ProtocolV2::handle_client_ident(ceph::bufferlist &payload)
     AsyncConnectionRef existing = messenger->lookup_conn(
       *connection->peer_addrs);
 
+    if (existing && !connection->may_take_over(*existing)) {
+      connection->lock.lock();
+      return _fault();
+    }
+
     if (existing &&
 	existing->protocol->proto_type != 2) {
       ldout(cct,1) << __func__ << " existing " << existing << " proto "
@@ -2558,6 +2563,11 @@ CtPtr ProtocolV2::handle_reconnect(ceph::bufferlist &payload)
 
   connection->lock.unlock();
   AsyncConnectionRef existing = messenger->lookup_conn(*connection->peer_addrs);
+
+  if (existing && !connection->may_take_over(*existing)) {
+    connection->lock.lock();
+    return _fault();
+  }
 
   if (existing &&
       existing->protocol->proto_type != 2) {

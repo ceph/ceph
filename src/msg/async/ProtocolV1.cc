@@ -2135,6 +2135,9 @@ CtPtr ProtocolV1::handle_connect_message_2() {
   if (existing == connection) {
     existing = nullptr;
   }
+  if (existing && !connection->may_take_over(*existing)) {
+    return _fault();
+  }
   if (existing && existing->protocol->proto_type != 1) {
     ldout(cct,1) << __func__ << " existing " << existing << " proto "
 		 << existing->protocol.get() << " version is "

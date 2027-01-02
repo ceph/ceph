@@ -1647,6 +1647,95 @@ TEST_P(MessengerTest, AuthTest) {
   client_msgr->wait();
 }
 
+struct NamingAuthClientServer : public DummyAuthClientServer {
+  EntityName name;
+  uint64_t global_id;
+
+  NamingAuthClientServer(const char *n = "", uint64_t gid = 0)
+    : DummyAuthClientServer(g_ceph_context), global_id(gid) {
+    name.from_str(n);
+    auth_registry.refresh_config();
+  }
+  int get_auth_request(Connection *con, AuthConnectionMeta *auth_meta,
+                       uint32_t *method, std::vector<uint32_t> *preferred_modes,
+                       bufferlist *out) override {
+    *method = CEPH_AUTH_CEPHX;
+    *preferred_modes = { CEPH_CON_MODE_CRC };
+    encode(name, *out);
+    encode(global_id, *out);
+    return 0;
+  }
+  int handle_auth_request(Connection *con, AuthConnectionMeta *auth_meta,
+                          bool more, uint32_t auth_method,
+                          const bufferlist& bl, bufferlist *reply) override {
+    auto p = bl.cbegin();
+    decode(con->peer_name, p);
+    decode(con->peer_global_id, p);
+    return 1;
+  }
+};
+
+static bool ping_answered(ConnectionRef con, FakeDispatcher& dispatcher,
+                          std::chrono::seconds timeout = 500s) {
+  EXPECT_EQ(con->send_message(new MPing()), 0);
+  std::unique_lock l{dispatcher.lock};
+  bool answered = dispatcher.cond.wait_for(l, timeout, [&] { return dispatcher.got_new; });
+  dispatcher.got_new = false;
+  return answered;
+}
+
+/**
+ * A client has a session with the server then a second connection that
+ * sends the same address reuses that session only if it comes from the same
+ * entity.
+ */
+TEST_P(MessengerTest, SessionReuseIdentityTest) {
+  NamingAuthClientServer auth_server;
+  NamingAuthClientServer entity_a("client.a", 1), entity_b("client.b", 2);
+  FakeDispatcher cli_dispatcher(false), second_cli_dispatcher(false), srv_dispatcher(true);
+  entity_addr_t bind_addr;
+  bind_addr.parse("v2:127.0.0.1");
+  // keep client sessions findable by their address, as the OSD does
+  server_msgr->set_default_policy(Messenger::Policy::stateless_registered_server(0));
+  server_msgr->set_auth_server(&auth_server);
+  server_msgr->bind(bind_addr);
+  server_msgr->add_dispatcher_head(&srv_dispatcher);
+  server_msgr->start();
+
+  client_msgr->set_auth_client(&entity_a);
+  client_msgr->add_dispatcher_head(&cli_dispatcher);
+  client_msgr->start();
+  ConnectionRef conn = client_msgr->connect_to(server_msgr->get_mytype(),
+                                               server_msgr->get_myaddrs());
+  ASSERT_TRUE(ping_answered(conn, cli_dispatcher));
+
+  Messenger *second_client_msgr = Messenger::create(
+    g_ceph_context, GetParam(), entity_name_t::CLIENT(-1), "second_client", getpid());
+  second_client_msgr->set_default_policy(Messenger::Policy::lossy_client(0));
+  second_client_msgr->set_auth_client(&entity_b);
+  second_client_msgr->add_dispatcher_head(&second_cli_dispatcher);
+  second_client_msgr->start();
+  ConnectionRef second_conn = second_client_msgr->connect_to(
+    server_msgr->get_mytype(), server_msgr->get_myaddrs());
+  ASSERT_FALSE(ping_answered(second_conn, second_cli_dispatcher, 1s));
+  ASSERT_EQ(client_msgr->get_myaddrs(), second_client_msgr->get_myaddrs());
+  ASSERT_TRUE(ping_answered(conn, cli_dispatcher));
+
+  second_conn->mark_down();
+  second_client_msgr->set_auth_client(&entity_a);
+  second_conn = second_client_msgr->connect_to(
+    server_msgr->get_mytype(), server_msgr->get_myaddrs());
+  ASSERT_TRUE(ping_answered(second_conn, second_cli_dispatcher));
+
+  second_client_msgr->shutdown();
+  server_msgr->shutdown();
+  client_msgr->shutdown();
+  second_client_msgr->wait();
+  server_msgr->wait();
+  client_msgr->wait();
+  delete second_client_msgr;
+}
+
 TEST_P(MessengerTest, MessageTest) {
   FakeDispatcher cli_dispatcher(false), srv_dispatcher(true);
   entity_addr_t bind_addr;
