@@ -63,14 +63,7 @@ export class NfsClusterFormComponent extends CdForm implements OnInit {
   hostItems: ComboBoxContent[] = [];
   labelItems: ComboBoxContent[] = [];
   clusterNames: string[] = [];
-  private _showDeploymentSettings = false;
-  get showDeploymentSettings(): boolean {
-    return this._showDeploymentSettings;
-  }
-  set showDeploymentSettings(value: boolean) {
-    this._showDeploymentSettings = value;
-    this.cdr.markForCheck();
-  }
+  showDeploymentSettings = false;
   showAdvancedNetwork = false;
   isEdit = false;
   clusterId: string;
@@ -101,7 +94,7 @@ export class NfsClusterFormComponent extends CdForm implements OnInit {
   readonly INGRESS_MODES = [
     {
       value: IngressMode.HaproxyProtocol,
-      label: $localize`Balance traffic across different IPs (HAProxy protocol)`
+      label: $localize`Balance traffic and keep client IPs (HAProxy protocol)`
     },
     {
       value: IngressMode.HaproxyStandard,

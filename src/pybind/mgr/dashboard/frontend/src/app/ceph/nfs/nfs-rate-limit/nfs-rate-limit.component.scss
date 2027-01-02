@@ -1,0 +1,23 @@
+// Position the toggle host so the hidden button inside it stays contained and does not scroll the form on focus.
+cds-toggle {
+  position: relative;
+}
+
+.form-item-append {
+  align-items: flex-end;
+  gap: var(--cds-spacing-05);
+
+  cds-number {
+    margin-bottom: 0;
+  }
+}
+
+.form-col {
+  flex: 2 1 0;
+  min-width: 0;
+}
+
+.form-col-unit {
+  flex: 1 1 0;
+  min-width: 0;
+}
