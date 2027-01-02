@@ -1,8 +1,10 @@
 import time
 import logging
+import threading
 import struct
 from io import BytesIO, StringIO
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
+from teuthology.exceptions import CommandFailedError
 
 log = logging.getLogger(__name__)
 
@@ -186,3 +188,50 @@ class OpenFileTable(CephFSTestCase):
 
         self.fs.wait_for_daemons()
         self.assertEqual(self.fs.get_rank(rank=0)['gid'], gid)
+
+    def test_flush_journal_during_commit(self):
+        """
+        A log segment can expire only once an open file table commit past
+        its seq is done.  Expire the newest segment, seq N, while the
+        commit for N is in flight: completing that commit must not lose
+        the segment's waiter, or the segment never expires and "flush
+        journal" never returns.
+        """
+
+        delay = 5
+        # Start from an idle journal with no commit in flight
+        self.fs.rank_tell(["flush", "journal"])
+        self.config_set('mds', 'mds_delay_oft_commit_finish_for_testing',
+                        f'{delay * 1000}')
+
+        # The first flush opens segment N and starts the commit for N
+        # without waiting for it.
+        flush1 = threading.Thread(
+            target=self.fs.rank_tell, args=(["flush", "journal"],))
+        flush1.start()
+        time.sleep(1)
+
+        # The second flush opens segment N+1 and expires segment N while
+        # the commit for N is still in flight.
+        start = time.time()
+        hung = False
+        try:
+            self.fs.rank_tell(["flush", "journal"], timeoutcmd=60)
+        except CommandFailedError as e:
+            log.info(f"second flush journal failed: {e}")
+            hung = True
+        took = time.time() - start
+        log.info(f"second flush journal took {took:.1f}s, hung={hung}")
+
+        self.config_set('mds', 'mds_delay_oft_commit_finish_for_testing', '0')
+        if hung:
+            # The expiring segment is stuck for good: get a fresh MDS.
+            self.fs.rank_fail()
+            self.fs.wait_for_daemons()
+        flush1.join(timeout=120)
+        self.assertFalse(flush1.is_alive())
+        self.assertFalse(hung, "flush journal hung waiting for a segment "
+                               "to expire")
+        # It must have waited for the in-flight commit, so the window
+        # was really open.
+        self.assertGreaterEqual(took, delay - 2)
