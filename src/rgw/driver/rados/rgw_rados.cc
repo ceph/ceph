@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <sys/types.h>
+#include <queue>
 #include <sstream>
 
 #include <boost/algorithm/string.hpp>
@@ -23,6 +24,7 @@
 #include "common/Throttle.h"
 #include "common/BackTrace.h"
 #include "common/ceph_time.h"
+#include "common/async/async_cond.h"
 #include "common/async/blocked_completion.h"
 
 #include "rgw_asio_thread.h"
@@ -5245,6 +5247,52 @@ int RGWRados::copy_obj_to_remote_dest(const DoutPrefixProvider *dpp,
   return 0;
 }
 
+// passes remote copy progress from the http client thread to the request's coroutine
+struct RemoteCopyProgress {
+  CephContext* cct;
+  std::mutex mtx;
+  ceph::async::async_cond<> cond;
+  std::queue<off_t> ofs_queue;
+  off_t last_ofs = 0;
+  bool done = false;
+
+  static void push(off_t ofs, void* param) {
+    auto self = static_cast<RemoteCopyProgress*>(param);
+    const auto& conf = self->cct->_conf;
+    if (!conf->rgw_copy_obj_progress ||
+        ofs - self->last_ofs < static_cast<off_t>(conf->rgw_copy_obj_progress_every_bytes)) {
+      return;
+    }
+
+    std::unique_lock l(self->mtx);
+    self->ofs_queue.push(ofs);
+    self->cond.notify(l);
+
+    self->last_ofs = ofs;
+  }
+
+  void report(void (*progress_cb)(off_t, void *), void *progress_data,
+              boost::asio::yield_context yield) {
+    std::unique_lock l(mtx);
+    while (!done || !ofs_queue.empty()) {
+      if (ofs_queue.empty()) {
+        boost::system::error_code ec_ignored;
+        cond.async_wait(l, yield[ec_ignored]);
+      }
+
+      while (!ofs_queue.empty()) {
+        auto ofs = ofs_queue.front();
+        ofs_queue.pop();
+        l.unlock();
+        if (progress_cb) {
+          progress_cb(ofs, progress_data);
+        }
+        l.lock();
+      }
+    }
+  }
+};
+
 /**
  * Copy an object.
  * dest_obj: the object to copy into
@@ -5332,12 +5380,9 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
   ldpp_dout(dpp, 5) << "Copy object " << src_obj.bucket << ":" << src_obj.get_oid() << " => " << dest_obj.bucket << ":" << dest_obj.get_oid() << dendl;
 
   if (remote_src || !source_zone.empty()) {
-    RGWCopyObj *op = static_cast<RGWCopyObj *>(progress_data);
-
     boost::asio::io_context local_context; // if we're not already running in a coroutine
     auto& context = y ? driver->get_io_context() : local_context;
-    RGWCopyObj::ProgressTracker tracker{.cond{context.get_executor()}};
-    op->progress_tracker = &tracker;
+    RemoteCopyProgress progress{.cct = cct, .cond{context.get_executor()}};
 
     int ret = 0;
     std::exception_ptr eptr;
@@ -5351,21 +5396,22 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
                    unmod_ptr, high_precision_time,
                    if_match, if_nomatch, dest_if_match, dest_if_nomatch,
                    attrs_mod, copy_if_newer, attrs, category,
-                   olh_epoch, delete_at, ptag, petag, progress_cb, progress_data, rctx,
+                   olh_epoch, delete_at, ptag, petag,
+                   &RemoteCopyProgress::push, &progress, rctx,
                    nullptr /* filter */, stat_follow_olh, stat_dest_obj, std::nullopt);
       }, [&] (std::exception_ptr e) {
-        std::unique_lock<std::mutex> l(tracker.mtx);
+        std::unique_lock l(progress.mtx);
         eptr = e;
-        tracker.done = true;
-        tracker.cond.notify(l);
+        progress.done = true;
+        progress.cond.notify(l);
       });
 
     if (y) {
-      op->progress_cb_handler(y.get_yield_context());
+      progress.report(progress_cb, progress_data, y.get_yield_context());
     } else {
       boost::asio::spawn(context,
         [&](boost::asio::yield_context yield) {
-          op->progress_cb_handler(yield);
+          progress.report(progress_cb, progress_data, yield);
         }, [] (std::exception_ptr e) {
           if (e) std::rethrow_exception(e);
         });

@@ -30,7 +30,6 @@
 #include <boost/asio/deadline_timer.hpp>
 
 #include "common/armor.h"
-#include "common/async/async_cond.h"
 #include "common/mime.h"
 #include "common/utf8.h"
 #include "common/ceph_json.h"
@@ -1665,8 +1664,6 @@ protected:
   std::string source_zone;
   std::string etag;
 
-  off_t last_ofs;
-
   std::string version_id;
   uint64_t olh_epoch;
 
@@ -1693,7 +1690,6 @@ public:
     mod_ptr = NULL;
     unmod_ptr = NULL;
     attrs_mod = rgw::sal::ATTRSMOD_NONE;
-    last_ofs = 0;
     olh_epoch = 0;
     copy_if_newer = false;
     obj_retention = nullptr;
@@ -1718,18 +1714,6 @@ public:
   int verify_permission(optional_yield y) override;
   void pre_exec() override;
   void execute(optional_yield y) override;
-
-  // remote copy progress helper
-  struct ProgressTracker {
-    std::mutex mtx;
-    ceph::async::async_cond<> cond;
-    std::queue<off_t> ofs_queue;
-    bool done = false;
-  };
-  ProgressTracker* progress_tracker = nullptr; // only valid during copy_obj()
-
-  void progress_cb(off_t ofs);
-  void progress_cb_handler(boost::asio::yield_context yield);
 
   virtual int check_storage_class(const rgw_placement_rule& src_placement) {
     return 0;
