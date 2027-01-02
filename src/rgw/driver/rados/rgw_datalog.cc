@@ -1088,12 +1088,35 @@ DataLogBackends::list(const DoutPrefixProvider *dpp, int shard,
 			   return e;
 			 });
     if (!raw_cursor.empty()) {
+      // More entries remain in this generation. A backend may report
+      // truncation before filling the caller's span, so resume here
+      // instead of skipping ahead to the next generation.
       out_cursor = gencursor(gen_id, raw_cursor);
-    } else {
-      out_cursor.clear();
       break;
     }
-    ++gen_id;
+
+    // This generation is exhausted. A newer one may already hold entries
+    // the caller has not seen. Stopping here makes a datalog type change
+    // look like the shard is caught up: an empty listing with truncated=0,
+    // while the per-bucket log keeps moving.
+    uint64_t next_gen = 0;
+    {
+      std::unique_lock l(m);
+      auto nxt = upper_bound(gen_id);
+      if (nxt == end()) {
+        out_cursor.clear();
+        break;
+      }
+      next_gen = nxt->first;
+    }
+    if (out >= entries_out.end()) {
+      // No room left in this response. Point at the start of the next
+      // generation so the caller keeps polling instead of going idle.
+      out_cursor = gencursor(next_gen, std::string_view{});
+      break;
+    }
+    gen_id = next_gen;
+    out_cursor.clear();
   }
   entries_out = entries_out.first(out - entries_out.begin());
   co_return std::make_tuple(entries_out, std::move(out_cursor));

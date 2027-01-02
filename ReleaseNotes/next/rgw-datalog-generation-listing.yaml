@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Data sync follows the data log into the next generation after
+          ``radosgw-admin datalog type`` changes the backing store. A secondary
+          zone no longer reports "data is caught up with source" and stops applying
+          new objects when the master's listing moves from one generation to the
+          next.
