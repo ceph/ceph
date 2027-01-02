@@ -247,10 +247,9 @@ public:
 
   // Determine if we need AND tag when creating xml
   bool has_multi_condition() const {
-    if (obj_tags.count() + int(has_prefix()) + int(has_flags()) + int(has_size_rule()) > 1) {
-	return true;
-    }
-    return false;
+    return obj_tags.count() + int(has_prefix()) +
+           int(have_flag(LCFlagType::ArchiveZone)) +
+           int(has_size_gt()) + int(has_size_lt()) > 1;
   }
 
   bool has_prefix() const {
