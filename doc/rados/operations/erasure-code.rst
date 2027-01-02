@@ -494,8 +494,9 @@ To allow overwrites on a pool, run a command of the following form:
 The command prints ``set pool <id> allow_ec_overwrites to true``, where
 ``<id>`` is the ID of the pool.
 
-Erasure-coded overwrites rely on BlueStore's checksumming, which deep scrubs
-use to detect bitrot and other corruption.
+Erasure-coded overwrites rely on the checksums of the object store, which deep
+scrubs use to detect bitrot and other corruption. All OSDs of the pool must
+therefore use BlueStore or, with Crimson OSDs, SeaStore.
 
 There is no downside to enabling EC overwrites, so it is best practice to
 routinely do so.

@@ -2700,6 +2700,96 @@ TEST_F(PeeringStateTest, Issue74218) {
 }
 
 
+// The log of a stray counts, but lacks a write that skipped its shard: the write
+// was on all other shards, and not complete. The primary keeps the write, so the
+// stray is a source for the object as well. Here it is the only one that is left.
+TEST_F(PeeringStateTest, StrayWithoutPartialWriteIsASource) {
+  dout(0) << "== StrayWithoutPartialWriteIsASource ==" << dendl;
+  // Init
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_append_log_entry();
+  test_peering();
+  verify_primary_active_clean(acting_primary);
+  const eversion_t full = test_append_log_entry();
+  const eversion_t partial =
+    test_append_log_entry(ss({0, 2, 3}), ss({0, 2, 3}), true);
+  ASSERT_EQ(get_ps(1)->get_info().last_update, full);
+  ASSERT_EQ(get_ps(0)->get_info().last_update, partial);
+
+  // Shard 1 moves from OSD 1 to OSD 9, which has nothing yet
+  osd_down(2, 2);
+  osd_down(3, 3);
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  test_peering();
+
+  auto ps = get_ps(acting_primary);
+  verify_primary_active_recovering(acting_primary);
+  EXPECT_EQ(ps->get_info().last_update, partial);
+  const auto &loc = ps->get_missing_loc();
+  ASSERT_EQ(loc.get_needs_recovery().size(), 1u);
+  const auto &[foo, item] = *loc.get_needs_recovery().begin();
+  EXPECT_EQ(item.need, partial);
+  EXPECT_TRUE(loc.get_locations(foo).contains(pg_shard_t(1, shard_id_t(1))));
+  EXPECT_FALSE(ps->have_unfound());
+  EXPECT_EQ(get_ps(1)->get_info().last_update, partial);
+}
+
+// Shards 0 and 2 were active together and saw the same writes, but shard 2 rolled
+// them forward after a newer map had arrived, and got less far. The primary has to
+// keep its own pwlc. The other one makes shard 1 look older than it is: its log
+// then counts, and ends before the log of the primary begins.
+TEST_F(PeeringStateTest, PwlcThatReachesFurthestIsUsed) {
+  dout(0) << "== PwlcThatReachesFurthestIsUsed ==" << dendl;
+  // Init
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_append_log_entry();
+  test_peering();
+  verify_primary_active_clean(acting_primary);
+  const eversion_t full = test_append_log_entry();
+  const eversion_t first =
+    test_append_log_entry(ss({0, 2, 3}), ss({0, 2, 3}), true);
+  const eversion_t second =
+    test_append_log_entry(ss({0, 2, 3}), ss({0, 2, 3}), true);
+  auto roll_forward = [this](int osd, eversion_t trim_to, eversion_t to) {
+    ObjectStore::Transaction t;
+    get_ps(osd)->append_log({}, trim_to, to, to, t, true, false);
+  };
+  roll_forward(0, second, second);
+  // A map that does not change anything for the PG
+  ASSERT_TRUE(new_epoch(true));
+  test_event_advance_map();
+  test_event_activate_map();
+  dispatch_all();
+  roll_forward(2, eversion_t(), first);
+
+  const auto &pwlc0 = get_ps(0)->get_info().partial_writes_last_complete;
+  const auto &pwlc2 = get_ps(2)->get_info().partial_writes_last_complete;
+  ASSERT_EQ(pwlc0.at(shard_id_t(1)), std::pair(full, second));
+  ASSERT_EQ(pwlc2.at(shard_id_t(1)), std::pair(full, first));
+  ASSERT_GT(get_ps(2)->get_info().partial_writes_last_complete_epoch,
+	    get_ps(0)->get_info().partial_writes_last_complete_epoch);
+  ASSERT_EQ(get_ps(0)->get_info().log_tail, second);
+  ASSERT_EQ(get_ps(1)->get_info().last_update, full);
+
+  osd_down(3, 3);
+  test_peering();
+
+  EXPECT_TRUE(get_ps(acting_primary)->is_active());
+  EXPECT_FALSE(get_ps(acting_primary)->have_unfound());
+  for (int osd : {0, 1, 2}) {
+    EXPECT_EQ(get_ps(osd)->get_info().last_update, second) << "osd." << osd;
+    EXPECT_TRUE(get_ps(osd)->get_pg_log().get_missing().get_items().empty())
+      << "osd." << osd;
+  }
+}
+
 // Tests for the fix for https://tracker.ceph.com/issues/79706
 //
 // Code path 1:

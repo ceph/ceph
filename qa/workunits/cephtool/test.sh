@@ -2270,10 +2270,10 @@ function test_mon_osd_pool()
   ceph osd pool create ec_test 1 1 erasure
   ceph osd pool application enable ec_test rados
   set +e
-  ceph osd count-metadata osd_objectstore | grep 'bluestore'
-  if [ $? -eq 1 ]; then # enable ec_overwrites on non-bluestore pools should fail
+  ceph osd count-metadata osd_objectstore | grep -E 'bluestore|seastore'
+  if [ $? -eq 1 ]; then # enable ec_overwrites on stores without checksums should fail
       ceph osd pool set ec_test allow_ec_overwrites true >& $TMPFILE
-      check_response "pool must only be stored on bluestore for scrubbing to work" $? 22
+      check_response "pool must only be stored on bluestore or seastore for scrubbing to work" $? 22
   else
       ceph osd pool set ec_test allow_ec_overwrites true || return 1
       expect_false ceph osd pool set ec_test allow_ec_overwrites false

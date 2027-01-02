@@ -1178,6 +1178,15 @@ function TEST_ec_backfill_grow() {
 
     delete_pool $poolname
     kill_daemons $dir || return 1
+
+    # The target must take each object that the backfill removed out of its
+    # number of bytes with the size of the object, not k times that.
+    grep -o "do_backfill_remove .* sub num_bytes by [0-9]*" \
+        $dir/osd.$otherosd.log > $dir/removed || return 1
+    if grep -v " sub num_bytes by 12288$" $dir/removed ; then
+        echo "osd.$otherosd: wrong number of bytes for a removed 12k object"
+        return 1
+    fi
 }
 
 main osd-backfill-space "$@"

@@ -111,6 +111,37 @@ function TEST_migrate_answers_peons() {
     done
 }
 
+# crimson-osd cannot migrate the objects of a pool: neither the source nor the
+# target can be a crimson pool. A refused migration renames nothing.
+function TEST_migrate_refuses_crimson() {
+    local dir=$1
+
+    CEPH_ARGS="$CEPH_ARGS_BASE--mon-host=$MONA "
+    run_mon $dir a --public-addr $MONA \
+        --enable_experimental_unrecoverable_data_corrupting_features=crimson,poolmigration || return 1
+    ceph osd set-allow-crimson --yes-i-really-mean-it || return 1
+    ceph osd set-require-min-compat-client vampire || return 1
+    ceph osd pool create crimsonpool 8 --crimson || return 1
+    ceph osd pool create data 8 || return 1
+    local refused="crimson-osd does not support pool migration"
+
+    expect_failure $dir "$refused" \
+        ceph osd pool migrate crimsonpool 16 || return 1
+    expect_failure $dir "$refused" \
+        ceph osd pool migrate crimsonpool --inherit-params || return 1
+    expect_failure $dir "$refused" \
+        ceph osd pool migrate data 16 --crimson || return 1
+    ceph config set mon osd_pool_default_crimson true || return 1
+    expect_failure $dir "$refused" \
+        ceph osd pool migrate data 16 || return 1
+    ceph config rm mon osd_pool_default_crimson || return 1
+    ! ceph osd pool ls --show-all | grep migrate || return 1
+
+    # the same command is fine without crimson
+    ceph osd pool migrate data 16 || return 1
+    ceph osd pool ls --show-all | grep -F .migrate-1 || return 1
+}
+
 main osd-pool-migrate "$@"
 
 # Local Variables:
