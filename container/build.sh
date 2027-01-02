@@ -29,6 +29,8 @@ CONTAINER_REPO_PASSWORD
 PRERELEASE_USERNAME for download.ceph.com:/prerelease/ceph
 PRERELEASE_PASSWORD
 REMOVE_LOCAL_IMAGES set to 'false' if you want to keep local images
+CEPH_CONTAINER_PUSHED_IMAGE_FILE (optional) file to write the pushed
+    <image>:<sha1> tag to, for the pipeline to report to shaman
 
 For a release build: (from ceph.git, built and pushed to download.ceph.com)
 CI_CONTAINER: must be 'false'
@@ -236,6 +238,9 @@ if [[ ${CI_CONTAINER} == "true" ]] ; then
         ${CONTAINER_ENGINE} push ${full_repo_tag}
         ${CONTAINER_ENGINE} push ${branch_repo_tag}
         ${CONTAINER_ENGINE} push ${sha1_repo_tag}
+        if [[ -n "${CEPH_CONTAINER_PUSHED_IMAGE_FILE}" ]] ; then
+            echo "${sha1_repo_tag}" > "${CEPH_CONTAINER_PUSHED_IMAGE_FILE}"
+        fi
         if [[ ${REMOVE_LOCAL_IMAGES} == "true" ]] ; then
             ${CONTAINER_ENGINE} rmi -f ${full_repo_tag} ${branch_repo_tag} ${sha1_repo_tag}
         fi
