@@ -459,7 +459,9 @@ void usage()
   cout << "   --read-only                       set zone as read-only (when adding to zonegroup)\n";
   cout << "   --redirect-zone                   specify zone id to redirect when response is 404 (not found)\n";
   cout << "   --placement-id                    placement id for zonegroup placement commands\n";
-  cout << "   --storage-class                   storage class for zonegroup placement commands\n";
+  cout << "   --storage-class                   storage class for zonegroup and zone placement,\n"
+          "                                     user default placement (with --placement-id),\n"
+          "                                     or sync pipe destinations\n";
   cout << "   --tags=<list>                     list of tags for zonegroup placement add and modify commands\n";
   cout << "   --tags-add=<list>                 list of tags to add for zonegroup placement modify command\n";
   cout << "   --tags-rm=<list>                  list of tags to remove for zonegroup placement modify command\n";
