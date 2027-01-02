@@ -1883,8 +1883,9 @@ TEST(BufferList, rebuild_aligned_size_and_memory) {
     bl.append(bufferptr{buffer::create_aligned(4096, 4096)});
     bufferptr ptr(buffer::create_aligned(42, 4096));
     /* bl.back().length() must be 0. offset set to 42 guarantees
-     * the entire list is unaligned. */
-    bl.append(ptr, 42, 0);
+     * the entire list is unaligned. Insert ptr_node directly since
+     * append(ptr, off, 0) ignores zero-length slices. */
+    bl.push_back(buffer::ptr_node::create(ptr, 42, 0));
     EXPECT_EQ(bl.get_num_buffers(), 2);
     EXPECT_EQ(bl.back().length(), 0);
     EXPECT_FALSE(bl.is_aligned(4096));
@@ -2228,6 +2229,35 @@ TEST(BufferList, append) {
     bl.append(ptr, 1, 1);
     EXPECT_EQ((unsigned)1, bl.get_num_buffers());
     EXPECT_EQ((unsigned)1, bl.length());
+  }
+  {
+    // zero-length appends should be ignored without creating 0-len nodes
+    bufferlist bl;
+    bufferptr ptr("AB", 2);
+    bl.append(ptr, 0, 0);
+    bl.append(ptr, 2, 0);
+    bl.append(bufferptr(), 0, 0);
+    EXPECT_EQ(0u, bl.get_num_buffers());
+    EXPECT_EQ(0u, bl.length());
+    {
+      PrCtl unset_dumpable;
+      EXPECT_DEATH(bl.append(ptr, 3, 0), "");
+    }
+
+    // zero-length append between two non-empty appends must not leave a
+    // mid-list zero-length node
+    bufferptr ptr2("CD", 2);
+    bufferptr ptr3("EF", 2);
+    bl.append(ptr, 0, 2);
+    bl.append(ptr, 2, 0);
+    bl.append(ptr2, 0, 0);
+    bl.append(ptr3, 0, 2);
+    EXPECT_EQ(2u, bl.get_num_buffers());
+    EXPECT_EQ(4u, bl.length());
+    for (const auto& bp : bl.buffers()) {
+      EXPECT_GT(bp.length(), 0u);
+    }
+    EXPECT_EQ("ABEF", bl.to_str());
   }
   //
   // void append(const list& bl);
