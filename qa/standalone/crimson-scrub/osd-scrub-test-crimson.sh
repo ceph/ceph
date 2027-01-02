@@ -713,7 +713,7 @@ function TEST_dump_scrub_schedule() {
     declare -A expct_starting=( ['query_active']="false" ['query_is_future']="true" ['query_schedule']="scrub scheduled" )
     declare -A sched_data
     extract_published_sch $pgid $now_is "2019-10-12T20:32:43.645168+0000" sched_data
-    schedule_against_expected sched_data expct_starting "initial"
+    schedule_against_expected sched_data expct_starting "initial" || return 1
     (( ${sched_data['dmp_last_duration']} == 0)) || return 1
     echo "last-scrub  --- " ${sched_data['query_last_scrub']}
 
