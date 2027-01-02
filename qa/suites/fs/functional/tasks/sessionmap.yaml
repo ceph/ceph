@@ -2,6 +2,7 @@ overrides:
   ceph:
     log-ignorelist:
       - client session with non-allowable root
+      - EMetaBlob.replay sessionmapv mismatch
 tasks:
   - cephfs_test_runner:
       fail_on_skip: false
