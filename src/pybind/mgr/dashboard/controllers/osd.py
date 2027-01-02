@@ -140,13 +140,13 @@ class Osd(RESTController):
             if stat['osd'] in all_osds:
                 all_osds[stat['osd']]['osd_stats'] = stat
         for osd in all_osds.values():
-            # same values as the frontend's OsdListComponent.collectStates()
             osd['collectedStates'] = self._collect_states(osd)
             # cheap stand-ins for sorting; replaced by gauge_stats() for the page shown
-            stat = osd.get('osd_stats', {})
+            stat = osd.get('osd_stats') or {}
             osd['stats'] = {
-                'numpg': stat.get('num_pgs', 0),
-                'stat_bytes': stat.get('statfs', {}).get('total', stat.get('kb', 0) * 1024),
+                'numpg': stat.get('num_pgs') or 0,
+                'stat_bytes': ((stat.get('statfs') or {}).get('total')
+                               or (stat.get('kb') or 0) * 1024),
             }
 
         searchable = ['id', 'host.name', 'tree.device_class', 'collectedStates', 'state']
@@ -160,21 +160,12 @@ class Osd(RESTController):
         paginated_osds_list = list(paginator.list())
         # after list(): the count of the *filtered* list, so paging matches the search
         cherrypy.response.headers['X-Total-Count'] = paginator.get_count()
-        # creating a dictionary to have faster lookups
-        paginated_osds_by_id = {osd['id']: osd for osd in paginated_osds_list}
-        try:
-            osds = {
-                key: paginated_osds_by_id[int(key)]
-                for key in all_osds.keys()
-                if int(key) in paginated_osds_by_id
-            }
-        except ValueError as e:
-            raise DashboardException(e, component='osd', http_status_code=400)
 
         removing_osd_ids = self.get_removing_osds()
 
         # Extending by osd histogram and orchestrator data
-        for osd_id, osd in osds.items():
+        for osd in paginated_osds_list:
+            osd_id = osd['id']
             osd['stats'] = {}
             osd['stats_history'] = {}
             osd_spec = str(osd_id)
@@ -182,14 +173,14 @@ class Osd(RESTController):
                 continue  # pragma: no cover - simple early continue
             self.gauge_stats(osd, osd_spec)
             osd['operational_status'] = self._get_operational_status(osd_id, removing_osd_ids)
-        return list(osds.values())
+        return paginated_osds_list
 
     @staticmethod
-    def _collect_states(osd):
+    def _collect_states(osd: Dict[str, Any]) -> List[str]:
         states = ['in' if osd.get('in') else 'out']
         if osd.get('up'):
             states.append('up')
-        elif 'destroyed' in osd.get('state', []):
+        elif 'destroyed' in (osd.get('state') or []):
             states.append('destroyed')
         else:
             states.append('down')

@@ -187,7 +187,8 @@ describe('OsdListComponent', () => {
         stat_bytes_used: n * n,
         stat_bytes: n * n * n
       },
-      state: []
+      state: [],
+      collectedStates: ['in', 'up']
     });
 
     const expectAttributeOnEveryOsd = (attr: string) =>
@@ -210,18 +211,13 @@ describe('OsdListComponent', () => {
       expect(osdService.getList).toHaveBeenCalledTimes(2);
     });
 
-    it('should have custom attribute "collectedStates"', () => {
-      expectAttributeOnEveryOsd('collectedStates');
-      expect(component.osds[0].collectedStates).toEqual(['in', 'up']);
-    });
-
-    it('should have "destroyed" state in "collectedStates"', () => {
-      osds[0].state.push('destroyed');
-      osds[0].up = 0;
+    it('should show the "collectedStates" of the response', () => {
+      osds[0].collectedStates = ['in', 'destroyed'];
       component.getOsdList();
 
       expectAttributeOnEveryOsd('collectedStates');
       expect(component.osds[0].collectedStates).toEqual(['in', 'destroyed']);
+      expect(component.osds[1].collectedStates).toEqual(['in', 'up']);
     });
 
     it('should have custom attribute "stats_history.out_bytes"', () => {

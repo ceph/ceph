@@ -103,18 +103,6 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
     delete: [OrchestratorFeature.OSD_DELETE]
   };
 
-  protected static collectStates(osd: any) {
-    const states = [osd['in'] ? 'in' : 'out'];
-    if (osd['up']) {
-      states.push('up');
-    } else if (osd.state.includes('destroyed')) {
-      states.push('destroyed');
-    } else {
-      states.push('down');
-    }
-    return states;
-  }
-
   constructor(
     private authStorageService: AuthStorageService,
     private osdService: OsdService,
@@ -453,7 +441,6 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
     observableForkJoin(observables).subscribe((resp: any) => {
       this.osds = resp[0].map((osd: Osd) => {
         this.count = pagination_obs.count;
-        osd.collectedStates = OsdListComponent.collectStates(osd);
         osd.stats_history.out_bytes = osd.stats_history.op_out_bytes.map((i: string) => i[1]);
         osd.stats_history.in_bytes = osd.stats_history.op_in_bytes.map((i: string) => i[1]);
         osd.stats.usage = osd.stats.stat_bytes_used / osd.stats.stat_bytes;
