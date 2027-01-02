@@ -5209,6 +5209,45 @@ def test_notification_kafka_security_ssl_sasl_gssapi():
 
 
 @pytest.mark.kafka_security_test
+@pytest.mark.parametrize('attribute,value', [
+    ('sasl-kerberos-principal', 'rgw$(touch {})'),
+    ('sasl-kerberos-keytab', 'rgw.keytab$(touch {})'),
+    ('sasl-kerberos-principal', '-rgw')])
+def test_notification_kafka_kerberos_invalid_attribute(attribute, value):
+    """ test that kerberos topic attributes do not run shell commands or add kinit options """
+    conn = connection()
+    zonegroup = get_config_zonegroup()
+    bucket_name = gen_bucket_name()
+    bucket = conn.create_bucket(bucket_name)
+    # radosgw would create this file, so it has to run on the same host as the test
+    path = os.path.join(tempfile.gettempdir(), bucket_name)
+    topic_name = bucket_name+TOPIC_SUFFIX
+    # there is no need for a broker: without acks an event leaves the queue once the
+    # connection is created, and kinit runs before connecting to the broker
+    endpoint_args = 'push-endpoint=kafka://127.0.0.1:1&kafka-ack-level=none&persistent=true&mechanism=GSSAPI' + \
+                    '&sasl-kerberos-principal=rgw-1&sasl-kerberos-keytab=rgw.keytab'
+    topic_conf = PSTopicS3(conn, topic_name, zonegroup, endpoint_args=endpoint_args)
+    topic_arn = topic_conf.set_config()
+    topic_conf_list = [{'Id': bucket_name+NOTIFICATION_SUFFIX, 'TopicArn': topic_arn, 'Events': []}]
+    s3_notification_conf = PSNotificationS3(conn, bucket_name, topic_conf_list)
+    s3_notification_conf.set_config()
+    try:
+        key = bucket.new_key('key')
+        key.set_contents_from_string('bar')
+        wait_for_queue_to_drain(topic_name)
+        topic_conf.set_attributes(attribute, value.format(path))
+        key.set_contents_from_string('bar')
+        time.sleep(2)
+        assert not os.path.exists(path)
+        assert get_stats_persistent_topic(topic_name)['Topic Stats']['Entries'] == 1
+    finally:
+        s3_notification_conf.del_config()
+        topic_conf.del_config()
+        key.delete()
+        conn.delete_bucket(bucket_name)
+
+
+@pytest.mark.kafka_security_test
 def test_notification_kafka_security_ssl_mtls():
     """test mTLS client certificate authentication to Kafka"""
     kafka_security('SSL', use_mtls=True)

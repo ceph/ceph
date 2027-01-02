@@ -346,6 +346,16 @@ void poll_err_callback(rd_kafka_t *rk, int err, const char *reason, void *opaque
 
 using connection_t_ptr = std::unique_ptr<connection_t>;
 
+// librdkafka puts the principal and the keytab in a kinit command line and
+// runs it with system(); a principal with a leading '-' would be an option
+bool is_valid_kinit_arg(const std::string& arg) {
+  constexpr auto allowed = "abcdefghijklmnopqrstuvwxyz"
+                           "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                           "0123456789-._/@:+=,%";
+  return !arg.starts_with('-') &&
+         arg.find_first_not_of(allowed) == std::string::npos;
+}
+
 // utility function to create a producer, when the connection object already exists
 bool new_producer(connection_t* conn) {
   // reset all status codes
@@ -825,12 +835,16 @@ public:
       } else if (!cct->_conf->rgw_kafka_sasl_kerberos_service_name.empty()) {
         kerberos_service_name = boost::optional<const std::string&>(cct->_conf->rgw_kafka_sasl_kerberos_service_name);
       }
-      if (topic_kerberos_principal.has_value()) {
-        kerberos_principal = topic_kerberos_principal;
+      if (topic_kerberos_principal && !is_valid_kinit_arg(*topic_kerberos_principal)) {
+        ldout(cct, 1) << "Kafka connect: invalid sasl-kerberos-principal" << dendl;
+        return false;
       }
-      if (topic_kerberos_keytab.has_value()) {
-        kerberos_keytab = topic_kerberos_keytab;
+      if (topic_kerberos_keytab && !is_valid_kinit_arg(*topic_kerberos_keytab)) {
+        ldout(cct, 1) << "Kafka connect: invalid sasl-kerberos-keytab" << dendl;
+        return false;
       }
+      kerberos_principal = topic_kerberos_principal;
+      kerberos_keytab = topic_kerberos_keytab;
     }
     
 

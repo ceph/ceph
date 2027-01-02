@@ -583,6 +583,10 @@ Request parameters:
  - ``sasl-kerberos-keytab``: Path to the keytab to use with ``GSSAPI``.
    Optional if a valid ticket is available in the cache.
 
+   The principal and the keytab may contain only the ASCII characters
+   ``A-Z``, ``a-z``, ``0-9``, and ``-._/@:+=,%``, and may not start with
+   ``-``. Any other value causes the connection to fail.
+
 .. note::
 
     - The key-value pair of a specific parameter need not reside in the same
@@ -870,6 +874,7 @@ Valid ``AttributeName`` that can be passed:
 - ``sasl-kerberos-service-name``: Kerberos service name for Kafka SASL/GSSAPI.
 - ``sasl-kerberos-principal``: Kerberos principal for the RGW client when using ``GSSAPI``.
 - ``sasl-kerberos-keytab``: Path to the keytab to use with ``GSSAPI``.
+  See :ref:`Create a Topic` for the characters allowed in the principal and the keytab.
 
 Notifications
 ~~~~~~~~~~~~~

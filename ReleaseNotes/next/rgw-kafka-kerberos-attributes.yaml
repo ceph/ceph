@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The Kafka topic attributes `sasl-kerberos-principal` and
+          `sasl-kerberos-keytab` accept only the ASCII characters `A-Z`, `a-z`,
+          `0-9`, and `-._/@:+=,%`, and cannot start with `-`. With any other
+          value, the connection to Kafka fails.
