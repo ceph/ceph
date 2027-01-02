@@ -187,7 +187,7 @@ void get_map_arguments(po::options_description *positional,
                        po::options_description *options) {
   add_device_type_option(options);
   at::add_image_or_snap_spec_options(positional, options,
-                                     at::ARGUMENT_MODIFIER_NONE);
+                                     at::ARGUMENT_MODIFIER_NONE, false);
   options->add_options()
     ("show-cookie", po::bool_switch(), "show device cookie")
     ("cookie", po::value<std::string>(), "specify device cookie")
@@ -228,7 +228,7 @@ void get_attach_arguments(po::options_description *positional,
                           po::options_description *options) {
   add_device_type_option(options);
   at::add_image_or_snap_spec_options(positional, options,
-                                     at::ARGUMENT_MODIFIER_NONE);
+                                     at::ARGUMENT_MODIFIER_NONE, false);
   options->add_options()
     ("device", po::value<std::string>()->required(), "specify device path")
     ("show-cookie", po::bool_switch(), "show device cookie")

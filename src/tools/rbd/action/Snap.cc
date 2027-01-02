@@ -880,7 +880,8 @@ int execute_clear_limit(const po::variables_map &vm,
 
 void get_rename_arguments(po::options_description *positional,
                           po::options_description *options) {
-  at::add_snap_spec_options(positional, options, at::ARGUMENT_MODIFIER_SOURCE);
+  at::add_snap_spec_options(positional, options, at::ARGUMENT_MODIFIER_SOURCE,
+                            false);
   at::add_snap_spec_options(positional, options, at::ARGUMENT_MODIFIER_DEST);
 }
 
