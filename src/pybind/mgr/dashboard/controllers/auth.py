@@ -89,6 +89,10 @@ class Auth(RESTController, ControllerAuthMixin):
                     multicluster_config = item_to_dict.copy()
                 else:
                     multicluster_config = Settings.MULTICLUSTER_CONFIG.copy()
+
+                original_multicluster_config = json.dumps(multicluster_config,
+                                                          sort_keys=True)
+
                 try:
                     if fsid in multicluster_config['config']:
                         cluster_configurations = multicluster_config['config'][fsid]
@@ -130,7 +134,11 @@ class Auth(RESTController, ControllerAuthMixin):
                             ]
                         }
                     }
-                Settings.MULTICLUSTER_CONFIG = json.dumps(multicluster_config)
+
+                new_multicluster_config = json.dumps(multicluster_config,
+                                                     sort_keys=True)
+                if new_multicluster_config != original_multicluster_config:
+                    Settings.MULTICLUSTER_CONFIG = new_multicluster_config
                 return {
                     'token': token,
                     'username': username,
