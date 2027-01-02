@@ -345,6 +345,14 @@ auto async_writes(RevertibleWriter& writer,
             state.reset_cancellation_state(
                 boost::asio::enable_total_cancellation());
 
+            // the state below is shared with the completion handlers of the
+            // shard operations without locking, so everything must run on
+            // their executor. a caller that isn't running there, like one
+            // that blocks its thread with use_blocked, would otherwise race
+            // with the completions while it is still sending
+            co_await boost::asio::dispatch(writer.get_executor(),
+                                           boost::asio::deferred);
+
             // initialize the shards array and schedule each for sending
             auto shards = detail::make_shards(objects);
             detail::ShardList sending{shards.begin(), shards.end()};
@@ -473,6 +481,14 @@ auto async_writes(Writer& writer,
             state.reset_cancellation_state(
                 boost::asio::enable_terminal_cancellation());
 
+            // the state below is shared with the completion handlers of the
+            // shard operations without locking, so everything must run on
+            // their executor. a caller that isn't running there, like one
+            // that blocks its thread with use_blocked, would otherwise race
+            // with the completions while it is still sending
+            co_await boost::asio::dispatch(writer.get_executor(),
+                                           boost::asio::deferred);
+
             // initialize the shards array and schedule each for sending
             auto shards = detail::make_shards(objects);
             detail::ShardList sending{shards.begin(), shards.end()};
@@ -596,6 +612,14 @@ auto async_reads(Reader& reader,
           {
             state.reset_cancellation_state(
                 boost::asio::enable_terminal_cancellation());
+
+            // the state below is shared with the completion handlers of the
+            // shard operations without locking, so everything must run on
+            // their executor. a caller that isn't running there, like one
+            // that blocks its thread with use_blocked, would otherwise race
+            // with the completions while it is still sending
+            co_await boost::asio::dispatch(reader.get_executor(),
+                                           boost::asio::deferred);
 
             // initialize the shards array and schedule each for sending
             auto shards = detail::make_shards(objects);
