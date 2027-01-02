@@ -30,6 +30,7 @@ from orchestrator import OrchestratorError, HardwareNoReport, HostSpec, Orchestr
     NODE_PROXY_REPORT_KEYS
 from cephadm.services.cephadmservice import CephadmDaemonDeploySpec
 from ceph.deployment.tls_utils import SSLConfigException, parse_tls_pem_bundle
+from mgr_module import MonCommandFailed
 
 from .utils import get_node_proxy_status_value, resolve_ip, SpecialHostLabels
 from .migrations import queue_migrate_nfs_spec, queue_migrate_rgw_spec
@@ -187,10 +188,15 @@ class Inventory:
                     )
                     v['addr'] = ip
                     adjusted_addrs = True
+            self._saved = json.dumps(self._inventory)
             if adjusted_addrs or needs_save:
-                self.save()
+                try:
+                    self.save()
+                except OrchestratorError as e:
+                    logger.warning(e)
         else:
             self._inventory = dict()
+            self._saved = '{}'
         self._all_known_names: Dict[str, List[str]] = {}
         logger.debug('Loaded inventory %s' % self._inventory)
 
@@ -360,7 +366,13 @@ class Inventory:
         return [h for h in list(self._inventory) if self._inventory[h].get("status", "").lower() == state]
 
     def save(self) -> None:
-        self.mgr.set_store('inventory', json.dumps(self._inventory))
+        data = json.dumps(self._inventory)
+        try:
+            self.mgr.check_set_store('inventory', data)
+        except MonCommandFailed as e:
+            self._inventory = json.loads(self._saved)
+            raise OrchestratorError(f'Failed to save host inventory: {e}')
+        self._saved = data
 
 
 class SpecDescription(NamedTuple):
