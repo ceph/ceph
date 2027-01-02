@@ -373,6 +373,14 @@ target_include_directories(unittest_rgw_lc
 target_link_libraries(unittest_rgw_lc
   rgw_common ${rgw_libs} ${EXPAT_LIBRARIES})
 
+# unittest_rgw_quota
+add_executable(unittest_rgw_quota test_rgw_quota.cc)
+add_ceph_unittest(unittest_rgw_quota)
+target_include_directories(unittest_rgw_quota
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+target_link_libraries(unittest_rgw_quota
+  rgw_common ${rgw_libs} ${EXPAT_LIBRARIES})
+
 # unittest_rgw_object_lock
 add_executable(unittest_rgw_object_lock test_rgw_object_lock.cc)
 add_ceph_unittest(unittest_rgw_object_lock)
