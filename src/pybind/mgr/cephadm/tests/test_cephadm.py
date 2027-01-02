@@ -3118,6 +3118,30 @@ class TestCephadm(object):
         with mock.patch("cephadm.module.HostCache.get_daemons_by_type", return_value=daemons):
             assert cephadm_module._get_host_osd_ids('host1') == [1, 3]
 
+    def test_maintenance_enter_force_note(self, cephadm_module):
+        err_str = 'unsafe to stop osd(s) at this time'
+        with maintenance_host(cephadm_module, daemons=('osd.0',)) as (host, remote, _):
+            with mock.patch.object(cephadm_module, '_host_ok_to_stop',
+                                   return_value=(1, err_str)) as host_ok:
+                # without --force, point at --force for the warnings
+                with pytest.raises(OrchestratorError) as e:
+                    cephadm_module.enter_host_maintenance('host1')
+                host_ok.assert_called_with('host1', False)
+                assert err_str in str(e.value)
+                assert 'Warnings can be bypassed with the --force flag' in str(e.value)
+                assert '--yes-i-really-mean-it' not in str(e.value)
+
+                # with --force, what is left cannot be bypassed by --force
+                with pytest.raises(OrchestratorError) as e:
+                    cephadm_module.enter_host_maintenance('host1', force=True)
+                host_ok.assert_called_with('host1', True)
+                assert err_str in str(e.value)
+                assert '--force does not bypass this check' in str(e.value)
+                assert '--yes-i-really-mean-it' in str(e.value)
+                assert 'Warnings can be bypassed' not in str(e.value)
+                remote.assert_not_called()
+                assert not host['status']
+
     def test_maintenance_uses_refreshed_osds_on_enter_and_recorded_osds_on_exit(self, cephadm_module):
         hostname = 'host1.example.com'
         daemons = osd_daemons(hostname, 0)
