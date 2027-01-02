@@ -920,7 +920,9 @@ else:
                               with_timestamp: bool = False, no_header: bool = False,
                               period: float = 1.0, session_id: Optional[str] = None):
         '''
-        NVMeoF Top Connection Tool
+        NVMeoF Top Connection Tool. --host-nqn '*' selects every host;
+        quote the asterisk so the shell does not expand it to filenames
+        such as dev.
         '''
         if not nqn:
             return HandleCommandResult(
