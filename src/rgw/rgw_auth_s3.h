@@ -749,6 +749,15 @@ get_v2_signature(CephContext*,
                  const std::string& secret_key,
                  const AWSEngine::VersionAbstractor::string_to_sign_t& string_to_sign);
 
+/* Whether a received SigV2 request carries a value that the string to sign
+ * would also show for a different request: an Expires that is not a decimal
+ * number (qsr), a signed query parameter whose name holds a colon or a line
+ * break or whose value holds a line break (qsr), or a signed sub-resource
+ * value that holds '&' and another signed sub-resource name. */
+bool is_v2_string_to_sign_ambiguous(const DoutPrefixProvider* dpp,
+                                    const req_info& info,
+                                    bool qsr);
+
 std::string get_canonical_method(const DoutPrefixProvider *dpp, RGWOpType op_type, const req_info& info);
 
 void get_aws_version_and_auth_type(const req_state* s, string& aws_version, string& auth_type);
