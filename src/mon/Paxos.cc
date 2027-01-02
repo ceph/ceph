@@ -1525,6 +1525,13 @@ bool Paxos::is_lease_valid()
 	  || (ceph::real_clock::now() < lease_expire));
 }
 
+bool Paxos::is_lease_lapsed() const
+{
+  // not while updating: handle_begin cancels the lease until the commit
+  return mon.is_peon() && is_active() &&
+    ceph::real_clock::now() >= lease_expire;
+}
+
 // -- WRITE --
 
 bool Paxos::is_writeable()
