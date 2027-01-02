@@ -2637,6 +2637,10 @@ void CInode::finish_scatter_update(ScatterLock *lock, CDir *dir,
       pf->version = dir->pre_dirty();
       
       mdlog->submit_entry(le, new C_Inode_FragUpdate(this, dir, mut));
+      // a freeze, e.g. of a subtree being exported, waits for the auth pin
+      // until this update is journaled
+      if (dir->is_freezing())
+	mdlog->flush();
     } else {
       dout(10) << __func__ << " " << fg << " accounted " << *lock
 	       << " scatter stat unchanged at v" << dir_accounted_version << dendl;

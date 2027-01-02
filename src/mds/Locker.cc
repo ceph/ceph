@@ -3196,8 +3196,9 @@ bool Locker::check_inode_max_size(CInode *in, bool force_wrlock,
   wrlock_force(&in->filelock, mut);  // wrlock for duration of journal
   mut->auth_pin(in);
 
-  // make max_size _increase_ timely
-  if (max_increased)
+  // make max_size _increase_ timely, and do not keep a freeze waiting for
+  // the auth pin until the next tick
+  if (max_increased || in->is_freezing())
     mds->mdlog->flush();
 
   return true;
@@ -4091,6 +4092,9 @@ void Locker::_do_snap_update(CInode *in, snapid_t snap, int dirty, snapid_t foll
 
   mds->mdlog->submit_entry(le, new C_Locker_FileUpdate_finish(this, in, mut, UPDATE_SNAPFLUSH,
 							      ack, client));
+  // a freeze waits for the auth pin until this update is journaled
+  if (in->is_freezing())
+    mds->mdlog->flush();
 }
 
 void Locker::_update_cap_fields(CInode *in, int dirty, const cref_t<MClientCaps> &m, CInode::mempool_inode *pi)
@@ -4374,7 +4378,10 @@ bool Locker::_do_cap_update(CInode *in, Capability *cap,
        // in answer to a revoke: the change waits for the wrlock held
        // above until this update is journaled.  Dirty Fx/Fw is covered
        // by _need_flush_mdlog(), as that wrlock is already taken.
-       (change_max && !in->filelock.is_stable())))
+       (change_max && !in->filelock.is_stable()) ||
+       // a freeze, of the inode for a peer rename or of the subtree it is
+       // in for an export, waits for this update's auth pin
+       in->is_freezing()))
     *need_flush = true;
 
   return true;
@@ -5538,6 +5545,36 @@ void Locker::mark_updated_scatterlock(ScatterLock *lock)
 }
 
 /*
+ * Move a stable scatterlock towards MIX so that it can be wrlocked, as
+ * wrlock_start() does, for a caller that waits for WAIT_STABLE itself: the
+ * auth scatters it, a replica asks the auth to.  Returns false if nothing
+ * was done to move the lock, i.e. a replica whose auth cannot be asked
+ * while the cluster is degraded, so that the caller does not wait for a
+ * change that nobody started.
+ */
+bool Locker::scatter_for_wrlock(ScatterLock *lock)
+{
+  ceph_assert(lock->is_stable());
+  CInode *in = static_cast<CInode *>(lock->get_parent());
+  if (in->is_auth()) {
+    if (lock->get_state() != LOCK_MIX)
+      scatter_mix(lock);
+    return true;
+  }
+  mds_rank_t auth = in->authority().first;
+  if (mds->is_cluster_degraded() &&
+      !mds->mdsmap->is_clientreplay_or_active_or_stopping(auth)) {
+    dout(10) << __func__ << " auth mds." << auth << " not active, can't "
+	     << "request scatter on " << *lock << " on " << *in << dendl;
+    return false;
+  }
+  dout(10) << __func__ << " requesting scatter from auth on " << *lock
+	   << " on " << *in << dendl;
+  mds->send_message_mds(make_message<MLock>(lock, LOCK_AC_REQSCATTER, mds->get_nodeid()), auth);
+  return true;
+}
+
+/*
  * this is called by scatter_tick and LogSegment::try_to_trim() when
  * trying to flush dirty scattered data (i.e. updated fnode) back to
  * the inode.
@@ -6353,7 +6390,26 @@ void Locker::handle_file_lock(ScatterLock *lock, const cref_t<MLock> &m)
 
     // requests....
   case LOCK_AC_REQSCATTER:
-    if (lock->is_stable()) {
+    if (double delay = g_conf().get_val<double>("mds_inject_scatter_request_delay");
+	delay > 0 && delayed_scatter_requests.insert(m.get()).second) {
+      dout(0) << "handle_file_lock delaying scatter request " << delay
+	      << "s (mds_inject_scatter_request_delay) on " << *lock
+	      << " on " << *lock->get_parent() << dendl;
+      mds->timer.add_event_after(delay, new C_MDS_RetryMessage(mds, m));
+      break;
+    }
+    delayed_scatter_requests.erase(m.get());
+    if (!in->is_auth() || in->is_frozen()) {
+      /* Migrator::export_frozen() asks for this from a replica that no
+       * longer holds an auth_pin on the inode, so by now the inode may be
+       * frozen, whose locks must not change, or exported to another mds.
+       * Drop the request; the exporter waits for the lock with a time
+       * limit and gives up on the export.
+       */
+      dout(7) << "handle_file_lock dropping scatter request on " << *lock
+	      << " on " << *lock->get_parent()
+	      << (in->is_auth() ? ", frozen" : ", not auth") << dendl;
+    } else if (lock->is_stable()) {
       /* NOTE: we can do this _even_ if !can_auth_pin (i.e. freezing)
        *  because the replica should be holding an auth_pin if they're
        *  doing this (and thus, we are freezing, not frozen, and indefinite

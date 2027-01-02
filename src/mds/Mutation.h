@@ -221,6 +221,7 @@ public:
 
   // auth pins
   bool is_auth_pinned(MDSCacheObject *object) const;
+  bool has_freezing_auth_pin() const;
   void auth_pin(MDSCacheObject *object);
   void auth_unpin(MDSCacheObject *object);
   void drop_local_auth_pins();
