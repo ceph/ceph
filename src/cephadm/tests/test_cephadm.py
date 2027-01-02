@@ -4359,7 +4359,8 @@ class TestGapListTimer:
         ctx.data_dir = str(tmp_path)
         ctx.container_engine = mock.Mock(path='/usr/bin/podman')
         ident = _cephadm.DaemonIdentity('fsid', 'rgw-gap-list', 'host.abc')
-        (tmp_path / 'fsid' / 'rgw-gap-list.host.abc').mkdir(parents=True)
+        (tmp_path / 'fsid' / 'rgw-gap-list.host.abc').mkdir(
+            parents=True, exist_ok=True)
         gap_list = {'pool': 'data', 'sync_pool': 'index', **gap_list}
         with mock.patch('cephadmlib.systemd_unit.install_timer_unit') as timer:
             _cephadm._deploy_gap_list_timer(ctx, ident, gap_list)
@@ -4442,6 +4443,83 @@ class TestGapListTimer:
         assert 'command -v /usr/bin/rgw-gap-list' in script
         assert 'rgw-gap-list.py' not in script
         assert '"reason\\": \\"script_missing' in script
+
+    def test_no_promexport_without_pushgateway(self, tmp_path):
+        script, _ = self._deploy(tmp_path, {})
+        assert '--promexport' not in script
+        assert 'metrics/job' not in script
+
+    def test_promexport_posts_with_tls_material(self, tmp_path):
+        script, timer = self._deploy(
+            tmp_path,
+            {
+                'pushgateway_url': 'https://push.example:9091/',
+                'service_name': 'rgw-gap-list.zone1',
+                'namespace': 'ns-a',
+                'root_cert': 'CA',
+                'client_cert': 'CERT',
+                'client_key': 'KEY',
+            },
+        )
+        assert '--promexport' in script
+        assert '-X PUT' in script
+        assert '-X DELETE' in script
+        assert '--max-time 15' in script
+        assert script.count('timeout --kill-after=300s 86400s') == 2
+        assert (
+            'https://push.example:9091/metrics/job/rgw-gap-list'
+            '/service/rgw-gap-list.zone1/namespace/ns-a'
+            '/sync_pool/index'
+            in script
+        )
+        # scan 86400+300+60, plus the same timeout and grace for the export
+        assert timer.call_args.kwargs['timeout_sec'] == 173460
+        cdata = '/var/lib/ceph/rgw-gap-list/ceph-host.abc'
+        assert f'--cacert {cdata}/gap-list-push-ca.pem' in script
+        data = tmp_path / 'fsid' / 'rgw-gap-list.host.abc'
+        assert (data / 'gap-list-push.key').read_text() == 'KEY'
+
+    def test_changed_push_target_deletes_saved_group(self, tmp_path):
+        data = tmp_path / 'fsid' / 'rgw-gap-list.host.abc'
+        data.mkdir(parents=True)
+        endpoint = data / 'gap-list.endpoint'
+        old = 'http://old.example:9091/metrics/job/rgw-gap-list/service/old'
+        endpoint.write_text(
+            f'endpoint={old}\n'
+            'pushgateway_url=http://old.example:9091\n'
+            'zone_name=old/rgw-gap-list/index\n'
+        )
+        with mock.patch.object(
+                _cephadm, 'call', return_value=('202\n', '', 0)) as delete:
+            self._deploy(tmp_path, {
+                'pushgateway_url': 'http://push.example:9091',
+            })
+        assert not endpoint.exists()
+        assert any(
+            old in ' '.join(map(str, c.args[1])) for c in delete.call_args_list
+        )
+
+    def test_same_push_target_is_kept_on_handoff(self, tmp_path):
+        data = tmp_path / 'fsid' / 'rgw-gap-list.host.abc'
+        data.mkdir(parents=True)
+        endpoint = data / 'gap-list.endpoint'
+        kept = (
+            'http://push.example:9091/metrics/job/rgw-gap-list'
+            '/service/rgw-gap-list/namespace/rgw-gap-list/sync_pool/index'
+        )
+        endpoint.write_text(
+            f'endpoint={kept}\n'
+            'pushgateway_url=http://push.example:9091\n'
+            'zone_name=rgw-gap-list/rgw-gap-list/index\n'
+        )
+        with mock.patch.object(
+                _cephadm, 'call', return_value=('202\n', '', 0)) as delete:
+            script, _ = self._deploy(tmp_path, {
+                'push_target_url': 'http://push.example:9091',
+            })
+        assert not delete.called
+        assert endpoint.read_text().startswith(f'endpoint={kept}\n')
+        assert '--promexport' not in script
 
     def test_extra_opts_with_hash_produces_valid_bash(self, tmp_path):
         # A stray '#' in extra_opts must not comment out the rest of the

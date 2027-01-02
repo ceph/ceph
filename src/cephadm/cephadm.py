@@ -1205,6 +1205,12 @@ def _delete_pushgateway_group(
     ctx: CephadmContext,
     ident: 'DaemonIdentity',
     endpoint: str,
+    cert_names: Tuple[str, str, str] = (
+        'metrics-push-ca.pem',
+        'metrics-push.crt',
+        'metrics-push.key',
+    ),
+    container_data_dir: str = '',
 ) -> bool:
     # 404 means the group is already gone. Pushgateway returns 202 on
     # delete. A failure must not abort reconfig; the caller keeps the
@@ -1212,11 +1218,6 @@ def _delete_pushgateway_group(
     if not endpoint:
         return True
     data_dir = ident.data_dir(ctx.data_dir)
-    cert_names = (
-        'metrics-push-ca.pem',
-        'metrics-push.crt',
-        'metrics-push.key',
-    )
     have_certs = all(
         os.path.exists(os.path.join(data_dir, name)) for name in cert_names
     )
@@ -1236,9 +1237,9 @@ def _delete_pushgateway_group(
             if ids:
                 cid = ids[0]
                 break
-    cert_dir = (
-        f'/var/lib/ceph/radosgw/ceph-rgw.{ident.daemon_id}' if cid else data_dir
-    )
+    if not container_data_dir:
+        container_data_dir = f'/var/lib/ceph/radosgw/ceph-rgw.{ident.daemon_id}'
+    cert_dir = container_data_dir if cid else data_dir
     cmd = [
         'curl', '-sS', '-o', '/dev/null', '-w', '%{http_code}',
         '-X', 'DELETE',
@@ -1493,6 +1494,78 @@ def _deploy_gap_list_timer(
     # flags and reads its identity from CEPH_ARGS instead.
     ceph_args = f'-n {shlex.quote(client_name)} -k {shlex.quote(keyring_path)}'
 
+    # Same grouping style as the RGW bucket push (/zone/<id>): one job,
+    # then the labels that keep two scanners from sharing a group.
+    from urllib.parse import quote
+    service_name = str(gap_list.get('service_name') or ident.daemon_type)
+    group_namespace = str(gap_list.get('namespace') or 'rgw-gap-list')
+    group_key = f'{service_name}/{group_namespace}/{sync_pool}'
+    # The elected daemon posts. A former poster still learns the target
+    # so a handoff keeps the group and a real change deletes it.
+    post_url = str(gap_list.get('pushgateway_url') or '').rstrip('/')
+    target_url = post_url or str(gap_list.get('push_target_url') or '').rstrip('/')
+
+    def _group_endpoint(url: str) -> str:
+        if not url:
+            return ''
+        return (
+            f'{url}/metrics/job/rgw-gap-list'
+            f'/service/{quote(service_name, safe="")}'
+            f'/namespace/{quote(group_namespace, safe="")}'
+            f'/sync_pool/{quote(str(sync_pool), safe="")}'
+        )
+
+    pushgateway_endpoint = _group_endpoint(post_url)
+    pushgateway_args = ''
+    endpoint_path = os.path.join(data_dir, 'gap-list.endpoint')
+    saved_endpoint = _read_metrics_push_endpoint(endpoint_path)
+    if _metrics_push_target_changed(saved_endpoint, target_url, group_key):
+        endpoint = saved_endpoint.get('endpoint', '')
+        if endpoint and _delete_pushgateway_group(
+                ctx,
+                ident,
+                endpoint,
+                cert_names=(
+                    'gap-list-push-ca.pem',
+                    'gap-list-push.crt',
+                    'gap-list-push.key',
+                ),
+                container_data_dir=(
+                    f'/var/lib/ceph/rgw-gap-list/ceph-{ident.daemon_id}'
+                ),
+        ):
+            unlink_file(endpoint_path, missing_ok=True)
+            logger.info(
+                f'Removed pushgateway group {endpoint} for '
+                f'{ident.daemon_name}'
+            )
+        elif endpoint:
+            logger.warning(
+                f'Leaving {endpoint_path} in place so the pushgateway '
+                f'group for {ident.daemon_name} can be deleted later'
+            )
+    # --promexport reads every result object, so it gets the same
+    # configured timeout as the scan. systemd needs that extra time.
+    if post_url:
+        host_deadline += timeout + kill_after
+        root_cert = gap_list.get('root_cert', '')
+        client_cert = gap_list.get('client_cert', '')
+        client_key = gap_list.get('client_key', '')
+        if root_cert and client_cert and client_key:
+            for fname, content in [
+                    ('gap-list-push-ca.pem', root_cert),
+                    ('gap-list-push.crt', client_cert),
+                    ('gap-list-push.key', client_key)]:
+                fpath = os.path.join(data_dir, fname)
+                with write_new(fpath, owner=None, perms=0o600) as f:
+                    f.write(content)
+            cdata_dir = f'/var/lib/ceph/rgw-gap-list/ceph-{ident.daemon_id}'
+            pushgateway_args = (
+                f'--cacert {shlex.quote(cdata_dir + "/gap-list-push-ca.pem")} '
+                f'--cert {shlex.quote(cdata_dir + "/gap-list-push.crt")} '
+                f'--key {shlex.quote(cdata_dir + "/gap-list-push.key")}'
+            )
+
     engine = ctx.container_engine.path
     script = templating.render(
         ctx,
@@ -1505,13 +1578,18 @@ def _deploy_gap_list_timer(
         opts=opts,
         timeout=timeout,
         kill_after=kill_after,
+        endpoint_file=endpoint_path,
+        pushgateway_url=post_url,
+        group_key=group_key,
+        pushgateway_endpoint=pushgateway_endpoint,
+        pushgateway_args=pushgateway_args,
     )
     with write_new(script_path, owner=None, perms=0o755) as f:
         f.write(script)
 
     logger.info(
         f'Installing gap-list timer for {ident.daemon_name} '
-        f'(interval={interval}s)'
+        f'(interval={interval}s, pushgateway={post_url or "none"})'
     )
     systemd_unit.install_timer_unit(
         ctx,
