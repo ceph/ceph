@@ -167,6 +167,72 @@ class TestExportPin(CephFSTestCase):
         self.mount_a.setfattr("1/2", "ceph.dir.pin", "0")
         self._wait_subtrees([('/1/2', 0)], status=self.status, rank=0)
 
+    def _fail_with_unloaded_pins(self, pins):
+        """
+        Pin each path to its rank, then fail rank 1 so that the MDS taking
+        it over has nothing of the dirfrags pinned to it loaded.
+        """
+        for path, rank in pins:
+            self.mount_a.setfattr(path, "ceph.dir.pin", str(rank))
+        self._wait_subtrees([('/'+p, r) for p, r in pins], status=self.status,
+                            rank="all")
+
+        # nothing may load the dirfrags on the new MDS: no client caps to
+        # reconnect, nothing of them to replay
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"], rank=1)
+        self.fs.rank_fail(rank=1)
+        self.status = self.fs.wait_for_daemons()
+
+    def _assert_subtree(self, path, rank):
+        subtrees = self._get_subtrees(status=self.status, rank="all", path=path)
+        self.assertEqual([(s['dir']['path'], s['auth_first']) for s in subtrees],
+                         [(path, rank)])
+
+    def test_failover(self):
+        """
+        That a pinned subtree stays on its rank after the rank fails over,
+        when nothing of it is loaded on the new MDS yet.
+        """
+        self._fail_with_unloaded_pins([("1", 1)])
+        time.sleep(30) # for something to not happen
+        self._assert_subtree('/1', 1)
+
+    def test_failover_export(self):
+        """
+        That an export by the new MDS of a failed over rank does not give
+        away a pinned subtree it has not loaded yet.
+        """
+        # directories of files only, so that nothing loads them on the new
+        # MDS; an empty directory is not exported to its pin target
+        self.mount_a.run_shell_payload("mkdir a b && touch a/file0 b/file0")
+        self._fail_with_unloaded_pins([("a", 1), ("b", 1)])
+        time.sleep(30)
+        self._assert_subtree('/a', 1)
+
+        # load /b on rank 1 and move it away: the export trims the cache
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell_payload("touch b/file1; ls b")
+        self.mount_a.setfattr("b", "ceph.dir.pin", "0")
+        self._wait_subtrees([('/b', 0)], status=self.status, rank=0, path='/b')
+        time.sleep(10) # for something to not happen
+        self._assert_subtree('/a', 1)
+
+    def test_failover_repin(self):
+        """
+        That a pinned subtree that is not loaded moves to its new pin target
+        and stays there.
+        """
+        self._fail_with_unloaded_pins([("1", 1)])
+        time.sleep(10)
+        self._assert_subtree('/1', 1)
+
+        self.mount_a.mount_wait()
+        self.mount_a.setfattr("1", "ceph.dir.pin", "2")
+        self._wait_subtrees([('/1', 2)], status=self.status, rank=2, path='/1')
+        time.sleep(30) # for something to not happen
+        self._assert_subtree('/1', 2)
+
     def test_phantom_rank(self):
         self.mount_a.setfattr("1", "ceph.dir.pin", "0")
         self.mount_a.setfattr("1/2", "ceph.dir.pin", "10")
@@ -482,15 +548,30 @@ done
         # pin /tree so it does not export during failover
         self._setup_tree(distributed=True)
         self._wait_distributed_subtrees(3 * 2, status=self.status, rank="all")
-        #test = [(s['dir']['path'], s['auth_first']) for s in subtrees]
+        def dist_subtrees():
+            subtrees = self._get_subtrees(status=self.status, rank="all", path="/tree")
+            return sorted((s['dir']['dirfrag'], s['auth_first']) for s in subtrees
+                          if s['distributed_ephemeral_pin'])
+        subtrees_before = dist_subtrees()
         before = self.fs.ranks_perf(lambda p: p['mds']['exported'])
         log.info(f"export stats: {before}")
+        # nothing may load the dirfrags on the new MDS: no client caps to
+        # reconnect, nothing of them to replay
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"], rank=1)
         self.fs.rank_fail(rank=1)
         self.status = self.fs.wait_for_daemons()
         time.sleep(10) # waiting for something to not happen
         after = self.fs.ranks_perf(lambda p: p['mds']['exported'])
         log.info(f"export stats: {after}")
         self.assertEqual(before, after)
+        # the new MDS of rank 1 has nothing of its dirfrags loaded: give it
+        # time to trim and check that it keeps them
+        time.sleep(20)
+        subtrees_after = dist_subtrees()
+        log.info(f"subtrees before: {subtrees_before}")
+        log.info(f"subtrees after: {subtrees_after}")
+        self.assertEqual(subtrees_before, subtrees_after)
 
     def test_ephemeral_pin_distribution(self):
         """
@@ -631,6 +712,10 @@ done
         before = [(s['dir']['path'], s['auth_first']) for s in subtrees]
         before.sort();
 
+        # nothing may load the dirfrags on the new MDS: no client caps to
+        # reconnect, nothing of them to replay
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"], rank=1)
         self.fs.rank_fail(rank=1)
         self.status = self.fs.wait_for_daemons()
 
