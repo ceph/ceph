@@ -3,7 +3,7 @@
 
 #include <errno.h>
 #include <ctime>
-#include <regex>
+#include <boost/regex.hpp>
 #include <boost/format.hpp>
 #include <boost/algorithm/string/replace.hpp>
 
@@ -219,8 +219,8 @@ int AssumeRoleRequestBase::validate_input(const DoutPrefixProvider *dpp) const
       return -EINVAL;
     }
 
-    std::regex regex_roleSession("[A-Za-z0-9_=,.@-]+");
-    if (! std::regex_match(roleSessionName, regex_roleSession)) {
+    static const boost::regex regex_roleSession("[A-Za-z0-9_=,.@-]+");
+    if (! boost::regex_match(roleSessionName, regex_roleSession)) {
       ldpp_dout(dpp, 0) << "ERROR: Role session name is incorrect: " << roleSessionName << dendl;
       return -EINVAL;
     }
@@ -250,8 +250,8 @@ int AssumeRoleRequest::validate_input(const DoutPrefixProvider *dpp) const
       return -EINVAL;
     }
 
-    std::regex regex_externalId("[A-Za-z0-9_=,.@:/-]+");
-    if (! std::regex_match(externalId, regex_externalId)) {
+    static const boost::regex regex_externalId("[A-Za-z0-9_=,.@:/-]+");
+    if (! boost::regex_match(externalId, regex_externalId)) {
       ldpp_dout(dpp, 0) << "ERROR: Invalid external Id: " << externalId << dendl;
       return -EINVAL;
     }
@@ -262,8 +262,8 @@ int AssumeRoleRequest::validate_input(const DoutPrefixProvider *dpp) const
       return -EINVAL;
     }
 
-    std::regex regex_serialNumber("[A-Za-z0-9_=/:,.@-]+");
-    if (! std::regex_match(serialNumber, regex_serialNumber)) {
+    static const boost::regex regex_serialNumber("[A-Za-z0-9_=/:,.@-]+");
+    if (! boost::regex_match(serialNumber, regex_serialNumber)) {
       ldpp_dout(dpp, 0) << "Incorrect serial number: " << serialNumber << dendl;
       return -EINVAL;
     }

@@ -3,10 +3,10 @@
 
 #include <cstring>
 #include <iostream>
-#include <regex>
 #include <sstream>
 #include <utility>
 
+#include <boost/regex.hpp>
 #include <fmt/ranges.h>
 #include <fmt/std.h>
 
@@ -36,9 +36,9 @@ using std::uint16_t;
 using std::uint64_t;
 
 using boost::container::flat_set;
-using std::regex;
-using std::regex_match;
-using std::smatch;
+using boost::regex;
+using boost::regex_match;
+using boost::smatch;
 
 using rapidjson::BaseReaderHandler;
 using rapidjson::UTF8;
@@ -385,10 +385,16 @@ parse_principal_(const struct Keyword* w, std::string&& s,
 
       static const char rx_str[] = "([^/]*)/(.*)";
       static const regex rx(rx_str, sizeof(rx_str) - 1,
-			    std::regex_constants::ECMAScript |
-			    std::regex_constants::optimize);
+			    boost::regex_constants::ECMAScript |
+			    boost::regex_constants::optimize);
       smatch match;
-      if (regex_match(a->resource, match, rx) && match.size() == 3) {
+      bool matched = false;
+      try {
+	matched = regex_match(a->resource, match, rx);
+      } catch (const boost::regex_error&) {
+	// boost::regex_match throws when it gives up on a match
+      }
+      if (matched && match.size() == 3) {
 	if (match[1] == "user") {
 	  return Principal::user(std::move(a->account),
 				 match[2]);
