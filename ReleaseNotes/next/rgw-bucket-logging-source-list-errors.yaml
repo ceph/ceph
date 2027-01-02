@@ -1,0 +1,7 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          PutBucketLogging and related updates now fail the request when the log
+          bucket's logging source list cannot be updated, instead of ignoring the error.

@@ -939,19 +939,23 @@ int update_bucket_logging_sources(const DoutPrefixProvider* dpp, std::unique_ptr
     try {
       source_buckets sources;
       ceph::decode(sources, iter->second);
-      if ((add && sources.insert(src_bucket_id).second) ||
-          (!add && sources.erase(src_bucket_id) > 0)) {
-        bufferlist bl;
-        ceph::encode(sources, bl);
-        iter->second = std::move(bl);
-        return bucket->merge_and_store_attrs(dpp, attrs, y);
+      if (add) {
+        if (!sources.insert(src_bucket_id).second) {
+          // already present
+          return 0;
+        }
+      } else if (sources.erase(src_bucket_id) == 0) {
+        return 0;
       }
+      bufferlist bl;
+      ceph::encode(sources, bl);
+      iter->second = std::move(bl);
+      return bucket->merge_and_store_attrs(dpp, attrs, y);
     } catch (buffer::error& err) {
       ldpp_dout(dpp, 5) << "WARNING: failed to decode logging sources attribute '" << RGW_ATTR_BUCKET_LOGGING_SOURCES
         << "' for bucket '" << bucket->get_key() << "' when updating logging sources. error: " << err.what() << dendl;
+      return -EIO;
     }
-    // no change
-    return 0;
   }, y);
 }
 
