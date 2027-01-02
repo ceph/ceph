@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "log/Log.h"
+#include "log/TrackedLock.h"
 #include "common/Clock.h"
 #include "include/coredumpctl.h"
 #include "SubsystemMap.h"
@@ -19,7 +20,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <fstream>
+#include <future>
 #include <mutex>
+#include <system_error>
 #include <thread>
 
 #include <fmt/format.h>
@@ -176,6 +179,173 @@ TEST(Log, InsideLogLockAfterSubmitWait)
   log.stop();
 }
 #endif // __linux__
+
+TEST(TrackedLock, RecordsHolder)
+{
+  TrackedMutex m;
+  EXPECT_FALSE(m.is_held_by(pthread_self()));
+  {
+    TrackedLock l(m);
+    EXPECT_TRUE(m.is_held_by(pthread_self()));
+    EXPECT_FALSE(m.is_held_by(pthread_t(0)));
+  }
+  EXPECT_FALSE(m.is_held_by(pthread_self()));
+  // 0 means "no holder", but no thread is 0
+  EXPECT_FALSE(m.is_held_by(pthread_t(0)));
+}
+
+// Make a thread that holds m with a TrackedLock until release is set.
+static std::thread hold_in_thread(TrackedMutex& m,
+                                  std::promise<pthread_t>& locked,
+                                  std::shared_future<void> release)
+{
+  return std::thread([&m, &locked, release] {
+    TrackedLock l(m);
+    locked.set_value(pthread_self());
+    release.wait();
+  });
+}
+
+TEST(TrackedLock, UnlockAndLock)
+{
+  TrackedMutex m;
+  TrackedLock l(m);
+
+  l.unlock();
+  EXPECT_FALSE(m.is_held_by(pthread_self()));
+
+  // A different thread can take the mutex while l is unlocked.
+  std::promise<pthread_t> locked;
+  std::promise<void> release;
+  auto t = hold_in_thread(m, locked, release.get_future().share());
+  pthread_t other = locked.get_future().get();
+  EXPECT_TRUE(m.is_held_by(other));
+  EXPECT_FALSE(m.is_held_by(pthread_self()));
+  release.set_value();
+  t.join();
+  EXPECT_FALSE(m.is_held_by(other));
+
+  l.lock();
+  EXPECT_TRUE(m.is_held_by(pthread_self()));
+}
+
+TEST(TrackedLock, UnlockedLockKeepsOtherHolder)
+{
+  TrackedMutex m;
+  std::promise<pthread_t> locked;
+  std::promise<void> release;
+  std::thread t;
+  pthread_t other = 0;
+  {
+    TrackedLock l(m);
+    l.unlock();
+    t = hold_in_thread(m, locked, release.get_future().share());
+    other = locked.get_future().get();
+    // l goes out of scope without the mutex
+  }
+  EXPECT_TRUE(m.is_held_by(other));
+  release.set_value();
+  t.join();
+  EXPECT_FALSE(m.is_held_by(other));
+}
+
+// A call in the wrong state must throw and must not change the holder.
+TEST(TrackedLock, MisuseKeepsHolder)
+{
+  TrackedMutex m;
+  std::condition_variable cond;
+  std::promise<pthread_t> locked;
+  std::promise<void> release;
+  TrackedLock l(m);
+  l.unlock();
+
+  auto t = hold_in_thread(m, locked, release.get_future().share());
+  pthread_t other = locked.get_future().get();
+  EXPECT_TRUE(m.is_held_by(other));
+  // l does not hold the mutex
+  EXPECT_THROW(l.unlock(), std::system_error);
+  EXPECT_TRUE(m.is_held_by(other));
+  EXPECT_THROW(l.wait(cond), std::system_error);
+  EXPECT_TRUE(m.is_held_by(other));
+  EXPECT_FALSE(m.is_held_by(pthread_self()));
+  release.set_value();
+  t.join();
+
+  l.lock();
+  // l holds the mutex
+  EXPECT_THROW(l.lock(), std::system_error);
+  EXPECT_TRUE(m.is_held_by(pthread_self()));
+}
+
+// The holder must name the waiting thread again after the wait, also
+// when a different thread took and released the mutex during the wait.
+TEST(TrackedLock, HolderAfterWait)
+{
+  TrackedMutex m;
+  std::condition_variable cond;
+  bool done = false;
+  bool other_was_holder = false;
+  pthread_t other = 0;
+
+  TrackedLock l(m);
+  // The thread can take m only while this thread waits.
+  std::thread t([&] {
+    TrackedLock lt(m);
+    other = pthread_self();
+    other_was_holder = m.is_held_by(other);
+    done = true;
+    cond.notify_all();
+  });
+  while (!done) {
+    l.wait(cond);
+  }
+  EXPECT_TRUE(m.is_held_by(pthread_self()));
+  EXPECT_TRUE(other_was_holder);
+  l.unlock();
+  t.join();
+  EXPECT_FALSE(m.is_held_by(pthread_self()));
+}
+
+// is_inside_log_lock(pthread_t) must name only the thread that holds a
+// log lock, and only while it holds the lock.
+TEST(Log, InsideLogLockOfOtherThread)
+{
+  SubsystemMap subs;
+  GatedLog log(&subs);
+
+  // A thread that waits and holds no log lock.
+  std::promise<void> release_idle;
+  std::thread idle([f = release_idle.get_future()] { f.wait(); });
+
+  // Stop a thread in flush(), with m_flush_mutex held.
+  log.close();
+  std::promise<void> flushed;
+  std::promise<void> release_flusher;
+  std::thread flusher([&, f = release_flusher.get_future()] {
+    log.flush();
+    flushed.set_value();
+    f.wait();
+  });
+  pthread_t inside = log.wait_for_stopped();
+  EXPECT_EQ(flusher.native_handle(), inside);
+
+  EXPECT_TRUE(log.is_inside_log_lock(inside));
+  EXPECT_FALSE(log.is_inside_log_lock(pthread_self()));
+  EXPECT_FALSE(log.is_inside_log_lock());
+  EXPECT_FALSE(log.is_inside_log_lock(idle.native_handle()));
+  EXPECT_FALSE(log.is_inside_log_lock(pthread_t(0)));
+
+  // The thread leaves the lock and stays alive.
+  log.open();
+  flushed.get_future().wait();
+  EXPECT_FALSE(log.is_inside_log_lock(inside));
+  EXPECT_FALSE(log.is_inside_log_lock(pthread_self()));
+
+  release_flusher.set_value();
+  flusher.join();
+  release_idle.set_value();
+  idle.join();
+}
 
 TEST(Log, Simple)
 {
