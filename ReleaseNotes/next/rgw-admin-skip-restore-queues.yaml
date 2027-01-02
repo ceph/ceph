@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin` no longer sets up the cloud restore queues, which none
+          of its commands use. Commands such as `radosgw-admin sync status` used
+          to create or open every queue shard (`rgw_restore_max_objs`, 32 by
+          default), one at a time. See
+          [issue 84298](https://tracker.ceph.com/issues/84298).

@@ -493,6 +493,7 @@ protected:
 
   bool use_cache{false};
   bool use_gc{true};
+  bool use_restore{true};
   bool use_datacache{false};
 
   int get_obj_head_ioctx(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, const rgw_obj& obj, librados::IoCtx *ioctx);
@@ -508,6 +509,15 @@ public:
   RGWRados& set_use_gc(bool status) {
     use_gc = status;
     return *this;
+  }
+
+  RGWRados& set_use_restore(bool status) {
+    use_restore = status;
+    return *this;
+  }
+
+  bool get_use_restore() const {
+    return use_restore;
   }
 
   RGWRados& set_use_datacache(bool status) {
