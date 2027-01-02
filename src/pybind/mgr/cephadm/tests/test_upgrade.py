@@ -1641,6 +1641,232 @@ def test_enough_mds_for_ok_to_stop(get, get_daemons_by_service, cephadm_module: 
         DaemonDescription(daemon_type='mds', daemon_id='myfs.test.host1.gfknd', service_name='mds.myfs.test'))
 
 
+def test_upgrade_health_error_alert_id_registered():
+    # https://tracker.ceph.com/issues/ (cephadm-upgrade-fs-max-mds-rejected-by-mon)
+    # The alert must be registered in UPGRADE_ERRORS *before* _fail_upgrade()
+    # can raise it -- _fail_upgrade() asserts membership.
+    assert 'UPGRADE_HEALTH_ERROR' in CephadmUpgrade.UPGRADE_ERRORS
+
+
+def _fs_health_warning_error(retval: int = -errno.EPERM) -> MonCommandFailed:
+    return MonCommandFailed(
+        'fs set failed: One or more file system health warnings are present. '
+        'Modifying the file system setting variable "max_mds" may not help '
+        'troubleshoot or recover from these warnings and may further '
+        'destabilize the system. If you really wish to proceed, run again '
+        f'with --yes-i-really-mean-it retval: {retval}'
+    )
+
+
+def _mgr_health_get_result(
+        *check_ids: str, severity: str = 'HEALTH_WARN', message: Optional[str] = None) -> dict:
+    """Mimics the shape of self.mgr.get('health') for the given active check ids,
+    all reported at the same severity and message (real health reports carry one of
+    each per check)."""
+    check = {
+        'severity': severity,
+        'summary': {'message': message or 'no summary available'},
+    }
+    return {'json': json.dumps({'checks': {c: dict(check) for c in check_ids}})}
+
+
+@mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+@mock.patch("cephadm.CephadmOrchestrator.check_mon_command")
+@mock.patch("cephadm.CephadmOrchestrator.get")
+def test_prepare_for_mds_upgrade_health_warning_pauses_with_alert(
+        get, check_mon_command, cephadm_module: CephadmOrchestrator):
+    # Scale-down side (upgrade.py:_prepare_for_mds_upgrade). The mon rejects
+    # `fs set <fs> max_mds 1` while MDS_CLIENT_RECALL is active; this must
+    # surface as the new, actionable UPGRADE_HEALTH_ERROR alert instead of
+    # falling through to the opaque, generic UPGRADE_EXCEPTION.
+    cephadm_module.upgrade.upgrade_state = UpgradeState('target_image', 'pid')
+    get.side_effect = [
+        {'filesystems': [{'id': 1, 'mdsmap': {
+            'fs_name': 'cephfs1', 'max_mds': 2, 'flags': 0}}]},
+        _mgr_health_get_result('MDS_CLIENT_RECALL', message='1 clients failing to respond to cache pressure'),
+    ]
+    check_mon_command.side_effect = _fs_health_warning_error()
+
+    result = cephadm_module.upgrade._prepare_for_mds_upgrade('20.2.1', [])
+
+    assert result is False
+    assert cephadm_module.upgrade.upgrade_state.paused is True
+    assert 'UPGRADE_HEALTH_ERROR' in cephadm_module.health_checks
+    alert = cephadm_module.health_checks['UPGRADE_HEALTH_ERROR']
+    assert "cephfs1" in alert['summary']
+    detail_text = ' '.join(alert['detail'])
+    assert 'ceph fs set cephfs1 max_mds 1 --yes-i-really-mean-it' in detail_text
+    # The warning's own severity and summary message are surfaced verbatim,
+    # not a hand-written guess at how serious or transient it is.
+    assert 'MDS_CLIENT_RECALL (HEALTH_WARN)' in detail_text
+    assert '1 clients failing to respond to cache pressure' in detail_text
+
+
+@mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+@mock.patch("cephadm.CephadmOrchestrator.check_mon_command")
+@mock.patch("cephadm.CephadmOrchestrator.get")
+def test_prepare_for_mds_upgrade_health_warning_error_severity_cautions_against_override(
+        get, check_mon_command, cephadm_module: CephadmOrchestrator):
+    # Not every health warning that can trip this mon gate is transient --
+    # MDS_DAMAGE (real metadata damage) is reported at HEALTH_ERR, not WARN.
+    # The alert must surface that real severity rather than assuming every
+    # cause behaves like the common, usually-transient case.
+    cephadm_module.upgrade.upgrade_state = UpgradeState('target_image', 'pid')
+    get.side_effect = [
+        {'filesystems': [{'id': 1, 'mdsmap': {
+            'fs_name': 'cephfs1', 'max_mds': 2, 'flags': 0}}]},
+        _mgr_health_get_result('MDS_DAMAGE', severity='HEALTH_ERR', message='1 mds daemon damaged'),
+    ]
+    check_mon_command.side_effect = _fs_health_warning_error()
+
+    result = cephadm_module.upgrade._prepare_for_mds_upgrade('20.2.1', [])
+
+    assert result is False
+    assert cephadm_module.upgrade.upgrade_state.paused is True
+    detail_text = ' '.join(cephadm_module.health_checks['UPGRADE_HEALTH_ERROR']['detail'])
+    assert 'MDS_DAMAGE (HEALTH_ERR)' in detail_text
+    assert '1 mds daemon damaged' in detail_text
+
+
+@mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+@mock.patch("cephadm.CephadmOrchestrator.check_mon_command")
+@mock.patch("cephadm.CephadmOrchestrator.get")
+def test_complete_mds_upgrade_health_warning_pauses_with_alert(
+        get, check_mon_command, cephadm_module: CephadmOrchestrator):
+    # Restore side (upgrade.py:_complete_mds_upgrade) has the identical,
+    # previously-unguarded exposure as the scale-down side. fs_original_max_mds
+    # must be left intact (not cleared) so a resumed upgrade retries the
+    # restore rather than silently abandoning it at max_mds=1.
+    cephadm_module.upgrade.upgrade_state = UpgradeState(
+        'target_image', 'pid', fs_original_max_mds={1: 3})
+    get.side_effect = [
+        {'filesystems': [{'id': 1, 'mdsmap': {'fs_name': 'cephfs1'}}]},
+        _mgr_health_get_result('MDS_CLIENT_RECALL'),
+    ]
+    check_mon_command.side_effect = _fs_health_warning_error()
+
+    cephadm_module.upgrade._complete_mds_upgrade()
+
+    assert cephadm_module.upgrade.upgrade_state.paused is True
+    assert 'UPGRADE_HEALTH_ERROR' in cephadm_module.health_checks
+    alert = cephadm_module.health_checks['UPGRADE_HEALTH_ERROR']
+    assert "cephfs1" in alert['summary']
+    assert 'ceph fs set cephfs1 max_mds 3 --yes-i-really-mean-it' in ' '.join(alert['detail'])
+    # not cleared: a resumed upgrade must retry the restore, not skip it
+    assert cephadm_module.upgrade.upgrade_state.fs_original_max_mds == {1: 3}
+
+
+@mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+@mock.patch("cephadm.CephadmOrchestrator.check_mon_command")
+@mock.patch("cephadm.CephadmOrchestrator.get")
+def test_complete_mds_upgrade_skips_filesystem_already_restored_by_manual_override(
+        get, check_mon_command, cephadm_module: CephadmOrchestrator):
+    # If an operator ran the alert's `--yes-i-really-mean-it` override by hand
+    # while paused, max_mds is already back at its original value by the time
+    # the upgrade resumes. Resending `fs set max_mds` here would needlessly
+    # re-trip the mon's health-warning gate (it rejects on the warning alone,
+    # regardless of whether the value actually changes) -- see FSCommands.cc's
+    # `var == "max_mds" && !confirm && has_any_health_warning()` check, which
+    # doesn't compare against the current value at all.
+    cephadm_module.upgrade.upgrade_state = UpgradeState(
+        'target_image', 'pid', fs_original_max_mds={1: 3})
+    get.side_effect = [
+        {'filesystems': [{'id': 1, 'mdsmap': {'fs_name': 'cephfs1', 'max_mds': 3}}]},
+    ]
+
+    cephadm_module.upgrade._complete_mds_upgrade()
+
+    check_mon_command.assert_not_called()
+    assert cephadm_module.upgrade.upgrade_state.paused is not True
+    assert cephadm_module.upgrade.upgrade_state.fs_original_max_mds == {}
+
+
+@mock.patch.object(CephadmUpgrade, '_mark_upgrade_complete')
+@mock.patch.object(CephadmUpgrade, 'get_distinct_container_image_settings', return_value={})
+@mock.patch("cephadm.module.CephadmOrchestrator.lookup_release_name", return_value='tentacle')
+@mock.patch("cephadm.module.CephadmOrchestrator.get_active_mgr_digests", return_value=[])
+@mock.patch("cephadm.CephadmOrchestrator.check_mon_command")
+@mock.patch("cephadm.CephadmOrchestrator.get")
+@mock.patch(
+    "cephadm.module.CephadmOrchestrator.version",
+    new_callable=mock.PropertyMock,
+    return_value='ceph version 19.3.0-0 (hash)',
+)
+@mock.patch('cephadm.upgrade.CEPH_UPGRADE_ORDER', ['mds'])
+def test_do_upgrade_stops_tick_when_mds_restore_pauses_on_health_warning(
+        _version, get, check_mon_command, _get_active_mgr_digests,
+        _lookup_release_name, _get_distinct_container_image_settings,
+        _mark_upgrade_complete, cephadm_module: CephadmOrchestrator):
+    # _complete_mds_upgrade() pausing (UPGRADE_HEALTH_ERROR) must stop this
+    # _do_upgrade() tick immediately -- otherwise it falls through to
+    # _mark_upgrade_complete() in the same tick, dropping fs_original_max_mds
+    # and leaving the restore permanently unfinished.
+    cephadm_module.upgrade.upgrade_state = UpgradeState(
+        'target_image', 'pid',
+        target_id='image_id',
+        target_digests=['new_image@repo_digest'],
+        target_version='19.3.0-0',
+        health_warnings_mute_skipped=True,
+        fs_original_max_mds={1: 3},
+    )
+    get.side_effect = [
+        {'filesystems': [{'id': 1, 'mdsmap': {'fs_name': 'cephfs1'}}]},
+        _mgr_health_get_result('MDS_CLIENT_RECALL'),
+    ]
+    check_mon_command.side_effect = _fs_health_warning_error()
+
+    cephadm_module.upgrade._do_upgrade()
+
+    assert cephadm_module.upgrade.upgrade_state is not None
+    assert cephadm_module.upgrade.upgrade_state.paused is True
+    assert cephadm_module.upgrade.upgrade_state.fs_original_max_mds == {1: 3}
+    _mark_upgrade_complete.assert_not_called()
+
+
+@mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+@mock.patch("cephadm.CephadmOrchestrator.check_mon_command")
+@mock.patch("cephadm.CephadmOrchestrator.get")
+def test_prepare_for_mds_upgrade_succeeds_without_health_warning(
+        get, check_mon_command, cephadm_module: CephadmOrchestrator):
+    # Sanity check: an ordinary successful `fs set max_mds` must proceed
+    # exactly as before this change -- no alert, no pause.
+    cephadm_module.upgrade.upgrade_state = UpgradeState('target_image', 'pid')
+    get.side_effect = [
+        {'filesystems': [{'id': 1, 'mdsmap': {
+            'fs_name': 'cephfs1', 'max_mds': 2, 'flags': 0}}]},
+    ]
+    check_mon_command.return_value = (0, '', '')
+
+    result = cephadm_module.upgrade._prepare_for_mds_upgrade('20.2.1', [])
+
+    assert result is False  # scaling in progress, same as pre-existing behavior
+    assert cephadm_module.upgrade.upgrade_state.paused is not True
+    assert 'UPGRADE_HEALTH_ERROR' not in cephadm_module.health_checks
+
+
+@mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+@mock.patch("cephadm.CephadmOrchestrator.check_mon_command")
+@mock.patch("cephadm.CephadmOrchestrator.get")
+def test_prepare_for_mds_upgrade_reraises_unrelated_mon_command_failed(
+        get, check_mon_command, cephadm_module: CephadmOrchestrator):
+    # A MonCommandFailed for a *different* reason must not be misclassified
+    # as the health-warning case -- it should still propagate so the
+    # existing generic UPGRADE_EXCEPTION handler in continue_upgrade() can
+    # catch it, preserving today's fallback behavior for unrelated failures.
+    cephadm_module.upgrade.upgrade_state = UpgradeState('target_image', 'pid')
+    get.side_effect = [
+        {'filesystems': [{'id': 1, 'mdsmap': {
+            'fs_name': 'cephfs1', 'max_mds': 2, 'flags': 0}}]},
+    ]
+    check_mon_command.side_effect = MonCommandFailed(
+        f'fs set failed: Invalid file system name retval: {-errno.EINVAL}')
+
+    with pytest.raises(MonCommandFailed):
+        cephadm_module.upgrade._prepare_for_mds_upgrade('20.2.1', [])
+
+    assert 'UPGRADE_HEALTH_ERROR' not in cephadm_module.health_checks
+
+
 def _mds_need_upgrade_entries() -> List[Tuple[DaemonDescription, bool]]:
     return [
         (DaemonDescription(
