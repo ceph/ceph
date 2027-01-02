@@ -108,17 +108,22 @@ ObjectContextLoader::load_and_lock_clone(
      * maps to head (a read on an rbd snapshot more recent than the most recent
      * write on this specific rbd block, for example).
      *
-     * In such an event, it's hypothetically possible that lock_type isn't
-     * RWREAD, in which case we need to drop and reacquire the lock.  However,
-     * this case is at present impossible.  Actual client requests cannot write
-     * to a snapshot and will therefore always be RWREAD.  The pathways that
-     * actually can mutate a clone do not set resolve_clone, so target will not
-     * become head here.
+     * If lock_head is false (a rollback to a snap that maps to head), the
+     * caller already holds a lock on head, and will release it. It must not
+     * be taken again here: should anyone be queued for that lock (e.g. the
+     * recovery of a clone, for reading), we would be queued behind them, while
+     * they wait for our caller to release it. Leave target_state.state as
+     * RWNONE, for the manager not to release a lock it does not own.
+     *
+     * Otherwise, head was locked above for reading. All such users that set
+     * resolve_clone are only reading, thus lock_type is RWREAD.
      */
     ceph_assert(manager.options.resolve_clone);
     ceph_assert(manager.target_state.is_empty());
     manager.set_state_obc(manager.target_state, manager.head_state.obc);
-    if (lock_type != manager.head_state.state) {
+    if (!lock_head) {
+      // already locked by the caller
+    } else if (lock_type != manager.head_state.state) {
       // This case isn't actually possible at the moment for the above reason.
       manager.head_state.release_lock();
       co_await manager.target_state.lock_to(lock_type);
