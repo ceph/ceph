@@ -214,6 +214,7 @@ from cephadmlib.daemons import (
     CephIscsi,
     CephNvmeof,
     CustomContainer,
+    FcmDedup,
     HAproxy,
     Keepalived,
     Monitoring,
@@ -269,6 +270,7 @@ def get_supported_daemons():
     supported_daemons.append(CephIscsi.daemon_type)
     supported_daemons.append(CephNvmeof.daemon_type)
     supported_daemons.append(CustomContainer.daemon_type)
+    supported_daemons.append(FcmDedup.daemon_type)
     supported_daemons.append(HAproxy.daemon_type)
     supported_daemons.append(Keepalived.daemon_type)
     supported_daemons.append(CephadmAgent.daemon_type)
@@ -1769,7 +1771,8 @@ def deploy_daemon_units(
     pre_start_commands: List[runscripts.Command] = []
     post_stop_commands: List[runscripts.Command] = []
 
-    if ident.daemon_type in ceph_daemons():
+    if ident.daemon_type in ceph_daemons() or ident.daemon_type == 'fcm-dedup':
+        # /var/run is tmpfs: recreate the run dir on every unit start
         install_path = find_program('install')
         pre_start_commands.append('{install_path} -d -m0770 -o {uid} -g {gid} /var/run/ceph/{fsid}\n'.format(install_path=install_path, fsid=ident.fsid, uid=uid, gid=gid))
     if ident.daemon_type == 'osd':
@@ -4972,6 +4975,12 @@ def command_rm_daemon(ctx):
     if ident.daemon_type in ['rgw']:
         rgw_asok_path = f'/var/run/ceph/{ctx.fsid}/ceph-client.{ctx.name}.*.asok'
         call(ctx, ['rm', '-rf', rgw_asok_path],
+             verbosity=CallVerbosity.DEBUG)
+
+    # remove fcm-dedup admin socket file if leftover
+    if ident.daemon_type == 'fcm-dedup':
+        fcm_asok_path = f'/var/run/ceph/{ctx.fsid}/ceph-client.{ident.daemon_name}.asok'
+        call(ctx, ['rm', '-f', fcm_asok_path],
              verbosity=CallVerbosity.DEBUG)
 
     data_dir = ident.data_dir(ctx.data_dir)
