@@ -655,6 +655,37 @@ TEST_F(TestMockIoObjectRequest, SkipParentRead) {
   ASSERT_EQ(-ENOENT, ctx.wait());
 }
 
+TEST_F(TestMockIoObjectRequest, MissingReadSnapENOENT) {
+  // ENOENT at a snap id that is no longer in the image snap set must not
+  // be treated as a hole (rbd-mirror can otherwise write zeros).
+  librbd::ImageCtx *ictx;
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+  ictx->sparse_read_threshold_bytes = 8096;
+
+  MockTestImageCtx mock_image_ctx(*ictx);
+
+  MockObjectMap mock_object_map;
+  if (ictx->test_features(RBD_FEATURE_OBJECT_MAP)) {
+    mock_image_ctx.object_map = &mock_object_map;
+  }
+
+  constexpr librados::snap_t missing_snap = 74;
+  auto io_context = mock_image_ctx.get_data_io_context();
+  io_context->set_read_snap(missing_snap);
+
+  InSequence seq;
+  expect_object_may_exist(mock_image_ctx, 0, true);
+  expect_get_read_flags(mock_image_ctx, missing_snap, 0);
+  expect_read(mock_image_ctx, ictx->get_object_name(0), 0, 4096, "", -ENOENT);
+
+  ReadExtents extents = {{0, 4096}};
+  C_SaferCond ctx;
+  auto req = MockObjectReadRequest::create(
+    &mock_image_ctx, 0, &extents, io_context, 0, 0, {}, nullptr, &ctx);
+  req->send();
+  ASSERT_EQ(-ESTALE, ctx.wait());
+}
+
 TEST_F(TestMockIoObjectRequest, CopyOnRead) {
   REQUIRE_FEATURE(RBD_FEATURE_LAYERING);
 
