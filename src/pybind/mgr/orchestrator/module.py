@@ -974,7 +974,10 @@ class OrchestratorCli(OrchestratorClientMixin, MgrModule):
                                 ', '.join(d.rejected_reasons)
                             )
                         )
-            out.append(table.get_string())
+            # PrettyTable pads every cell to the column width, so available
+            # devices (empty REJECT REASONS) get trailing whitespace that wraps
+            # awkwardly when the terminal is resized. Strip it per line.
+            out.append('\n'.join(line.rstrip() for line in table.get_string().splitlines()))
 
             if summary:
                 device_summary = [f"{device_count[devtype]} {devtype.upper()}" for devtype in sorted(device_count.keys())]
