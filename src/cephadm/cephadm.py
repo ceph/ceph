@@ -2039,6 +2039,14 @@ class MgrListener(Thread):
         sock = self._listen_socket
         self._listen_socket = None
         if sock is not None:
+            # close() alone does not wake a thread blocked in accept() on
+            # this socket: on Linux it keeps waiting until the socket
+            # timeout (60s) expires, which holds up agent exit past the
+            # unit's TimeoutStopSec. shutdown() wakes it right away.
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 sock.close()
             except Exception:
