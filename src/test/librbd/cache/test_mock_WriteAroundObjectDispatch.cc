@@ -221,7 +221,7 @@ TEST_F(TestMockCacheWriteAroundObjectDispatch, BlockedIO) {
   ASSERT_EQ(0, finish_ctx3.wait());
 }
 
-TEST_F(TestMockCacheWriteAroundObjectDispatch, QueuedIO) {
+TEST_F(TestMockCacheWriteAroundObjectDispatch, OverLimitIO) {
   librbd::ImageCtx *ictx;
   ASSERT_EQ(0, open_image(m_image_name, &ictx));
 
@@ -248,27 +248,88 @@ TEST_F(TestMockCacheWriteAroundObjectDispatch, QueuedIO) {
                                     &dispatch_ctx1));
   ASSERT_EQ(io::DISPATCH_RESULT_CONTINUE, dispatch_result);
   ASSERT_NE(finish_ctx_ptr1, &finish_ctx1);
+  ASSERT_EQ(0, dispatch_ctx1.wait());
+  ASSERT_EQ(0, finish_ctx1.wait());
 
+  // over the limit: dispatched at once, completed on commit
   MockContext finish_ctx2;
   MockContext dispatch_ctx2;
   Context* finish_ctx_ptr2 = &finish_ctx2;
 
+  expect_context_complete(dispatch_ctx2, 0);
   ASSERT_TRUE(object_dispatch.write(0, 8192, std::move(data), {}, 0, 0,
                                     std::nullopt, {}, nullptr, nullptr,
                                     &dispatch_result, &finish_ctx_ptr2,
                                     &dispatch_ctx2));
   ASSERT_EQ(io::DISPATCH_RESULT_CONTINUE, dispatch_result);
   ASSERT_NE(finish_ctx_ptr2, &finish_ctx2);
-  ASSERT_EQ(0, dispatch_ctx1.wait());
+  ASSERT_EQ(0, dispatch_ctx2.wait());
 
-  expect_context_complete(dispatch_ctx2, 0);
-  expect_context_complete(finish_ctx2, 0);
   finish_ctx_ptr1->complete(0);
 
-  ASSERT_EQ(0, finish_ctx1.wait());
-  ASSERT_EQ(0, dispatch_ctx2.wait());
-  ASSERT_EQ(0, finish_ctx2.wait());
+  expect_context_complete(finish_ctx2, 0);
   finish_ctx_ptr2->complete(0);
+  ASSERT_EQ(0, finish_ctx2.wait());
+}
+
+TEST_F(TestMockCacheWriteAroundObjectDispatch, OverLimitIOError) {
+  librbd::ImageCtx *ictx;
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+
+  MockTestImageCtx mock_image_ctx(*ictx);
+  MockWriteAroundObjectDispatch object_dispatch(&mock_image_ctx, 4095, false);
+  expect_op_work_queue(mock_image_ctx);
+
+  InSequence seq;
+
+  bufferlist data;
+  data.append(std::string(4096, '1'));
+
+  io::DispatchResult dispatch_result;
+  MockContext finish_ctx1;
+  MockContext dispatch_ctx1;
+  Context* finish_ctx_ptr1 = &finish_ctx1;
+
+  expect_context_complete(dispatch_ctx1, 0);
+  expect_context_complete(finish_ctx1, 0);
+
+  ASSERT_TRUE(object_dispatch.write(0, 0, std::move(data), {}, 0, 0,
+                                    std::nullopt, {}, nullptr, nullptr,
+                                    &dispatch_result, &finish_ctx_ptr1,
+                                    &dispatch_ctx1));
+  ASSERT_EQ(io::DISPATCH_RESULT_CONTINUE, dispatch_result);
+  ASSERT_NE(finish_ctx_ptr1, &finish_ctx1);
+  ASSERT_EQ(0, dispatch_ctx1.wait());
+  ASSERT_EQ(0, finish_ctx1.wait());
+
+  // over the limit: dispatched at once, completed on commit
+  MockContext finish_ctx2;
+  MockContext dispatch_ctx2;
+  Context* finish_ctx_ptr2 = &finish_ctx2;
+
+  expect_context_complete(dispatch_ctx2, 0);
+  ASSERT_TRUE(object_dispatch.write(0, 8192, std::move(data), {}, 0, 0,
+                                    std::nullopt, {}, nullptr, nullptr,
+                                    &dispatch_result, &finish_ctx_ptr2,
+                                    &dispatch_ctx2));
+  ASSERT_EQ(io::DISPATCH_RESULT_CONTINUE, dispatch_result);
+  ASSERT_NE(finish_ctx_ptr2, &finish_ctx2);
+  ASSERT_EQ(0, dispatch_ctx2.wait());
+
+  finish_ctx_ptr1->complete(0);
+
+  // the error goes to the write's own completion, not to a later flush
+  expect_context_complete(finish_ctx2, -EIO);
+  finish_ctx_ptr2->complete(-EIO);
+  ASSERT_EQ(-EIO, finish_ctx2.wait());
+
+  MockContext finish_ctx3;
+  MockContext dispatch_ctx3;
+  Context* finish_ctx_ptr3 = &finish_ctx3;
+  ASSERT_FALSE(object_dispatch.flush(io::FLUSH_SOURCE_USER, {}, nullptr,
+                                     &dispatch_result, &finish_ctx_ptr3,
+                                     &dispatch_ctx3));
+  ASSERT_EQ(finish_ctx_ptr3, &finish_ctx3);
 }
 
 TEST_F(TestMockCacheWriteAroundObjectDispatch, BlockedAndQueuedIO) {
@@ -405,7 +466,7 @@ TEST_F(TestMockCacheWriteAroundObjectDispatch, FlushQueuedOnInFlightIO) {
   ASSERT_EQ(0, finish_ctx2.wait());
 }
 
-TEST_F(TestMockCacheWriteAroundObjectDispatch, FlushQueuedOnQueuedIO) {
+TEST_F(TestMockCacheWriteAroundObjectDispatch, FlushOnOverLimitIO) {
   librbd::ImageCtx *ictx;
   ASSERT_EQ(0, open_image(m_image_name, &ictx));
 
@@ -433,41 +494,38 @@ TEST_F(TestMockCacheWriteAroundObjectDispatch, FlushQueuedOnQueuedIO) {
   ASSERT_EQ(io::DISPATCH_RESULT_CONTINUE, dispatch_result);
   ASSERT_NE(finish_ctx_ptr1, &finish_ctx1);
   ASSERT_EQ(0, dispatch_ctx1.wait());
+  ASSERT_EQ(0, finish_ctx1.wait());
 
+  // over the limit: dispatched at once, completed on commit
   MockContext finish_ctx2;
   MockContext dispatch_ctx2;
   Context* finish_ctx_ptr2 = &finish_ctx2;
 
+  expect_context_complete(dispatch_ctx2, 0);
   ASSERT_TRUE(object_dispatch.write(0, 8192, std::move(data), {}, 0, 0,
                                     std::nullopt, {}, nullptr, nullptr,
                                     &dispatch_result, &finish_ctx_ptr2,
                                     &dispatch_ctx2));
   ASSERT_EQ(io::DISPATCH_RESULT_CONTINUE, dispatch_result);
   ASSERT_NE(finish_ctx_ptr2, &finish_ctx2);
-  ASSERT_EQ(0, dispatch_ctx1.wait());
+  ASSERT_EQ(0, dispatch_ctx2.wait());
 
   MockContext finish_ctx3;
   MockContext dispatch_ctx3;
   Context* finish_ctx_ptr3 = &finish_ctx3;
-  ASSERT_TRUE(object_dispatch.flush(io::FLUSH_SOURCE_USER, {}, nullptr,
-                                    &dispatch_result, &finish_ctx_ptr3,
-                                    &dispatch_ctx3));
+  ASSERT_FALSE(object_dispatch.flush(io::FLUSH_SOURCE_USER, {}, nullptr,
+                                     &dispatch_result, &finish_ctx_ptr3,
+                                     &dispatch_ctx3));
   ASSERT_EQ(io::DISPATCH_RESULT_CONTINUE, dispatch_result);
   ASSERT_NE(finish_ctx_ptr3, &finish_ctx3);
 
-  expect_context_complete(dispatch_ctx2, 0);
-  expect_context_complete(finish_ctx2, 0);
-  expect_context_complete(dispatch_ctx3, 0);
   finish_ctx_ptr1->complete(0);
+  finish_ctx_ptr3->complete(0);
 
-  ASSERT_EQ(0, finish_ctx1.wait());
-  ASSERT_EQ(0, dispatch_ctx2.wait());
-  ASSERT_EQ(0, finish_ctx2.wait());
-
+  expect_context_complete(finish_ctx2, 0);
   expect_context_complete(finish_ctx3, 0);
   finish_ctx_ptr2->complete(0);
-
-  finish_ctx_ptr3->complete(0);
+  ASSERT_EQ(0, finish_ctx2.wait());
   ASSERT_EQ(0, finish_ctx3.wait());
 }
 
@@ -622,12 +680,14 @@ TEST_F(TestMockCacheWriteAroundObjectDispatch, UnoptimizedIOBlockedIO) {
   MockContext finish_ctx2;
   MockContext dispatch_ctx2;
   Context* finish_ctx_ptr2 = &finish_ctx2;
+  expect_context_complete(dispatch_ctx2, 0);
   ASSERT_TRUE(object_dispatch.write(0, 4096, std::move(data), {}, 0, 0,
                                     std::nullopt, {}, nullptr, nullptr,
                                     &dispatch_result, &finish_ctx_ptr2,
                                     &dispatch_ctx2));
   ASSERT_EQ(io::DISPATCH_RESULT_CONTINUE, dispatch_result);
   ASSERT_NE(finish_ctx_ptr2, &finish_ctx2);
+  ASSERT_EQ(0, dispatch_ctx2.wait());
 
   MockContext finish_ctx3;
   MockContext dispatch_ctx3;
@@ -642,13 +702,12 @@ TEST_F(TestMockCacheWriteAroundObjectDispatch, UnoptimizedIOBlockedIO) {
   ASSERT_EQ(finish_ctx_ptr3, &finish_ctx3);
 
   expect_context_complete(dispatch_ctx3, 0);
-  expect_context_complete(dispatch_ctx2, 0);
-  expect_context_complete(finish_ctx2, 0);
   finish_ctx_ptr1->complete(0);
   ASSERT_EQ(0, dispatch_ctx3.wait());
-  ASSERT_EQ(0, dispatch_ctx2.wait());
-  ASSERT_EQ(0, finish_ctx2.wait());
+
+  expect_context_complete(finish_ctx2, 0);
   finish_ctx_ptr2->complete(0);
+  ASSERT_EQ(0, finish_ctx2.wait());
 }
 
 TEST_F(TestMockCacheWriteAroundObjectDispatch, WriteFUA) {

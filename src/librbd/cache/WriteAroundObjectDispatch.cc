@@ -223,31 +223,45 @@ bool WriteAroundObjectDispatch<I>::dispatch_io(
   auto tid = ++m_last_tid;
   auto ctx = util::create_async_context_callback(*m_image_ctx, *on_finish);
 
-  *dispatch_result = io::DISPATCH_RESULT_CONTINUE;
-  *on_finish = new LambdaContext(
-    [this, tid, object_no, object_off, object_len](int r) {
-      handle_in_flight_io_complete(r, tid, object_no, object_off, object_len);
-    });
-
   bool blocked = block_overlapping_io(&m_in_flight_extents[object_no],
                                       object_off, object_len);
+  bool early_ack = !blocked && can_dispatch_io(tid, object_len);
+  bool ack_on_commit = !blocked && !early_ack;
+  if (ack_on_commit) {
+    // over the in-flight limit: send it now and complete it on commit
+    // rather than holding it back
+    m_in_flight_bytes += object_len;
+    m_in_flight_io_tids.insert(tid);
+  }
+
+  *dispatch_result = io::DISPATCH_RESULT_CONTINUE;
+  *on_finish = new LambdaContext(
+    [this, tid, object_no, object_off, object_len,
+     commit_ctx = ack_on_commit ? ctx : nullptr](int r) {
+      if (commit_ctx != nullptr) {
+        commit_ctx->complete(r);
+      }
+      handle_in_flight_io_complete(r, tid, object_no, object_off, object_len,
+                                   commit_ctx == nullptr);
+    });
+
   if (blocked) {
     ldout(cct, 20) << "blocked on overlap: tid=" << tid << dendl;
     m_queued_or_blocked_io_tids.insert(tid);
     m_blocked_ios[object_no].emplace(tid, BlockedIO{object_off, object_len, ctx,
                                                     on_dispatched});
     m_lock.unlock();
-  } else if (can_dispatch_io(tid, object_len)) {
+  } else if (early_ack) {
     m_lock.unlock();
 
     ldout(cct, 20) << "dispatching: tid=" << tid << dendl;
     on_dispatched->complete(0);
     ctx->complete(0);
   } else {
-    ldout(cct, 20) << "queueing: tid=" << tid << dendl;
-    m_queued_or_blocked_io_tids.insert(tid);
-    m_queued_ios.emplace(tid, QueuedIO{object_len, ctx, on_dispatched});
     m_lock.unlock();
+
+    ldout(cct, 20) << "dispatching, complete on commit: tid=" << tid << dendl;
+    on_dispatched->complete(0);
   }
   return true;
 }
@@ -359,7 +373,7 @@ bool WriteAroundObjectDispatch<I>::can_dispatch_io(
 template <typename I>
 void WriteAroundObjectDispatch<I>::handle_in_flight_io_complete(
     int r, uint64_t tid, uint64_t object_no, uint64_t object_off,
-    uint64_t object_len) {
+    uint64_t object_len, bool acked) {
   auto cct = m_image_ctx->cct;
   ldout(cct, 20) << "r=" << r << ", tid=" << tid << dendl;
 
@@ -371,7 +385,7 @@ void WriteAroundObjectDispatch<I>::handle_in_flight_io_complete(
   if (r < 0) {
     lderr(cct) << "IO error encountered: tid=" << tid << ": "
                << cpp_strerror(r) << dendl;
-    if (m_pending_flush_error == 0) {
+    if (acked && m_pending_flush_error == 0) {
       m_pending_flush_error = r;
     }
   }

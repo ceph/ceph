@@ -195,7 +195,8 @@ private:
   bool can_dispatch_io(uint64_t tid, uint64_t length);
 
   void handle_in_flight_io_complete(int r, uint64_t tid, uint64_t object_no,
-                                    uint64_t object_off, uint64_t object_len);
+                                    uint64_t object_off, uint64_t object_len,
+                                    bool acked);
   void handle_in_flight_flush_complete(int r, uint64_t tid);
 
   QueuedIOs collect_ready_ios();
