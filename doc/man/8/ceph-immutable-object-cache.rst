@@ -4,6 +4,10 @@
  ceph-immutable-object-cache -- Ceph daemon for immutable object cache
 ======================================================================
 
+.. meta::
+   :description: Options of ceph-immutable-object-cache, the daemon that keeps copies of RADOS objects in a local directory, with the paths searched for configuration files and keyrings.
+   :ceph-page-type: reference
+
 .. program:: ceph-immutable-object-cache
 
 Synopsis

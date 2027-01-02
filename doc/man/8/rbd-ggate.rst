@@ -4,6 +4,10 @@
  rbd-ggate -- map rbd images via FreeBSD GEOM Gate
 ==================================================
 
+.. meta::
+   :description: The rbd-ggate map, unmap and list commands that turn an RBD image into a local block device on FreeBSD, with the command options and the image spec syntax.
+   :ceph-page-type: reference
+
 .. program:: rbd-ggate
 
 Synopsis

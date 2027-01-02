@@ -4,6 +4,10 @@
 rgw-policy-check -- verify syntax of bucket policy
 ===================================================
 
+.. meta::
+   :description: Synopsis, tenant option and exit status of rgw-policy-check, which reports whether radosgw would accept the policy files it reads, not whether the policies make sense.
+   :ceph-page-type: reference
+
 .. program:: rgw-policy-check
 
 Synopsis

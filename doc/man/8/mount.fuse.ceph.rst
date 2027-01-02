@@ -4,6 +4,10 @@
  mount.fuse.ceph -- mount ceph-fuse from /etc/fstab
 ====================================================
 
+.. meta::
+   :description: The /etc/fstab entry format of mount.fuse.ceph, the helper that runs ceph-fuse, with options for the user and the configuration file, sample entries and the old format.
+   :ceph-page-type: reference
+
 .. program:: mount.fuse.ceph
 
 Synopsis

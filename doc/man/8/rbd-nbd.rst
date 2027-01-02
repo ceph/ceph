@@ -4,6 +4,10 @@
  rbd-nbd -- map RBD images to NBD devices
 =========================================
 
+.. meta::
+   :description: The rbd-nbd synopsis and options to map, unmap, attach, detach and list images through the NBD kernel module, with encryption and timeout settings and the image spec syntax.
+   :ceph-page-type: reference
+
 .. program:: rbd-nbd
 
 Synopsis

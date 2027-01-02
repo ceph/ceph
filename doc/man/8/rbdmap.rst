@@ -6,6 +6,10 @@
  rbdmap -- map RBD devices at boot time
 =========================================
 
+.. meta::
+   :description: The rbdmap script that maps and mounts the RBD images listed in its configuration file, or unmounts and unmaps them, with the file format, fstab entries and examples.
+   :ceph-page-type: reference
+
 .. program:: rbdmap
 
 Synopsis

@@ -4,6 +4,10 @@
  cephfs-top -- Ceph Filesystem Top Utility
 ==========================================
 
+.. meta::
+   :description: The cephfs-top options that set the cluster, user and refresh interval or dump metrics to stdout, and the meaning of each client metric field, such as cap hit rate and read latency.
+   :ceph-page-type: reference
+
 .. program:: cephfs-top
 
 Synopsis

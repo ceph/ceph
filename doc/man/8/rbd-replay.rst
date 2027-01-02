@@ -4,6 +4,10 @@
  rbd-replay -- replay rados block device (RBD) workloads
 =========================================================
 
+.. meta::
+   :description: The rbd-replay options that set the pool, scale the latency between requests, replay only non-destructive requests and map image names to other images, with examples.
+   :ceph-page-type: reference
+
 .. program:: rbd-replay
 
 Synopsis

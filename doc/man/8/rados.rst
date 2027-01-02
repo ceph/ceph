@@ -4,6 +4,10 @@
  rados -- rados object storage utility
 =======================================
 
+.. meta::
+   :description: The rados commands and options for pools, objects, xattrs, omap entries, pool snapshots, advisory locks, inconsistent PGs and benchmarks, with examples.
+   :ceph-page-type: reference
+
 .. program:: rados
 
 Synopsis

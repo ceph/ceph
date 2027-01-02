@@ -4,6 +4,10 @@
 rgw-policy-test -- test evaluation of bucket policy
 ===================================================
 
+.. meta::
+   :description: The rgw-policy-test options that set the tenant, identity, resource and condition keys for one action, to trace how a policy is evaluated and print the resulting effect.
+   :ceph-page-type: reference
+
 .. program:: rgw-policy-test
 
 Synopsis

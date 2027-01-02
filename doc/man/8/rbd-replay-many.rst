@@ -4,6 +4,10 @@
  rbd-replay-many -- replay a rados block device (RBD) workload on several clients
 ==================================================================================
 
+.. meta::
+   :description: Synopsis and options of rbd-replay-many, which runs rbd-replay over SSH on several hosts, each against its own image, with an example and the commands that it runs.
+   :ceph-page-type: reference
+
 .. program:: rbd-replay-many
 
 Synopsis

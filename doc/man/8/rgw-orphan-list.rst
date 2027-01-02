@@ -4,6 +4,10 @@
  rgw-orphan-list -- list rados objects that are not indexed by rgw
 ==================================================================
 
+.. meta::
+   :description: What the experimental rgw-orphan-list tool does to find RADOS objects left behind in a pool, which listings it compares, and why unindexed buckets give false results.
+   :ceph-page-type: reference
+
 .. program:: rgw-orphan-list
 
 Synopsis

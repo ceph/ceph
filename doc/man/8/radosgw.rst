@@ -4,6 +4,10 @@
  radosgw -- rados REST gateway
 ===============================
 
+.. meta::
+   :description: The radosgw options for the Ceph Object Gateway daemon, a minimal Beast configuration, example commands for creating a key and starting a service, and the usage log settings.
+   :ceph-page-type: reference
+
 .. program:: radosgw
 
 Synopsis
