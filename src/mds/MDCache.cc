@@ -7992,6 +7992,17 @@ void MDCache::handle_cache_expire(const cref_t<MCacheExpire> &m)
     return;
   }
 
+  if (auto delay = g_conf().get_val<double>("mds_inject_cache_expire_delay");
+      unlikely(delay > 0)) {
+    if (inject_delayed_expires.insert(m.get()).second) {
+      dout(0) << __func__ << " delaying cache_expire from mds." << from
+	      << " by " << delay << "s (injected)" << dendl;
+      mds->timer.add_event_after(delay, new C_MDS_RetryMessage(mds, m));
+      return;
+    }
+    inject_delayed_expires.erase(m.get());
+  }
+
   set<SimpleLock *> gather_locks;
   // loop over realms
   for (const auto &p : m->realms) {
@@ -13025,7 +13036,21 @@ void MDCache::handle_fragment_notify(const cref_t<MMDSFragmentNotify> &notify)
 
     mds->queue_waiters(waiters);
   } else {
-    ceph_abort();
+    ceph_assert(notify->is_ack_wanted());
+    auto em = make_message<MCacheExpire>(mds->get_nodeid());
+    auto p = notify->basebl.cbegin();
+    while (!p.end()) {
+      // decode replica dirfrag
+      DECODE_START(1, p);
+      dirfrag_t df;
+      __u32 nonce;
+      decode(df, p);
+      decode(nonce, p);
+      em->add_dir(df, df, nonce);
+      // ignore the rest
+      DECODE_FINISH(p)
+    }
+    mds->send_message_mds(em, from);
   }
 
   if (notify->is_ack_wanted()) {
@@ -13147,7 +13172,8 @@ void MDCache::rollback_uncommitted_fragments()
 	dirfrag_rollback rollback;
 	decode(rollback, bp);
 
-	dir->fnode = rollback.fnode;
+	dir->reset_fnode(std::move(rollback.fnode));
+	dir->update_projected_version();
 
 	dir->mark_dirty(mut->ls);
 
