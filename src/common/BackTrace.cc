@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <algorithm>
 #include <ostream>
 #include <cxxabi.h>
 #include <string.h>
@@ -11,9 +12,43 @@
 
 namespace ceph {
 
+ClibBackTrace::ClibBackTrace(void* const* frames, size_t count, int s)
+{
+#ifdef HAVE_EXECINFO_H
+  skip = s;
+  size = std::min(count, static_cast<size_t>(max));
+  std::copy_n(frames, size, array);
+  strings = backtrace_symbols(array, size);
+#else
+  (void)frames;
+  (void)count;
+  (void)s;
+  skip = 0;
+  size = 0;
+  strings = nullptr;
+#endif
+}
+
+void ClibBackTrace::prime() noexcept
+{
+#ifdef HAVE_EXECINFO_H
+  // The initialization of a local static object occurs one time, and it is
+  // thread-safe.
+  static const bool primed = [] {
+    void* frame;
+    backtrace(&frame, 1);
+    return true;
+  }();
+  (void)primed;
+#endif
+}
+
 void ClibBackTrace::print(std::ostream& out) const
 {
   out << " " << pretty_version_to_str() << std::endl;
+  if (!strings) {
+    return;
+  }
   for (size_t i = skip; i < size; i++) {
     out << " " << (i-skip+1) << ": " << demangle(strings[i]) << std::endl;
   }
@@ -22,7 +57,7 @@ void ClibBackTrace::print(std::ostream& out) const
 void ClibBackTrace::dump(Formatter *f) const
 {
   f->open_array_section("backtrace");
-  for (size_t i = skip; i < size; i++) {
+  for (size_t i = skip; strings && i < size; i++) {
     //      out << " " << (i-skip+1) << ": " << strings[i] << std::endl;
     f->dump_string("frame", demangle(strings[i]));
   }

@@ -104,7 +104,7 @@ void Log::_configure_stderr()
 
 ///
 void Log::set_coarse_timestamps(bool coarse) {
-  std::scoped_lock lock(m_flush_mutex);
+  TrackedLock lock(m_flush_mutex);
   if (coarse)
     Entry::clock().coarsen();
   else
@@ -113,7 +113,7 @@ void Log::set_coarse_timestamps(bool coarse) {
 
 void Log::set_flush_on_exit()
 {
-  std::scoped_lock lock(m_flush_mutex);
+  TrackedLock lock(m_flush_mutex);
   // Make sure we flush on shutdown.  We do this by deliberately
   // leaking an indirect pointer to ourselves (on_exit() can't
   // unregister a callback).  This is not racy only becuase we
@@ -126,35 +126,34 @@ void Log::set_flush_on_exit()
 
 void Log::set_max_new(std::size_t n)
 {
-  std::scoped_lock lock(m_queue_mutex);
+  TrackedLock lock(m_queue_mutex);
   m_max_new = n;
 }
 
 void Log::set_max_recent(std::size_t n)
 {
-  std::scoped_lock lock(m_flush_mutex);
+  TrackedLock lock(m_flush_mutex);
   m_recent.set_capacity(n);
 }
 
 void Log::set_log_file(std::string_view fn)
 {
-  std::scoped_lock lock(m_flush_mutex);
+  TrackedLock lock(m_flush_mutex);
   m_log_file = fn;
 }
 
 void Log::set_log_stderr_prefix(std::string_view p)
 {
-  std::scoped_lock lock(m_flush_mutex);
+  TrackedLock lock(m_flush_mutex);
   m_log_stderr_prefix = p;
 }
 
 void Log::reopen_log_file()
 {
-  std::scoped_lock lock(m_flush_mutex);
+  TrackedLock lock(m_flush_mutex);
   if (!is_started()) {
     return;
   }
-  m_flush_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
   if (m_fd >= 0) {
     VOID_TEMP_FAILURE_RETRY(::close(m_fd));
     m_fd = -1;
@@ -169,12 +168,11 @@ void Log::reopen_log_file()
       }
     }
   }
-  m_flush_mutex_holder.store(0, std::memory_order_relaxed);
 }
 
 void Log::chown_log_file(uid_t uid, gid_t gid)
 {
-  std::scoped_lock lock(m_flush_mutex);
+  TrackedLock lock(m_flush_mutex);
   if (m_fd >= 0) {
     int r = ::fchown(m_fd, uid, gid);
     if (r < 0) {
@@ -187,21 +185,21 @@ void Log::chown_log_file(uid_t uid, gid_t gid)
 
 void Log::set_syslog_level(int log, int crash)
 {
-  std::scoped_lock lock(m_flush_mutex);
+  TrackedLock lock(m_flush_mutex);
   m_syslog_log = log;
   m_syslog_crash = crash;
 }
 
 void Log::set_stderr_level(int log, int crash)
 {
-  std::scoped_lock lock(m_flush_mutex);
+  TrackedLock lock(m_flush_mutex);
   m_stderr_log = log;
   m_stderr_crash = crash;
 }
 
 void Log::set_graylog_level(int log, int crash)
 {
-  std::scoped_lock lock(m_flush_mutex);
+  TrackedLock lock(m_flush_mutex);
   m_graylog_log = log;
   m_graylog_crash = crash;
 }
@@ -209,7 +207,7 @@ void Log::set_graylog_level(int log, int crash)
 void Log::start_graylog(const std::string& host,
 			const uuid_d& fsid)
 {
-  std::scoped_lock lock(m_flush_mutex);
+  TrackedLock lock(m_flush_mutex);
   if (! m_graylog.get()) {
     m_graylog = std::make_shared<Graylog>(m_subs, "dlog");
     m_graylog->set_hostname(host);
@@ -220,20 +218,20 @@ void Log::start_graylog(const std::string& host,
 
 void Log::stop_graylog()
 {
-  std::scoped_lock lock(m_flush_mutex);
+  TrackedLock lock(m_flush_mutex);
   m_graylog.reset();
 }
 
 void Log::set_journald_level(int log, int crash)
 {
-  std::scoped_lock lock(m_flush_mutex);
+  TrackedLock lock(m_flush_mutex);
   m_journald_log = log;
   m_journald_crash = crash;
 }
 
 void Log::start_journald_logger()
 {
-  std::scoped_lock lock(m_flush_mutex);
+  TrackedLock lock(m_flush_mutex);
   if (!m_journald) {
     m_journald = std::make_unique<JournaldLogger>(m_subs);
   }
@@ -241,14 +239,13 @@ void Log::start_journald_logger()
 
 void Log::stop_journald_logger()
 {
-  std::scoped_lock lock(m_flush_mutex);
+  TrackedLock lock(m_flush_mutex);
   m_journald.reset();
 }
 
 void Log::submit_entry(Entry&& e)
 {
-  std::unique_lock lock(m_queue_mutex);
-  m_queue_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
+  TrackedLock lock(m_queue_mutex);
 
   if (unlikely(m_inject_segv))
     *(volatile int *)(0) = 0xdead;
@@ -257,30 +254,25 @@ void Log::submit_entry(Entry&& e)
   while (is_started() &&
 	 m_new.size() > m_max_new) {
     if (m_stop) break; // force addition
-    m_cond_loggers.wait(lock);
+    lock.wait(m_cond_loggers);
   }
 
   m_new.emplace_back(std::move(e));
   m_cond_flusher.notify_all();
-  m_queue_mutex_holder.store(0, std::memory_order_relaxed);
 }
 
 void Log::flush()
 {
-  std::scoped_lock lock1(m_flush_mutex);
-  m_flush_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
+  TrackedLock lock1(m_flush_mutex);
 
   {
-    std::scoped_lock lock2(m_queue_mutex);
-    m_queue_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
+    TrackedLock lock2(m_queue_mutex);
     assert(m_flush.empty());
     m_flush.swap(m_new);
     m_cond_loggers.notify_all();
-    m_queue_mutex_holder.store(0, std::memory_order_relaxed);
   }
 
   _flush(m_flush, false);
-  m_flush_mutex_holder.store(0, std::memory_order_relaxed);
 }
 
 void Log::_log_safe_write(std::string_view sv)
@@ -507,15 +499,12 @@ static uint64_t tid_to_int(T tid)
 
 void Log::dump_recent()
 {
-  std::scoped_lock lock1(m_flush_mutex);
-  m_flush_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
+  TrackedLock lock1(m_flush_mutex);
 
   {
-    std::scoped_lock lock2(m_queue_mutex);
-    m_queue_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
+    TrackedLock lock2(m_queue_mutex);
     assert(m_flush.empty());
     m_flush.swap(m_new);
-    m_queue_mutex_holder.store(0, std::memory_order_relaxed);
   }
 
   _flush(m_flush, false);
@@ -557,15 +546,13 @@ void Log::dump_recent()
   _log_message("--- end dump of recent events ---", true);
 
   assert(m_log_buf.empty());
-
-  m_flush_mutex_holder.store(0, std::memory_order_relaxed);
 }
 
 void Log::start()
 {
   ceph_assert(!is_started());
   {
-    std::scoped_lock lock(m_queue_mutex);
+    TrackedLock lock(m_queue_mutex);
     m_stop = false;
   }
   create("log");
@@ -575,7 +562,7 @@ void Log::stop()
 {
   if (is_started()) {
     {
-      std::scoped_lock lock(m_queue_mutex);
+      TrackedLock lock(m_queue_mutex);
       m_stop = true;
       m_cond_flusher.notify_one();
       m_cond_loggers.notify_all();
@@ -588,31 +575,30 @@ void *Log::entry()
 {
   reopen_log_file();
   {
-    std::unique_lock lock(m_queue_mutex);
-    m_queue_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
+    TrackedLock lock(m_queue_mutex);
     while (!m_stop) {
       if (!m_new.empty()) {
-        m_queue_mutex_holder.store(0, std::memory_order_relaxed);
         lock.unlock();
         flush();
         lock.lock();
-        m_queue_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
         continue;
       }
 
-      m_cond_flusher.wait(lock);
+      lock.wait(m_cond_flusher);
     }
-    m_queue_mutex_holder.store(0, std::memory_order_relaxed);
   }
   flush();
   return NULL;
 }
 
-bool Log::is_inside_log_lock()
+bool Log::is_inside_log_lock() const
 {
-  return
-    pthread_self() == m_queue_mutex_holder.load(std::memory_order_relaxed) ||
-    pthread_self() == m_flush_mutex_holder.load(std::memory_order_relaxed);
+  return is_inside_log_lock(pthread_self());
+}
+
+bool Log::is_inside_log_lock(pthread_t thread) const
+{
+  return m_queue_mutex.is_held_by(thread) || m_flush_mutex.is_held_by(thread);
 }
 
 void Log::inject_segv()

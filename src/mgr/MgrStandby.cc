@@ -182,18 +182,30 @@ int MgrStandby::asok_command(std::string_view cmd, const cmdmap_t& cmdmap,
   }
 }
 
-static void handle_standby_mgr_signal(int signum)
+static void handle_mgr_signal(const ceph::async_signal::info& info)
 {
-  derr << " *** Got signal " << sig_str(signum) << " ***" << dendl;
-  _exit(0);
+  derr << " *** Got signal " << sig_str(info.signum) << " ***" << dendl;
+
+  // The python modules don't reliably shut down, so don't even
+  // try. The mon will blocklist us (and all of our rados/cephfs
+  // clients) anyway. Just exit!
+
+  _exit(0);  // exit with 0 result code, as if we had done an orderly shutdown
 }
 
 int MgrStandby::init()
 {
   init_async_signal_handler();
-  register_async_signal_handler(SIGHUP, sighup_handler);
-  register_async_signal_handler_oneshot(SIGTERM, handle_standby_mgr_signal);
-  register_async_signal_handler_oneshot(SIGINT, handle_standby_mgr_signal);
+  // These callbacks are for the full life of the process, also when the
+  // daemon is active. Mgr does not add its own callbacks.
+  sighup_registration = ceph::async_signal::add_handler(
+    SIGHUP, [](const ceph::async_signal::info& info) {
+      sighup_handler(info.signum);
+    });
+  sigterm_registration =
+    ceph::async_signal::add_oneshot_handler(SIGTERM, handle_mgr_signal);
+  sigint_registration =
+    ceph::async_signal::add_oneshot_handler(SIGINT, handle_mgr_signal);
   cct->_conf.add_observer(this);
 
   std::lock_guard l(lock);
@@ -534,9 +546,9 @@ int MgrStandby::main(vector<const char *> args)
   client_messenger->wait();
 
   // Disable signal handlers
-  unregister_async_signal_handler(SIGHUP, sighup_handler);
-  unregister_async_signal_handler(SIGTERM, handle_standby_mgr_signal);
-  unregister_async_signal_handler(SIGINT, handle_standby_mgr_signal);
+  sighup_registration.reset();
+  sigterm_registration.reset();
+  sigint_registration.reset();
   shutdown_async_signal_handler();
 
   return 0;
