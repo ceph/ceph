@@ -126,19 +126,10 @@ function TEST_recovery_test_simple() {
     do
       ceph tell osd.$o injectargs '--fake_statfs_for_testing 3686400' || return 1
     done
-    sleep 5
-
-    # Throttle recovery so that the target OSD's full-status check (driven by
-    # the periodic osd_stat/heartbeat update, ~every few seconds) reliably
-    # fires and marks the OSD full *while recovery is still in progress*.
-    # fake_statfs_for_testing only reports the OSD as full once the recovered
-    # data has actually landed, so on fast hardware the small (~3MB) recovery
-    # can complete (PG active+clean) before the OSD ever reports itself full,
-    # and recovery_toofull never triggers. 
-    for o in $(seq 0 $(expr $OSDS - 1))
-    do
-      ceph tell osd.$o injectargs '--osd_recovery_sleep 0.05' || return 1
-    done
+    # The PG goes recovery_toofull only if the OSD map already marks the OSD
+    # holding its data full when it asks for recovery reservations. That OSD
+    # notices it is full at a heartbeat, up to osd_heartbeat_interval later.
+    wait_for_health OSD_FULL || return 1
 
     ceph pg dump pgs
 
