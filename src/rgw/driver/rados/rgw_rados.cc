@@ -892,7 +892,7 @@ class RGWIndexCompletionManager {
 
   std::condition_variable cond;
   std::mutex retry_completions_lock;
-  bool _stop{false};
+  std::atomic<bool> _stop{false};
   std::thread retry_thread;
 
   // used to distribute the completions and the locks they use across
@@ -906,7 +906,11 @@ class RGWIndexCompletionManager {
   
   void stop() {
     if (retry_thread.joinable()) {
-      _stop = true;
+      {
+        // set under the waiter's mutex, or the notify can be lost
+        std::lock_guard l{retry_completions_lock};
+        _stop = true;
+      }
       cond.notify_all();
       retry_thread.join();
     }

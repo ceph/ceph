@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include "common/dout.h"
 #include "rgw_common.h"
 #include <iterator>
@@ -147,9 +148,13 @@ public:
 
 private:
   BackgroundMap rgw_map;
-  bool stopped = false;
+  // stopped/paused are read by the background thread outside of any lock
+  // (loop condition), and are only changed while holding cond_mutex so
+  // that a change cannot slip in between the waiter's predicate check and
+  // its sleep (lost wakeup).
+  std::atomic<bool> stopped = false;
   bool started = false;
-  bool paused = false;
+  std::atomic<bool> paused = false;
   int execute_interval;
   const DoutPrefix dp;
   rgw::sal::LuaManager* lua_manager; 
