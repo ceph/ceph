@@ -300,7 +300,15 @@ RGWSelectObj_ObjStore_S3::RGWSelectObj_ObjStore_S3():
   };
   fp_range_req = [&](int64_t start, int64_t len, void* buff, optional_yield* y) {
     ldout(s->cct, 10) << "S3select: range-request start: " << start << " length: " << len << dendl;
-    auto status = range_request(start, len, buff, *y);
+    int status = 0;
+    if (!m_range_request_short) {
+      status = range_request(start, len, buff, *y);
+    }
+    if (m_range_request_short) {
+      // fail this and every later read without reading: left to itself, the Parquet reader
+      // reads again for every row the metadata declares
+      throw base_s3select_exception(s3select_range_error, base_s3select_exception::s3select_exp_en_t::FATAL);
+    }
     return status;
   };
 #ifdef _ARROW_EXIST
@@ -515,6 +523,12 @@ int RGWSelectObj_ObjStore_S3::run_s3select_on_parquet(const char* query)
 
       return -1;
     }
+    if (m_range_request_short) {
+      ldpp_dout(this, 10) << "S3select: a range request returned less than requested; failing the query" << dendl;
+      m_aws_response_handler.send_error_response(s3select_processTime_error, s3select_range_error);
+
+      return -1;
+    }
   }
 #endif
   return status;
@@ -713,11 +727,24 @@ int RGWSelectObj_ObjStore_S3::range_request(int64_t ofs, int64_t len, void* buff
   m_aws_response_handler.update_processed_size(len);
   ldout(s->cct, 10) << "S3select: calling execute(async):" << " request-offset :" << ofs << " request-length :" << len << " buffer size : " << requested_buffer.size() << dendl;
   RGWGetObj::execute(y);
+  // a range that ends past the object is cut at its end, and one that starts past it fails:
+  // hand back only the bytes this read delivered
+  int64_t received = 0;
+  if (op_ret < 0) {
+    ldout(s->cct, 10) << "S3select: range request failed, offset " << ofs << " length " << len << " ret " << op_ret << dendl;
+  } else if (len > 0) {
+    received = std::min<int64_t>(len, requested_buffer.size());
+  }
   if (buff) {
-    memcpy(buff, requested_buffer.data(), len);
+    if (received < len) {
+      m_range_request_short = true;
+    }
+    if (received > 0) {
+      memcpy(buff, requested_buffer.data(), received);
+    }
   }
   ldout(s->cct, 10) << "S3select: done waiting, buffer is complete buffer-size:" << requested_buffer.size() << dendl;
-  return len;
+  return received;
 }
 
 void RGWSelectObj_ObjStore_S3::execute(optional_yield y)
@@ -747,8 +774,8 @@ void RGWSelectObj_ObjStore_S3::execute(optional_yield y)
 
   if (m_parquet_type) {
     //parquet processing
-    range_request(0, 4, parquet_magic, y);
-    if (memcmp(parquet_magic, parquet_magic1, 4) && memcmp(parquet_magic, parquet_magicE, 4)) {
+    if (range_request(0, 4, parquet_magic, y) != 4 ||
+        (memcmp(parquet_magic, parquet_magic1, 4) && memcmp(parquet_magic, parquet_magicE, 4))) {
       ldout(s->cct, 10) << s->object->get_name() << " does not contain parquet magic" << dendl;
       op_ret = -ERR_INVALID_REQUEST;
       return;

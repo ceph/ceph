@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          S3 Select on a Parquet object now ends the query with a
+          `ProcessingTimeError` event when the file's metadata places a column
+          chunk or a page past the end of the object, as other Parquet readers
+          refuse such a file. Rows of earlier, complete reads may already have
+          been sent.
