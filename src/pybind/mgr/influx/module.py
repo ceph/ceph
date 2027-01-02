@@ -30,6 +30,12 @@ class Module(MgrModule):
                type='int',
                default=8086,
                desc='InfluxDB server port'),
+        Option(name='path',
+               default='',
+               desc=('URL path under which the InfluxDB API is served, for '
+                     'example "metrics" when a reverse proxy exposes it at '
+                     'https://example.com/metrics. Leave empty if the API is '
+                     'served at the root of the host.')),
         Option(name='database',
                default='ceph',
                desc=('InfluxDB database name. You will need to create this '
@@ -289,6 +295,8 @@ class Module(MgrModule):
             self.get_module_option("hostname", default=self.config_keys['hostname'])
         self.config['port'] = \
             cast(int, self.get_module_option("port", default=self.config_keys['port']))
+        self.config['path'] = \
+            self.get_module_option("path", default=self.config_keys['path'])
         self.config['database'] = \
             self.get_module_option("database", default=self.config_keys['database'])
         self.config['username'] = \
@@ -319,13 +327,17 @@ class Module(MgrModule):
 
     @contextmanager
     def get_influx_client(self) -> Iterator['InfluxDBClient']:
+        # The client appends "/<endpoint>" to the path, so a trailing slash
+        # would end up as "//" in the request URL.
+        path = cast(str, self.config['path']).strip('/')
         client = InfluxDBClient(self.config['hostname'],
                                 self.config['port'],
                                 self.config['username'],
                                 self.config['password'],
                                 self.config['database'],
                                 self.config['ssl'],
-                                self.config['verify_ssl'])
+                                self.config['verify_ssl'],
+                                path=path)
         try:
             yield client
         finally:
