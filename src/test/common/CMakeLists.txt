@@ -393,6 +393,11 @@ add_ceph_unittest(unittest_static_ptr)
 add_executable(unittest_scope_guard test_scope_guard.cc)
 add_ceph_unittest(unittest_scope_guard)
 
+add_executable(unittest_tracked_op test_tracked_op.cc
+  $<TARGET_OBJECTS:unit-main>)
+target_link_libraries(unittest_tracked_op global ceph-common)
+add_ceph_unittest(unittest_tracked_op)
+
 add_executable(unittest_hobject test_hobject.cc
   $<TARGET_OBJECTS:unit-main>)
 target_link_libraries(unittest_hobject global ceph-common)
