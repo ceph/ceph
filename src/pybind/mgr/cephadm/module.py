@@ -1073,6 +1073,17 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         self.log.debug('_kick_serve_loop')
         self.event.set()
 
+    def get_nfs_grpc_certs(self, cluster_id: str) -> dict:
+        """Return NFS gRPC client certs from cert_mgr. Called via remote() from NFS module."""
+        from cephadm.services.nfs import NFSService, NFS_GRPC_CA_CERT
+        svc_name = f'nfs.{cluster_id}'
+        client_cert, client_key = cast(NFSService, service_registry.get_service('nfs')).get_grpc_client_cert_key(svc_name)
+        ca_cert = (self.cert_mgr.get_cert(NFS_GRPC_CA_CERT, service_name=svc_name)
+                   or self.cert_mgr.get_root_ca())
+        if not (ca_cert and client_cert and client_key):
+            raise RuntimeError(f'NFS gRPC certs not found for cluster {cluster_id}')
+        return {'ca_cert': ca_cert, 'client_cert': client_cert, 'client_key': client_key}
+
     def serve(self) -> None:
         """
         The main loop of cephadm.
