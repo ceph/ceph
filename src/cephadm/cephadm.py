@@ -20,7 +20,7 @@ import tempfile
 import time
 import errno
 import ssl
-from typing import Dict, List, Tuple, Optional, Union, Any, Callable, Sequence, TypeVar, cast
+from typing import Dict, List, Set, Tuple, Optional, Union, Any, Callable, Sequence, TypeVar, cast
 
 import re
 import uuid
@@ -5015,6 +5015,57 @@ def command_rm_daemon(ctx):
 ##################################
 
 
+def _lv_belongs_to_fsid(lv: Any, fsid: str) -> bool:
+    """True when an inventory LV is an OSD for this cluster.
+
+    ``cluster_fsid`` is the tag ceph-volume stores on the LV. The separate
+    ``ceph_device`` / ``ceph_device_lvm`` boolean is not required: it was
+    renamed, and a cephadm that looks up only the new name matches nothing
+    against a ceph-volume that still emits the old one.
+    """
+    if not isinstance(lv, dict):
+        return False
+    lv_fsid = lv.get('cluster_fsid')
+    return isinstance(lv_fsid, str) and lv_fsid == fsid
+
+
+def _zap_lvm_list_report(ctx: CephadmContext, report: Any, seen: Set[str]) -> None:
+    """Zap LVs from ``ceph-volume lvm list`` that inventory did not wipe.
+
+    Inventory does not list LV devices themselves, and a disk shared with
+    a non-Ceph LV is not zapped as a whole. The list report has the LV
+    path, so those OSDs can still be destroyed without wiping the disk.
+    """
+    if not isinstance(report, dict):
+        raise Error('Invalid JSON in ceph-volume lvm list: expected object')
+    for devs in report.values():
+        if not isinstance(devs, list):
+            continue
+        entries = [dev for dev in devs if isinstance(dev, dict)]
+        fsids: Set[str] = set()
+        for dev in entries:
+            tags = dev.get('tags') or {}
+            if not isinstance(tags, dict):
+                continue
+            fsid = tags.get('ceph.cluster_fsid')
+            if isinstance(fsid, str) and fsid and fsid != 'null':
+                fsids.add(fsid)
+        if fsids != {ctx.fsid}:
+            continue
+        for dev in entries:
+            path = dev.get('path')
+            if not isinstance(path, str) or not path or path in seen:
+                continue
+            parents = [
+                pv for pv in (dev.get('devices') or []) if isinstance(pv, str)
+            ]
+            # The parent disk was already zapped from inventory.
+            if any(parent in seen for parent in parents):
+                continue
+            seen.add(path)
+            _zap(ctx, path)
+
+
 def _zap(ctx: CephadmContext, what: str) -> None:
     mounts = get_container_mounts_for_type(
         ctx, ctx.fsid, 'clusterless-ceph-volume'
@@ -5035,6 +5086,7 @@ def _zap_osds(ctx: CephadmContext) -> None:
     mounts = get_container_mounts_for_type(
         ctx, ctx.fsid, 'clusterless-ceph-volume'
     )
+    seen: Set[str] = set()
     c = get_ceph_volume_container(ctx,
                                   args=['inventory', '--format', 'json'],
                                   volume_mounts=mounts,
@@ -5046,16 +5098,40 @@ def _zap_osds(ctx: CephadmContext) -> None:
         ls = json.loads(out)
     except ValueError as e:
         raise Error(f'Invalid JSON in ceph-volume inventory: {e}')
+    if not isinstance(ls, list):
+        raise Error('Invalid JSON in ceph-volume inventory: expected list')
 
     for i in ls:
-        matches = [lv.get('cluster_fsid') == ctx.fsid and i.get('ceph_device_lvm') for lv in i.get('lvs', [])]
-        if any(matches) and all(matches):
-            _zap(ctx, i.get('path'))
-        elif any(matches):
-            lv_names = [lv['name'] for lv in i.get('lvs', [])]
-            # TODO: we need to map the lv_names back to device paths (the vg
-            # id isn't part of the output here!)
-            logger.warning(f'Not zapping LVs (not implemented): {lv_names}')
+        if not isinstance(i, dict):
+            continue
+        lvs = i.get('lvs') or []
+        if not isinstance(lvs, list) or not lvs:
+            continue
+        owned = [_lv_belongs_to_fsid(lv, ctx.fsid) for lv in lvs]
+        # Every LV on the disk belongs to this cluster: zap the disk.
+        # A disk that also holds another cluster's LV, or a non-Ceph LV,
+        # is not wiped as a whole. lvm list zaps those Ceph LVs by path.
+        if all(owned):
+            path = i.get('path')
+            if isinstance(path, str) and path and path not in seen:
+                seen.add(path)
+                _zap(ctx, path)
+        elif any(owned):
+            lv_names = [lv.get('name') for lv in lvs if isinstance(lv, dict)]
+            logger.warning(f'Not zapping whole device; LVs are mixed: {lv_names}')
+
+    c = get_ceph_volume_container(ctx,
+                                  args=['lvm', 'list', '--format', 'json'],
+                                  volume_mounts=mounts,
+                                  envs=ctx.env)
+    out, err, code = call_throws(ctx, c.run_cmd())
+    if code:
+        raise Error('failed to list lvm osds')
+    try:
+        lvm_ls = json.loads(out)
+    except ValueError as e:
+        raise Error(f'Invalid JSON in ceph-volume lvm list: {e}')
+    _zap_lvm_list_report(ctx, lvm_ls, seen)
 
     c = get_ceph_volume_container(ctx,
                                   args=['raw', 'list', '--format', 'json'],
@@ -5071,7 +5147,6 @@ def _zap_osds(ctx: CephadmContext) -> None:
     if not isinstance(raw_ls, dict):
         raise Error('Invalid JSON in ceph-volume raw list: expected object')
 
-    seen = set()
     for details in raw_ls.values():
         if not isinstance(details, dict) or details.get('ceph_fsid') != ctx.fsid:
             continue
