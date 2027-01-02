@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    upgrade:
+      notes:
+        - |
+          `radosgw` and `radosgw-admin` of earlier releases cannot read a bucket that
+          uses the FIFO bilog backend, the default for new buckets. While upgrading
+          from an earlier release, set `rgw_default_bucket_bilog_type` to `inindex`
+          for `radosgw` and `radosgw-admin` until every `radosgw` has been upgraded.
