@@ -5,6 +5,8 @@ from typing import Optional, Any, Dict, Tuple
 import importlib
 import logging
 
+from .net_utils import wrap_ipv6
+
 logger = logging.getLogger()
 
 
@@ -60,7 +62,7 @@ def http_query(
 
     `data` should be a JSON-encoded bytes object (not already compressed).
     """
-    url = f'https://{addr}:{port}{endpoint}'
+    url = f'https://{wrap_ipv6(addr)}:{port}{endpoint}'
     logger.debug(f'Sending query to {url} (compression={compress})')
     try:
         req = (
