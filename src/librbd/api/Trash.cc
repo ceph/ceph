@@ -462,12 +462,12 @@ int Trash<I>::purge(IoCtx& io_ctx, time_t expire_ts,
 
     uint64_t bytes_to_free = 0;
 
-    for (uint8_t i = 0; i < arr.size(); ++i) {
-      json_spirit::mObject obj = arr[i].get_obj();
+    for (const auto &pool : arr) {
+      json_spirit::mObject obj = pool.get_obj();
       std::string name = obj.find("name")->second.get_str();
       auto img = datapools.find(name);
       if (img != datapools.end()) {
-        json_spirit::mObject stats = arr[i].get_obj()["stats"].get_obj();
+        json_spirit::mObject stats = obj["stats"].get_obj();
         pool_percent_used = stats["percent_used"].get_real();
         if (pool_percent_used <= threshold) continue;
 
