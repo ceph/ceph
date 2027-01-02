@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Fixed a gateway hang when many `CopyObject` requests copy from another
+          zonegroup at the same time. See
+          [issue 85904](https://tracker.ceph.com/issues/85904).

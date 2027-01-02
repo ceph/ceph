@@ -6811,42 +6811,7 @@ int RGWCopyObj::init_common()
 static void copy_obj_progress_cb(off_t ofs, void *param)
 {
   RGWCopyObj *op = static_cast<RGWCopyObj *>(param);
-  op->progress_cb(ofs);
-}
-
-void RGWCopyObj::progress_cb(off_t ofs)
-{
-  if (!s->cct->_conf->rgw_copy_obj_progress)
-    return;
-
-  if (ofs - last_ofs <
-      static_cast<off_t>(s->cct->_conf->rgw_copy_obj_progress_every_bytes)) {
-    return;
-  }
-
-  std::lock_guard<std::mutex> l(progress_tracker->mtx);
-  progress_tracker->ofs_queue.push(ofs);
-  progress_tracker->cv.notify_one();
-
-  last_ofs = ofs;
-}
-
-void RGWCopyObj::progress_cb_handler()
-{
-  std::unique_lock<std::mutex> l(progress_tracker->mtx);
-  while(!progress_tracker->done || !progress_tracker->ofs_queue.empty()) {
-    progress_tracker->cv.wait(l, [&]() {
-      return progress_tracker->done || !progress_tracker->ofs_queue.empty();
-    });
-
-    while (!progress_tracker->ofs_queue.empty()) {
-      auto ofs = progress_tracker->ofs_queue.front();
-      progress_tracker->ofs_queue.pop();
-      l.unlock();
-      send_partial_response(ofs);
-      l.lock();
-    }
-  }
+  op->send_partial_response(ofs);
 }
 
 void RGWCopyObj::pre_exec()

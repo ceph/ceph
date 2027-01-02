@@ -1664,8 +1664,6 @@ protected:
   std::string source_zone;
   std::string etag;
 
-  off_t last_ofs;
-
   std::string version_id;
   uint64_t olh_epoch;
 
@@ -1677,17 +1675,6 @@ protected:
   //object lock
   RGWObjectRetention *obj_retention;
   RGWObjectLegalHold *obj_legal_hold;
-
-  // remote copy progress helper
-  struct ProgressTracker {
-    std::mutex mtx;
-    std::condition_variable cv;
-    std::queue<off_t> ofs_queue;
-    std::atomic<bool> done{false};
-
-    ProgressTracker() {}
-  };
-  std::optional<ProgressTracker> progress_tracker;
 
   int init_common();
 
@@ -1703,7 +1690,6 @@ public:
     mod_ptr = NULL;
     unmod_ptr = NULL;
     attrs_mod = rgw::sal::ATTRSMOD_NONE;
-    last_ofs = 0;
     olh_epoch = 0;
     copy_if_newer = false;
     obj_retention = nullptr;
@@ -1728,14 +1714,6 @@ public:
   int verify_permission(optional_yield y) override;
   void pre_exec() override;
   void execute(optional_yield y) override;
-  void progress_cb(off_t ofs);
-  void progress_cb_handler();
-  ProgressTracker& get_progress_tracker() {
-    if (!progress_tracker) {
-      progress_tracker.emplace();
-    }
-    return *progress_tracker;
-  }
 
   virtual int check_storage_class(const rgw_placement_rule& src_placement) {
     return 0;
