@@ -455,6 +455,10 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
    virtual bool get_is_ec_optimized() const {
      return false; // Only EC can have be ec optimized!
    }
+   // True while the EC write-drop inject has cut this shard off.
+   virtual bool inject_cut_off(pg_shard_t shard) const {
+     return false;
+   }
    virtual bool ec_can_decode(const shard_id_set &available_shards) const = 0;
    virtual shard_id_map<bufferlist> ec_encode_acting_set(
        const bufferlist &in_bl) const = 0;

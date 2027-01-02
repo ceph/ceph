@@ -491,6 +491,9 @@ public:
   }
 
   void op_applied(const eversion_t &applied_version) override {
+    if (peering_state) {
+      peering_state->local_write_applied(applied_version);
+    }
   }
 
   bool should_send_op(pg_shard_t peer, const hobject_t &hoid) override {

@@ -501,6 +501,9 @@ struct ECCommonL {
     op_list waiting_commit;       /// writes waiting on initial commit
     eversion_t completed_to;
     eversion_t committed_to;
+    // Shards the write-drop error inject cut off for the rest of the
+    // interval.
+    std::set<pg_shard_t> inject_dropped_shards;
     void start_rmw(OpRef op);
     bool try_state_to_reads();
     bool try_reads_to_commit();

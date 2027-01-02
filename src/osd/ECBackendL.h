@@ -442,6 +442,10 @@ public:
 
   bool auto_repair_supported() const { return true; }
 
+  bool inject_cut_off(pg_shard_t shard) const {
+    return rmw_pipeline.inject_dropped_shards.contains(shard);
+  }
+
   int be_deep_scrub(
     const Scrub::ScrubCounterSet& io_counters,
     const hobject_t &poid,

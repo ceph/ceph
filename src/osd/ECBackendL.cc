@@ -1036,7 +1036,10 @@ void ECBackendL::handle_sub_write(
   tls.push_back(std::move(localt));
   get_parent()->queue_transactions(tls, msg);
   dout(30) << __func__ << " missing after" << get_parent()->get_log().get_missing().get_items() << dendl;
-  if (op.at_version != eversion_t()) {
+  // A write the inject kept from a shard is not readable there, and scrub
+  // takes last_update_applied to mean every shard has it.
+  if (op.at_version != eversion_t() &&
+      rmw_pipeline.inject_dropped_shards.empty()) {
     // dummy rollforward transaction doesn't get at_version (and doesn't advance it)
     get_parent()->op_applied(op.at_version);
   }
