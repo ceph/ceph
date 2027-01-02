@@ -799,6 +799,20 @@ void CInode::verify_dirfrags()
   ceph_assert(!bad);
 }
 
+void CInode::force_open_dirfrags_to_leaves()
+{
+  // A replica takes the auth's fragtree while a split or merge that the
+  // auth already did is still on its way as a fragment notify.  Keep the
+  // dirfrags that are open as leaves until the notify changes them.
+  for (const auto &p : dirfrags) {
+    if (!dirfragtree.is_leaf(p.first)) {
+      dout(10) << " forcing open dirfrag " << p.first
+               << " to leaf (racing with split|merge)" << dendl;
+      dirfragtree.force_to_leaf(g_ceph_context, p.first);
+    }
+  }
+}
+
 void CInode::force_dirfrags()
 {
   bool bad = false;
@@ -1962,11 +1976,8 @@ void CInode::decode_lock_idft(bufferlist::const_iterator& p)
       //  dft was scattered, or we may still be be waiting on the
       //  notify from the auth)
       dirfragtree.swap(temp);
+      force_open_dirfrags_to_leaves();
       for (const auto &p : dirfrags) {
-        if (!dirfragtree.is_leaf(p.first)) {
-          dout(10) << " forcing open dirfrag " << p.first << " to leaf (racing with split|merge)" << dendl;
-          dirfragtree.force_to_leaf(g_ceph_context, p.first);
-        }
 	if (p.second->is_auth())
 	  p.second->state_clear(CDir::STATE_DIRTYDFT);
       }

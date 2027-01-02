@@ -11607,6 +11607,12 @@ void MDCache::decode_replica_inode(CInode *&in, bufferlist::const_iterator& p, C
   } else {
     in->set_replica_nonce(nonce);
     in->_decode_base(p);
+    // the base carries the auth's fragtree, which may be ahead of the
+    // fragment notifies this rank has seen
+    in->force_open_dirfrags_to_leaves();
+    if (g_conf()->mds_debug_frag) {
+      in->verify_dirfrags();
+    }
     in->_decode_locks_state_for_replica(p, false);
     dout(10) << __func__ << " had " << *in << dendl;
   }
