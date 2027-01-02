@@ -11,3 +11,4 @@ httplib2
 lxml
 pytest
 tox
+cryptography

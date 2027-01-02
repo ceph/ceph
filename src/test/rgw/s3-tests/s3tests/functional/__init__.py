@@ -379,6 +379,13 @@ def check_webidentity():
     config.webidentity_azp = cfg.get('webidentity', "azp")
     config.webidentity_user_token = cfg.get('webidentity', "user_token")
 
+def get_local_idp_host():
+    """The address of this host at which radosgw reaches the OpenID providers
+    that the web identity tests without Keycloak serve themselves."""
+    cfg = configparser.RawConfigParser()
+    cfg.read(os.environ['S3TEST_CONF'])
+    return cfg.get('webidentity', 'local_idp_host', fallback='127.0.0.1')
+
 def get_cloud_config(cfg):
     config.cloud_host = cfg.get('s3 cloud',"host")
     config.cloud_port = int(cfg.get('s3 cloud',"port"))

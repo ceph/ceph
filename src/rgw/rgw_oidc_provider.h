@@ -60,5 +60,13 @@ inline bool is_global_oidc_provider(const RGWOIDCProviderInfo& info) {
   return info.tenant == global_oidc_id;
 }
 
+// Whether a web identity token whose iss claim is `iss` was issued by this
+// provider. OpenID Connect requires the issuer to match exactly (OpenID
+// Connect Core 1.0, section 3.1.3.7), and the provider's keys are fetched
+// from its registered url, so that url must also name the scheme they are
+// fetched over.
+bool is_oidc_provider_issuer(const RGWOIDCProviderInfo& info,
+                             std::string_view iss);
+
 // Format a timestamp as ISO 8601 for OIDC provider creation_date field.
 std::string format_creation_date(ceph::real_time now);

@@ -172,6 +172,11 @@ email = account2@ceph.com
 [webidentity]
 #used for assume role with web identity test in sts-tests
 #all parameters will be obtained from ceph/qa/tasks/keycloak.py
+#except local_idp_host: the address of this host at which radosgw reaches the
+#OpenID providers that the web identity tests without Keycloak serve themselves
+#(default: 127.0.0.1)
+#local_idp_host = 127.0.0.1
+
 token=<access_token>
 
 aud=<obtained after introspecting token>

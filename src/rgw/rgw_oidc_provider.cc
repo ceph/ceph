@@ -22,6 +22,16 @@ std::string format_creation_date(ceph::real_time now)
   return buf;
 }
 
+bool is_oidc_provider_issuer(const RGWOIDCProviderInfo& info,
+                             std::string_view iss)
+{
+  const std::string_view url = info.provider_url;
+  if (!url.starts_with("https://") && !url.starts_with("http://")) {
+    return false;
+  }
+  return iss == url;
+}
+
 void RGWOIDCProviderInfo::dump(Formatter *f) const
 {
   encode_json("id", id, f);

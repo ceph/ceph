@@ -17,6 +17,7 @@ import base64
 import hmac
 import hashlib
 import xml.etree.ElementTree as ET
+import http.server
 import time
 import operator
 import os
@@ -51,6 +52,7 @@ from . import(
     get_token,
     get_realm_name,
     check_webidentity,
+    get_local_idp_host,
     get_iam_access_key,
     get_iam_secret_key,
     get_iam_path_prefix,
@@ -2512,3 +2514,153 @@ def test_cross_account_user_policy_assume_role(iam_root, iam_alt_root):
     iam_alt_root.put_user_policy(UserName=user_name, PolicyName=user_policy_name, PolicyDocument=user_policy)
 
     sts.assume_role(RoleArn=role_arn, RoleSessionName=session_name)
+
+
+#######################
+# Web identity tests with an OpenID provider of their own
+#######################
+
+def _b64url(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b'=').decode()
+
+class LocalOIDCProvider:
+    """An OpenID provider in this process, on an ephemeral port of
+    get_local_idp_host(): for any path prefix it serves a discovery document
+    and a JWKS over plain HTTP, and it records the paths it is asked for."""
+
+    client_id = 's3tests-client'
+
+    def __init__(self, host):
+        pytest.importorskip('cryptography')
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding, rsa
+        from cryptography.x509.oid import NameOID
+        self._hashes, self._padding = hashes, padding
+        self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 's3tests-oidc')])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                .public_key(self.key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now - datetime.timedelta(minutes=5))
+                .not_valid_after(now + datetime.timedelta(hours=1))
+                .sign(self.key, hashes.SHA256()))
+        der = cert.public_bytes(serialization.Encoding.DER)
+        self.thumbprint = hashlib.sha1(der).hexdigest()
+        numbers = self.key.public_key().public_numbers()
+        self.jwks = {'keys': [{
+            'kty': 'RSA', 'use': 'sig', 'alg': 'RS256', 'kid': 's3tests',
+            'n': _b64url(numbers.n.to_bytes((numbers.n.bit_length() + 7) // 8, 'big')),
+            'e': _b64url(numbers.e.to_bytes(3, 'big')),
+            'x5c': [base64.b64encode(der).decode()]}]}
+        self.requests = []
+        provider = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                provider.requests.append(self.path)
+                base = 'http://' + self.headers.get('Host', '')
+                path = self.path.split('?', 1)[0]
+                suffix = '/.well-known/openid-configuration'
+                if path.endswith(suffix):
+                    prefix = path[:-len(suffix)]
+                    body = {'issuer': base + prefix, 'jwks_uri': base + prefix + '/jwks'}
+                elif path.endswith('/jwks'):
+                    body = provider.jwks
+                else:
+                    self.send_error(404)
+                    return
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = http.server.ThreadingHTTPServer((host, 0), Handler)
+        self.host = '{}:{}'.format(host, self.server.server_address[1])
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def token(self, iss):
+        now = int(time.time())
+        header = {'alg': 'RS256', 'typ': 'JWT', 'kid': 's3tests'}
+        claims = {'iss': iss, 'sub': 's3tests-user', 'aud': self.client_id,
+                  'iat': now, 'exp': now + 300}
+        signing_input = (_b64url(json.dumps(header).encode()) + '.' +
+                         _b64url(json.dumps(claims).encode()))
+        signature = self.key.sign(signing_input.encode(), self._padding.PKCS1v15(),
+                                  self._hashes.SHA256())
+        return signing_input + '.' + _b64url(signature)
+
+@pytest.fixture
+def local_oidc():
+    provider = LocalOIDCProvider(get_local_idp_host())
+    yield provider
+    provider.server.shutdown()
+    provider.server.server_close()
+
+def _local_oidc_role(iam_client, provider, url):
+    oidc_arn = iam_client.create_open_id_connect_provider(
+        Url=url, ClientIDList=[provider.client_id],
+        ThumbprintList=[provider.thumbprint])['OpenIDConnectProviderArn']
+    policy_document = json.dumps({'Version': '2012-10-17', 'Statement': [{
+        'Effect': 'Allow', 'Principal': {'Federated': [oidc_arn]},
+        'Action': ['sts:AssumeRoleWithWebIdentity']}]})
+    (role_error, role_response, role_name) = create_role(
+        iam_client, '/', None, policy_document, None, None, None)
+    assert role_error is None
+    return oidc_arn, role_response['Role']['Arn']
+
+@pytest.mark.test_of_sts
+@pytest.mark.fails_on_dbstore
+def test_assume_role_with_web_identity_registered_issuer(local_oidc):
+    iam_client = get_iam_client()
+    sts_client = get_sts_client()
+    prefix = '/realms/' + get_parameter_name()
+    url = 'http://' + local_oidc.host + prefix
+    oidc_arn, role_arn = _local_oidc_role(iam_client, local_oidc, url)
+
+    resp = sts_client.assume_role_with_web_identity(
+        RoleArn=role_arn, RoleSessionName=get_parameter_name(),
+        WebIdentityToken=local_oidc.token(url))
+    assert resp['ResponseMetadata']['HTTPStatusCode'] == 200
+    assert local_oidc.requests == [prefix + '/.well-known/openid-configuration',
+                                   prefix + '/jwks']
+    iam_client.delete_open_id_connect_provider(OpenIDConnectProviderArn=oidc_arn)
+
+@pytest.mark.test_of_sts
+@pytest.mark.fails_on_dbstore
+def test_assume_role_with_web_identity_other_issuer_host(local_oidc):
+    iam_client = get_iam_client()
+    sts_client = get_sts_client()
+    realm = get_parameter_name()
+    url = 'https://{}/realms/{}'.format(local_oidc.host, realm)
+    oidc_arn, role_arn = _local_oidc_role(iam_client, local_oidc, url)
+
+    iss = 'www.{}/realms/{}'.format(local_oidc.host, realm)
+    e = assert_raises(ClientError, sts_client.assume_role_with_web_identity,
+                      RoleArn=role_arn, RoleSessionName=get_parameter_name(),
+                      WebIdentityToken=local_oidc.token(iss))
+    assert (403, 'AccessDenied') == _get_status_and_error_code(e.response)
+    assert local_oidc.requests == []
+    iam_client.delete_open_id_connect_provider(OpenIDConnectProviderArn=oidc_arn)
+
+@pytest.mark.test_of_sts
+@pytest.mark.fails_on_dbstore
+def test_assume_role_with_web_identity_issuer_scheme(local_oidc):
+    iam_client = get_iam_client()
+    sts_client = get_sts_client()
+    url = 'https://{}/realms/{}'.format(local_oidc.host, get_parameter_name())
+    oidc_arn, role_arn = _local_oidc_role(iam_client, local_oidc, url)
+
+    for iss in ('http://' + url[len('https://'):], url[len('https://'):]):
+        e = assert_raises(ClientError, sts_client.assume_role_with_web_identity,
+                          RoleArn=role_arn, RoleSessionName=get_parameter_name(),
+                          WebIdentityToken=local_oidc.token(iss))
+        assert (403, 'AccessDenied') == _get_status_and_error_code(e.response)
+    assert local_oidc.requests == []
+    iam_client.delete_open_id_connect_provider(OpenIDConnectProviderArn=oidc_arn)

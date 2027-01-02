@@ -1,0 +1,20 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `AssumeRoleWithWebIdentity` now accepts a token only when its `iss`
+          claim is exactly the URL that its OpenID Connect provider was
+          registered with, and fetches the keys of the provider from that URL.
+          Otherwise it refuses the token and logs both values.
+    upgrade:
+      notes:
+        - |
+          Before the upgrade, find each OpenID Connect provider whose URL
+          differs from the `iss` claim of its tokens, for example in the
+          scheme, or does not start with `https://` or `http://`. Delete it
+          with `DeleteOpenIDConnectProvider` and create it again with
+          `CreateOpenIDConnectProvider`, with the `iss` as its URL and the same
+          client IDs and thumbprints. After the upgrade, its tokens are refused
+          until this is done. Its ARN stays the same, so the roles that trust
+          it need no change.

@@ -410,6 +410,13 @@ target_include_directories(unittest_rgw_kms_cache
   SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
 target_link_libraries(unittest_rgw_kms_cache ${rgw_libs})
 
+# unittest_rgw_oidc_provider
+add_executable(unittest_rgw_oidc_provider test_rgw_oidc_provider.cc)
+add_ceph_unittest(unittest_rgw_oidc_provider)
+target_include_directories(unittest_rgw_oidc_provider
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+target_link_libraries(unittest_rgw_oidc_provider ${rgw_libs})
+
 # unittest_rgw_url
 add_executable(unittest_rgw_url test_rgw_url.cc)
 add_ceph_unittest(unittest_rgw_url)
