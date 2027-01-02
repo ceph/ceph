@@ -987,6 +987,55 @@ TEST_P(LibRadosAio, ExecuteClass) {
   rados_aio_release(my_completion2);
 }
 
+TEST_P(LibRadosAio, ExecuteClassSmallBuffer) {
+  AioTestData test_data;
+  rados_completion_t my_completion;
+  ASSERT_EQ("", test_data.init(GetParam()));
+  ASSERT_EQ(0, rados_aio_create_completion2(nullptr,
+	      nullptr, &my_completion));
+  char buf[128];
+  memset(buf, 0xcc, sizeof(buf));
+  ASSERT_EQ(0, rados_aio_write(test_data.m_ioctx, "foo",
+			       my_completion, buf, sizeof(buf), 0));
+  {
+    TestAlarm alarm;
+    ASSERT_EQ(0, rados_aio_get_return_value(my_completion));
+  }
+  // "Hello, world!" (13 bytes) does not fit in 5: -ERANGE, and nothing
+  // is written past the 5 bytes
+  rados_completion_t my_completion2;
+  ASSERT_EQ(0, rados_aio_create_completion2(nullptr,
+	      nullptr, &my_completion2));
+  char out[128];
+  memset(out, 0xcc, sizeof(out));
+  ASSERT_EQ(0, rados_aio_exec(test_data.m_ioctx, "foo", my_completion2,
+			      "hello", "say_hello", NULL, 0, out, 5));
+  {
+    TestAlarm alarm;
+    ASSERT_EQ(0, rados_aio_wait_for_complete(my_completion2));
+  }
+  ASSERT_EQ(-ERANGE, rados_aio_get_return_value(my_completion2));
+  for (size_t i = 5; i < sizeof(out); i++) {
+    ASSERT_EQ((char)0xcc, out[i]) << "byte " << i << " overwritten";
+  }
+  // an exact fit works
+  rados_completion_t my_completion3;
+  ASSERT_EQ(0, rados_aio_create_completion2(nullptr,
+	      nullptr, &my_completion3));
+  ASSERT_EQ(0, rados_aio_exec(test_data.m_ioctx, "foo", my_completion3,
+			      "hello", "say_hello", NULL, 0, out, 13));
+  {
+    TestAlarm alarm;
+    ASSERT_EQ(0, rados_aio_wait_for_complete(my_completion3));
+  }
+  ASSERT_EQ(13, rados_aio_get_return_value(my_completion3));
+  ASSERT_EQ(0, strncmp("Hello, world!", out, 13));
+  ASSERT_EQ((char)0xcc, out[13]);
+  rados_aio_release(my_completion);
+  rados_aio_release(my_completion2);
+  rados_aio_release(my_completion3);
+}
+
 using std::string;
 using std::map;
 using std::set;
