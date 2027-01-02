@@ -21,6 +21,7 @@ from ..deployment_utils import to_deployment_container
 from ..exceptions import Error
 from ..file_utils import makedirs, populate_files, write_new
 from ..net_utils import EndPoint
+from ..tls_policy import normalize_tls_policy, openssl_conf_overlay_shell_block
 
 
 logger = logging.getLogger()
@@ -74,6 +75,9 @@ class NFSGanesha(ContainerDaemonForm):
             config_json, 'cephfs_client_log_dir', None
         )
         self.log_to_file = dict_get(config_json, 'log_to_file', False)
+        self.tls_policy = normalize_tls_policy(
+            dict_get(config_json, 'tls_policy', None)
+        )
 
         # validate the supplied args
         self.validate()
@@ -246,7 +250,10 @@ class NFSGanesha(ContainerDaemonForm):
         return bool(re.search(r'(?:^|[,\s])3(?:[,\s]|$)', protocols))
 
     @staticmethod
-    def ganesha_entrypoint_script(nfsv3: bool = True) -> str:
+    def ganesha_entrypoint_script(
+        nfsv3: bool = True,
+        tls_policy: Optional[Dict[str, str]] = None,
+    ) -> str:
         # NFSv3 registration with SunRPC requires a running portmapper.
         # The image installs rpcbind but cephadm previously started only
         # ganesha.nfsd, which fails on Rocky 10 / Ganesha 9.x with
@@ -259,9 +266,10 @@ class NFSGanesha(ContainerDaemonForm):
     fi
 fi
 """
+        tls_block = openssl_conf_overlay_shell_block(tls_policy)
         return f"""#!/bin/bash
 set -e
-{rpcbind_block}exec /usr/bin/ganesha.nfsd "$@"
+{rpcbind_block}{tls_block}exec /usr/bin/ganesha.nfsd "$@"
 """
 
     def create_daemon_dirs(self, data_dir, uid, gid):
@@ -317,7 +325,11 @@ set -e
         nfsv3 = self.nfsv3_enabled_in_ganesha_conf(ganesha_conf)
         entrypoint_path = os.path.join(data_dir, self.entrypoint_script_name)
         with write_new(entrypoint_path, owner=(uid, gid)) as f:
-            f.write(self.ganesha_entrypoint_script(nfsv3=nfsv3))
+            f.write(
+                self.ganesha_entrypoint_script(
+                    nfsv3=nfsv3, tls_policy=self.tls_policy
+                )
+            )
         os.chmod(entrypoint_path, 0o700)
 
         if self.enable_cephfs_client_log:
