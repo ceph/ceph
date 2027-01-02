@@ -4967,6 +4967,9 @@ void CInode::validate_disk_state(CInode::validated_data *results,
     CInode::validated_data *results;
     bufferlist bl;
     CInode *shadow_in;
+    // backtrace state of the inode when its on-disk backtrace was read
+    bool fetch_dirty_parent = false;
+    version_t fetch_backtrace_version = 0;
 
     enum {
       START = 0,
@@ -4974,6 +4977,7 @@ void CInode::validate_disk_state(CInode::validated_data *results,
       INODE,
       DIRFRAGS,
       SNAPREALM,
+      BACKTRACE_DELAY,
     };
 
     ValidationContinuation(CInode *i,
@@ -4988,6 +4992,7 @@ void CInode::validate_disk_state(CInode::validated_data *results,
       set_callback(BACKTRACE, static_cast<Continuation::stagePtr>(&ValidationContinuation::_backtrace));
       set_callback(INODE, static_cast<Continuation::stagePtr>(&ValidationContinuation::_inode_disk));
       set_callback(DIRFRAGS, static_cast<Continuation::stagePtr>(&ValidationContinuation::_dirfrags));
+      set_callback(BACKTRACE_DELAY, static_cast<Continuation::stagePtr>(&ValidationContinuation::_backtrace_delay));
     }
 
     ~ValidationContinuation() override {
@@ -5042,7 +5047,17 @@ void CInode::validate_disk_state(CInode::validated_data *results,
 	  << dendl;
       }
 
-      C_OnFinisher *conf = new C_OnFinisher(get_io_callback(BACKTRACE),
+      // The on-disk backtrace is only expected to match the in-memory one
+      // if no backtrace write was pending when it was read.  Remember the
+      // state now: a pending write may complete, and clear DIRTYPARENT,
+      // before _backtrace() looks at what was read.
+      fetch_dirty_parent = in->is_dirty_parent();
+      fetch_backtrace_version = in->get_inode()->backtrace_version;
+
+      int stage = BACKTRACE;
+      if (g_conf().get_val<double>("mds_inject_scrub_backtrace_delay") > 0)
+        stage = BACKTRACE_DELAY;
+      C_OnFinisher *conf = new C_OnFinisher(get_io_callback(stage),
 					    in->mdcache->mds->finisher);
 
       std::string_view tag = in->scrub_infop->header->get_tag();
@@ -5052,6 +5067,29 @@ void CInode::validate_disk_state(CInode::validated_data *results,
       // operation.
       fetch_backtrace_and_tag(in, tag, is_internal, conf, &results->backtrace.ondisk_read_retval, &bl);
       return false;
+    }
+
+    bool _backtrace_delay(int rval) {
+      auto delay = g_conf().get_val<double>("mds_inject_scrub_backtrace_delay");
+      MDCache *mdcache = in->mdcache;  // For the benefit of dout
+      auto ino = [this]() { return in->ino(); }; // For the benefit of dout
+      dout(10) << "inject: delaying backtrace check by " << delay << "s" << dendl;
+      auto fin = get_internal_callback(BACKTRACE);
+      in->mdcache->mds->timer.add_event_after(
+        delay, new LambdaContext([fin, rval](int) { fin->complete(rval); }));
+      return false;
+    }
+
+    /*
+     * The on-disk backtrace that was read may be older than the in-memory
+     * one if a backtrace write was pending when it was read, is pending
+     * now, or the backtrace changed since it was read.  A pending write
+     * can also have completed in between, which clears DIRTYPARENT, so
+     * looking at is_dirty_parent() now is not enough.
+     */
+    bool backtrace_in_flux() const {
+      return fetch_dirty_parent || in->is_dirty_parent() ||
+             in->get_inode()->backtrace_version != fetch_backtrace_version;
     }
 
     bool _backtrace(int rval) {
@@ -5080,7 +5118,7 @@ void CInode::validate_disk_state(CInode::validated_data *results,
           dout(20) << "forcing backtrace as passed since mdsdir actually doesn't have backtrace" << dendl;
           results->backtrace.passed = true;
         }
-        if (in->is_dirty_parent()) {
+        if (backtrace_in_flux()) {
           dout(20) << "forcing backtrace as passed since inode is dirty parent" << dendl;
           results->backtrace.passed = true;
         }
@@ -5104,7 +5142,7 @@ void CInode::validate_disk_state(CInode::validated_data *results,
                                      << bl.length() << " bytes)!";
         // we probably have a new unwritten file!
         // so skip the backtrace scrub for this entry and say that all's well
-        if (in->is_dirty_parent()) {
+        if (backtrace_in_flux()) {
           dout(20) << "decode failed; forcing backtrace as passed since "
                       "inode is dirty parent" << dendl;
           results->backtrace.passed = true;
@@ -5123,7 +5161,7 @@ void CInode::validate_disk_state(CInode::validated_data *results,
          * most likely its a stray entry that's being purged and things are
          * well and there's no reason for alarm
          */
-        if (divergent && (in->is_dirty_parent() || in->get_inode()->nlink == 0)) {
+        if (divergent && (backtrace_in_flux() || in->get_inode()->nlink == 0)) {
           results->backtrace.passed = true;
           dout(20) << "divergent backtraces are acceptable when dn "
                       "is being purged or has been renamed or moved to a "
