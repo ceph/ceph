@@ -111,24 +111,6 @@ private:
     PeerReplayer *m_peer_replayer;
   };
 
-  class SnapshotDataSyncThreadGuard {
-  public:
-    explicit SnapshotDataSyncThreadGuard(PeerReplayer *peer_replayer)
-      : m_peer_replayer(peer_replayer) {
-      m_peer_replayer->m_active_datasync_threads.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    ~SnapshotDataSyncThreadGuard() {
-      m_peer_replayer->m_active_datasync_threads.fetch_sub(1, std::memory_order_relaxed);
-    }
-
-    SnapshotDataSyncThreadGuard(const SnapshotDataSyncThreadGuard&) = delete;
-    SnapshotDataSyncThreadGuard& operator=(const SnapshotDataSyncThreadGuard&) = delete;
-
-  private:
-    PeerReplayer* m_peer_replayer;
-  };
-
   class SnapshotDataSyncThread : public Thread {
   public:
     SnapshotDataSyncThread(PeerReplayer *peer_replayer)
@@ -136,7 +118,6 @@ private:
     }
 
     void *entry() override {
-      SnapshotDataSyncThreadGuard guard(m_peer_replayer); //active thread counter
       m_peer_replayer->run_datasync(this);
       return 0;
     }
@@ -727,6 +708,8 @@ private:
 
   SnapshotDataReplayers m_data_replayers;
   std::unique_ptr<TickThread> m_tick_thread;
+  // datasync threads that have not exited yet. Set in init(), dropped
+  // under smq_lock when a thread exits.
   std::atomic<int> m_active_datasync_threads{0};
   ceph::mutex m_mirror_obj_write_l = ceph::make_mutex("PeerReplayer::m_mirror_obj_write_l");
 
@@ -764,8 +747,7 @@ private:
     return m_active_datasync_threads.load(std::memory_order_relaxed);
   }
   void mark_and_notify_syncms_to_backoff(int err);
-  void mark_all_syncms_to_backoff_unlocked(int err);
-  void notify_all_syncms_to_backoff();
+  void mark_all_syncms_to_backoff(int err);
 
   boost::optional<std::string> pick_directory();
   int register_directory(const std::string &dir_root, SnapshotReplayerThread *replayer);
@@ -842,9 +824,6 @@ private:
 
   // add syncm to syncm_q
   void enqueue_syncm(const std::shared_ptr<SyncMechanism>& item);
-  ceph::mutex& get_smq_lock() {
-    return smq_lock;
-  }
   int get_num_queued_snapshots_unlocked() {
     return syncm_q.size();
   }
