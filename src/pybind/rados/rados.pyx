@@ -1713,10 +1713,12 @@ cdef class Completion(object):
                 self.rados_comp = NULL
 
     def _complete(self):
-        self.oncomplete(self)
-        if self.onsafe:
-            self.onsafe(self)
-        self._cleanup()
+        try:
+            self.oncomplete(self)
+            if self.onsafe:
+                self.onsafe(self)
+        finally:
+            self._cleanup()
 
     def _cleanup(self):
         with self.ioctx.lock:
@@ -2548,7 +2550,8 @@ cdef class Ioctx(object):
             return_value = _completion_v.get_return_value()
             if return_value > 0 and return_value != length:
                 _PyBytes_Resize(&_completion_v.buf, return_value)
-            return oncomplete(_completion_v, <object>_completion_v.buf if return_value >= 0 else None)
+            if oncomplete:
+                return oncomplete(_completion_v, <object>_completion_v.buf if return_value >= 0 else None)
 
         completion = self.__get_completion(oncomplete_, None)
         completion.buf = PyBytes_FromStringAndSize(NULL, length)
