@@ -144,6 +144,8 @@ export class RbdImageResourcePageComponent implements OnInit, OnDestroy {
 
   private getUsageValue(image: RbdFormModel): string {
     if (!image['features_name']?.includes('fast-diff')) return 'N/A';
+    // not available, e.g. for a clone
+    if (!Number.isFinite(image['disk_usage'])) return '-';
     return image.size ? `${((image['disk_usage'] / image.size) * 100).toFixed(2)}%` : '0%';
   }
 
