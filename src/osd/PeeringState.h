@@ -173,13 +173,20 @@ struct HeartbeatStamps : public RefCountedObject {
     out << "])";
   }
 
-  void sent_ping(std::optional<ceph::signedspan> *delta_ub) {
+  /**
+   * expected_up_from is the up_from of the peer in the current osdmap.  If
+   * our stamps were recorded from an older incarnation of the peer (i.e.
+   * up_from < expected_up_from), the peer's mono clock has since been reset
+   * and the recorded deltas are meaningless, so they are not used.
+   */
+  void sent_ping(epoch_t expected_up_from,
+		 std::optional<ceph::signedspan> *delta_ub) {
     std::lock_guard l(lock);
     // the non-primaries need a lower bound on remote clock - local clock.  if
     // we assume the transit for the last ping_reply was
     // instantaneous, that would be (the negative of) our last
     // peer_clock_delta_lb value.
-    if (peer_clock_delta_lb) {
+    if (peer_clock_delta_lb && up_from >= expected_up_from) {
       *delta_ub = - *peer_clock_delta_lb;
     }
   }
@@ -197,24 +204,54 @@ struct HeartbeatStamps : public RefCountedObject {
       up_from = this_up_from;
     }
     peer_clock_delta_lb = peer_send_stamp - now;
-    peer_clock_delta_ub = delta_ub;
+    if (delta_ub && *delta_ub < *peer_clock_delta_lb) {
+      peer_clock_delta_ub = std::nullopt;
+    } else {
+      peer_clock_delta_ub = delta_ub;
+    }
     *out_delta_ub = - *peer_clock_delta_lb;
   }
 
-  void got_ping_reply(ceph::signedspan now,
+  void got_ping_reply(epoch_t this_up_from,
+		      ceph::signedspan now,
 		      ceph::signedspan peer_send_stamp,
 		      std::optional<ceph::signedspan> delta_ub) {
     std::lock_guard l(lock);
+    if (this_up_from < up_from) {
+      return;
+    }
+    if (this_up_from > up_from) {
+      up_from = this_up_from;
+    }
     peer_clock_delta_lb = peer_send_stamp - now;
-    peer_clock_delta_ub = delta_ub;
+    if (delta_ub && *delta_ub < *peer_clock_delta_lb) {
+      peer_clock_delta_ub = std::nullopt;
+    } else {
+      peer_clock_delta_ub = delta_ub;
+    }
   }
 
+  /**
+   * expected_up_from is the up_from of the peer in the current osdmap; if
+   * our stamps predate that incarnation of the peer, no delta is returned.
+   */
   void get_peer_clock_delta(
+      epoch_t expected_up_from,
       std::optional<ceph::signedspan> *out_lb,
       std::optional<ceph::signedspan> *out_ub) const {
     std::lock_guard l(lock);
+    if (up_from < expected_up_from) {
+      *out_lb = std::nullopt;
+      *out_ub = std::nullopt;
+      return;
+    }
     *out_lb = peer_clock_delta_lb;
-    *out_ub = peer_clock_delta_ub;
+    if (peer_clock_delta_ub && peer_clock_delta_lb &&
+	*peer_clock_delta_ub < *peer_clock_delta_lb) {
+      *out_ub = std::nullopt;
+    } else {
+      *out_ub = peer_clock_delta_ub;
+    }
   }
 
 private:
