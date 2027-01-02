@@ -8,6 +8,7 @@ where those flags can appear, and which inputs it rejects.
 | file | what it covers |
 | --- | --- |
 | `test-bucket-exit-codes.sh` | the `bucket` commands |
+| `test-bilog-autotrim-bucket.sh` | `bilog autotrim --bucket` argument handling |
 | `test-script-exit-codes.sh` | the `script` and `script-package` commands |
 | `test-globals.sh` | the ceph global flags, which are stripped before radosgw-admin reads its own |
 
