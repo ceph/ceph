@@ -445,23 +445,9 @@ class OSDThrasher(Thrasher):
                 raise Exception("ceph-objectstore-tool: "
                                 "export failure with status {ret}".
                                 format(ret=proc.exitstatus))
-            # remove
-            proc = self.run_ceph_objectstore_tool(
-                exp_remote, 'osd.%s' % exp_osd,
-                prefix + [
-                    '--data-path', FSPATH.format(id=exp_osd),
-                    '--journal-path', JPATH.format(id=exp_osd),
-                    '--force',
-                    '--op', 'remove',
-                    '--pgid', pg,
-                ])
-            if proc.exitstatus:
-                raise Exception("ceph-objectstore-tool: "
-                                "remove failure with status {ret}".
-                                format(ret=proc.exitstatus))
-            # If there are at least 2 dead osds we might move the pg
+            # If there are at least 2 dead osds we might copy the pg
             if exp_osd != imp_osd:
-                # If pg isn't already on this osd, then we will move it there
+                # If pg isn't already on this osd, then we will copy it there
                 proc = self.run_ceph_objectstore_tool(
                     imp_remote,
                     'osd.%s' % imp_osd,
@@ -476,7 +462,7 @@ class OSDThrasher(Thrasher):
                                     format(ret=proc.exitstatus))
                 pgs = proc.stdout.getvalue().split('\n')[:-1]
                 if pg not in pgs:
-                    self.log("Moving pg {pg} from osd.{fosd} to osd.{tosd}".
+                    self.log("Copying pg {pg} from osd.{fosd} to osd.{tosd}".
                              format(pg=pg, fosd=exp_osd, tosd=imp_osd))
                     if imp_remote != exp_remote:
                         # Copy export file to the other machine
@@ -499,9 +485,28 @@ class OSDThrasher(Thrasher):
                             Remote.put_file(imp_remote, tmpexport, exp_host_path)
                         os.remove(tmpexport)
                 else:
-                    # Can't move the pg after all
+                    # Can't copy the pg after all
                     imp_osd = exp_osd
                     imp_remote = exp_remote
+            # A copy keeps the exporter's PG: the exporter may hold the only
+            # copy of writes acknowledged while it served the PG alone, and if
+            # it came back empty before the importer, peering would accept its
+            # empty info for that interval and go active without the writes.
+            if exp_osd == imp_osd:
+                # remove
+                proc = self.run_ceph_objectstore_tool(
+                    exp_remote, 'osd.%s' % exp_osd,
+                    prefix + [
+                        '--data-path', FSPATH.format(id=exp_osd),
+                        '--journal-path', JPATH.format(id=exp_osd),
+                        '--force',
+                        '--op', 'remove',
+                        '--pgid', pg,
+                    ])
+                if proc.exitstatus:
+                    raise Exception("ceph-objectstore-tool: "
+                                    "remove failure with status {ret}".
+                                    format(ret=proc.exitstatus))
             # import
             proc = self.run_ceph_objectstore_tool(
                 imp_remote, 'osd.%s' % imp_osd,
