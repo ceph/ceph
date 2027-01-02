@@ -5,7 +5,7 @@ from unittest.mock import Mock, call, patch
 
 from .. import mgr
 from ..controllers.rgw import Rgw, RgwBucket, RgwBucketUi, RgwDaemon, RgwTopic, RgwUser
-from ..exceptions import DashboardException
+from ..exceptions import DashboardException, ViewCacheNoDataException
 from ..rest_client import RequestException
 from ..services.rgw_client import RgwClient, RgwMultisite
 from ..tests import ControllerTestCase, RgwStub
@@ -969,7 +969,89 @@ class RgwBucketUiControllerTestCase(ControllerTestCase):
     def setup_server(cls):
         cls.setup_controllers([RgwBucketUi])
 
-    @patch('dashboard.controllers.rgw.RgwUser.list')
+    def setUp(self):
+        super().setUp()
+        RgwBucketUi._bucket_totals.reset()  # pylint: disable=protected-access
+
+    @patch('dashboard.controllers.rgw.RgwUser.list_users', return_value=['user'])
+    @patch('dashboard.controllers.rgw.RgwDaemon.list')
+    @patch.object(RgwBucketUi, 'proxy')
+    def test_overview_follows_markers_once_per_site(self, proxy, daemons, users):
+        daemons.return_value = json.dumps([{'id': 'a'}, {'id': 'b', 'realm_name': ''},
+                                           {'id': 'c', 'realm_name': 'other'}])
+        bucket = {'usage': {'rgw.main': {'num_objects': 2, 'size_actual': 4}}}
+        proxy.side_effect = [
+            {'buckets': [bucket], 'count': 1, 'truncated': True, 'marker': 'x/+='},
+            {'buckets': [bucket], 'count': 1, 'truncated': False},
+            {'buckets': [bucket], 'count': 1, 'truncated': False},
+        ]
+        self._get(self.URL)
+        self.assertStatus(200)
+        self.assertJsonBody({'buckets_count': 3, 'users_count': 2,
+                             'objects_count': 6, 'objects_size': 12})
+        params = {'stats': 'true', 'max-entries': 50}
+        self.assertEqual(proxy.call_args_list, [
+            call('a', 'GET', 'bucket', params),
+            call('a', 'GET', 'bucket', dict(params, marker='x/+=')),
+            call('c', 'GET', 'bucket', params)])
+        self.assertEqual(users.call_count, 2)
+
+    @patch('dashboard.controllers.rgw.RgwDaemon.list', return_value='[{"id": "a"}]')
+    @patch('dashboard.controllers.rgw.RgwRESTController.proxy')
+    def test_overview_shares_completed_scan(self, proxy, _daemons):
+        proxy.side_effect = [
+            {'buckets': [{}], 'count': 1, 'truncated': False},
+            {'keys': ['user'], 'truncated': False},
+        ]
+        for _ in range(2):
+            self._get(self.URL)
+            self.assertStatus(200)
+            self.assertJsonBody({'buckets_count': 1, 'users_count': 1,
+                                 'objects_count': 0, 'objects_size': 0})
+        self.assertEqual(proxy.call_count, 2)
+
+    @patch('dashboard.controllers.rgw.RgwDaemon.list', return_value='[{"id": "a"}]')
+    @patch.object(RgwBucketUi, '_bucket_totals', side_effect=ViewCacheNoDataException)
+    def test_overview_pending_is_not_zero(self, _totals, _daemons):
+        self._get(self.URL)
+        self.assertStatus(503)
+
+    @patch('dashboard.controllers.rgw.RgwDaemon.list', return_value='[{"id": "a"}]')
+    @patch.object(RgwBucketUi, 'proxy')
+    def test_overview_rejects_incomplete_scan(self, proxy, _daemons):
+        page = {'buckets': [{}], 'count': 1, 'truncated': True}
+        for markers in ([None], ['a', 'a'], ['a', 'b', 'a']):
+            proxy.side_effect = [dict(page, marker=marker) for marker in markers]
+            self._get(self.URL)
+            self.assertStatus(502)
+
+    @patch('dashboard.controllers.rgw.RgwDaemon.list', return_value='[{"id": "a"}]')
+    @patch('dashboard.controllers.rgw.RgwUser.list_users', return_value=[])
+    @patch.object(RgwBucketUi, 'proxy')
+    def test_legacy_capped_list_is_not_a_total(self, proxy, _users, _daemons):
+        proxy.side_effect = [[{}] * 50, [{}] * 53]
+        self._get(self.URL)
+        self.assertStatus(200)
+        self.assertJsonBody({'buckets_count': 53, 'users_count': 0,
+                             'objects_count': 0, 'objects_size': 0})
+        proxy.assert_called_with('a', 'GET', 'bucket?stats=true')
+
+    @patch('dashboard.controllers.rgw.RgwAccounts.get_accounts', return_value=[])
+    @patch.object(RgwBucketUi, 'proxy')
+    def test_stats_page(self, proxy, _accounts):
+        bucket = {'bucket': 'b', 'tenant': 't', 'owner': 'u'}
+        proxy.return_value = {'buckets': [bucket], 'count': 1, 'truncated': True, 'marker': 'end'}
+        self._get('/ui-api/rgw/bucket/stats_page?daemon_name=a&limit=10&marker=x%2F%2B%3D')
+        self.assertStatus(200)
+        self.assertJsonBody({'buckets': [dict(bucket, bid='t/b')], 'marker': 'end'})
+        proxy.assert_called_once_with('a', 'GET', 'bucket',
+                                      {'stats': 'true', 'max-entries': 10, 'marker': 'x/+='})
+        for limit in (0, 51, 'abc'):
+            self._get(f'/ui-api/rgw/bucket/stats_page?limit={limit}')
+            self.assertStatus(400)
+        self.assertEqual(proxy.call_count, 1)
+
+    @patch('dashboard.controllers.rgw.RgwUser.list_users')
     @patch('dashboard.controllers.rgw.RgwDaemon')
     @patch.object(RgwBucketUi, 'proxy')
     def test_buckets_and_users_count_zero_objects_empty_buckets(
@@ -978,7 +1060,7 @@ class RgwBucketUiControllerTestCase(ControllerTestCase):
             {'id': 'daemon1', 'realm_name': ''}
         ])
         mock_proxy.return_value = []
-        mock_user_list.return_value = json.dumps(['user1'])
+        mock_user_list.return_value = ['user1']
 
         self._get(self.URL)
         self.assertStatus(200)
@@ -989,7 +1071,7 @@ class RgwBucketUiControllerTestCase(ControllerTestCase):
             'objects_size': 0,
         })
 
-    @patch('dashboard.controllers.rgw.RgwUser.list')
+    @patch('dashboard.controllers.rgw.RgwUser.list_users')
     @patch('dashboard.controllers.rgw.RgwDaemon')
     @patch.object(RgwBucketUi, 'proxy')
     def test_buckets_and_users_count_zero_objects_empty_usage(
@@ -1002,7 +1084,7 @@ class RgwBucketUiControllerTestCase(ControllerTestCase):
             {'bucket': 'b2', 'usage': {}},
             {'bucket': 'b3', 'usage': {'rgw.main': {'num_objects': 0, 'size_actual': 0}}},
         ]
-        mock_user_list.return_value = json.dumps(['user1', 'user2'])
+        mock_user_list.return_value = ['user1', 'user2']
 
         self._get(self.URL)
         self.assertStatus(200)
@@ -1013,7 +1095,7 @@ class RgwBucketUiControllerTestCase(ControllerTestCase):
             'objects_size': 0,
         })
 
-    @patch('dashboard.controllers.rgw.RgwUser.list')
+    @patch('dashboard.controllers.rgw.RgwUser.list_users')
     @patch('dashboard.controllers.rgw.RgwDaemon')
     @patch.object(RgwBucketUi, 'proxy')
     def test_buckets_and_users_count_zero_objects_with_realm(
@@ -1025,7 +1107,7 @@ class RgwBucketUiControllerTestCase(ControllerTestCase):
         mock_proxy.return_value = [
             {'bucket': 'b1', 'usage': {'rgw.main': {'num_objects': 0, 'size_actual': 0}}},
         ]
-        mock_user_list.return_value = json.dumps([])
+        mock_user_list.return_value = []
 
         self._get(self.URL)
         self.assertStatus(200)
@@ -1036,4 +1118,5 @@ class RgwBucketUiControllerTestCase(ControllerTestCase):
             'objects_size': 0,
         })
         # Same realm must only be accumulated once.
-        mock_proxy.assert_called_once_with('daemon1', 'GET', 'bucket?stats=true')
+        mock_proxy.assert_called_once_with('daemon1', 'GET', 'bucket',
+                                           {'stats': 'true', 'max-entries': 50})

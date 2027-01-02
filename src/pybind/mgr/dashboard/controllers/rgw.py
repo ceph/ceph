@@ -10,7 +10,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Union
 import cherrypy
 
 from .. import mgr
-from ..exceptions import DashboardException
+from ..exceptions import DashboardException, ViewCacheNoDataException
 from ..model.rgw import KmipConfig, KmsProviders, VaultConfig
 from ..rest_client import RequestException
 from ..security import Permission, Scope
@@ -21,7 +21,7 @@ from ..services.rgw_client import _SYNC_GROUP_ID, NoRgwDaemonsException, \
     RgwTopicmanagement
 from ..services.rgw_iam import RgwAccounts
 from ..services.service import RgwServiceManager, wait_for_daemon_to_start
-from ..tools import json_str_to_object, str_to_bool
+from ..tools import ViewCache, json_str_to_object, str_to_bool
 from . import APIDoc, APIRouter, BaseController, CreatePermission, \
     CRUDCollectionMethod, CRUDEndpoint, DeletePermission, Endpoint, \
     EndpointDoc, ReadPermission, RESTController, UIRouter, UpdatePermission, \
@@ -970,41 +970,83 @@ class RgwBucket(RgwRESTController):
 
 @UIRouter('/rgw/bucket', Scope.RGW)
 class RgwBucketUi(RgwBucket):
+    _MAX_PAGE_SIZE = 50
+
+    def _bucket_page(self, daemon_name, marker, limit):
+        params = {'stats': 'true', 'max-entries': limit}
+        if marker:
+            params['marker'] = marker
+        page = self.proxy(daemon_name, 'GET', 'bucket', params)
+        if isinstance(page, list) and not marker:
+            # Older RGWs either ignore max-entries or stop at the limit
+            # without a marker. Never present a capped list as a full one.
+            if len(page) == limit:
+                page = self.proxy(daemon_name, 'GET', 'bucket?stats=true')
+            return page, None
+
+        if isinstance(page, dict) and isinstance(page.get('buckets'), list):
+            buckets = page['buckets']
+            if page.get('count') == len(buckets) <= limit:
+                if page.get('truncated') is False:
+                    return buckets, None
+                following = page.get('marker')
+                if (page.get('truncated') is True and isinstance(following, str)
+                        and following and following != marker):
+                    return buckets, following
+        raise DashboardException(msg='Invalid RGW bucket page', component='rgw',
+                                 http_status_code=502)
+
+    @Endpoint('GET')
+    @ReadPermission
+    def stats_page(self, daemon_name=None, marker=None, limit: int = 20):
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            limit = 0
+        if not 1 <= limit <= self._MAX_PAGE_SIZE:
+            raise DashboardException(
+                msg=f'Bucket page size must be between 1 and {self._MAX_PAGE_SIZE}',
+                component='rgw', http_status_code=400)
+        buckets, following = self._bucket_page(daemon_name, marker, limit)
+        rows = [self._append_bid(bucket) for bucket in buckets]
+        return {'buckets': self.map_bucket_owners(rows, daemon_name), 'marker': following}
+
     @Endpoint('GET')
     @ReadPermission
     # pylint: disable=W0613
     def buckets_and_users_count(self, daemon_name=None):
-        buckets_count = 0
-        users_count = 0
-        objects_count = 0
-        objects_size = 0
-        daemon_object = RgwDaemon()
-        daemons = json.loads(daemon_object.list())
-        unique_realms = set()
+        # Daemons without a realm share the same single-site metadata.
+        realms = {}
+        for daemon in json.loads(RgwDaemon().list()):
+            realms.setdefault(daemon.get('realm_name') or '', daemon['id'])
+        try:
+            _, totals = self._bucket_totals(tuple(realms.values()))
+        except ViewCacheNoDataException:
+            raise DashboardException(msg='RGW bucket statistics are still being collected',
+                                     component='rgw', http_status_code=503)
+        return totals
 
-        def _accumulate(daemon_id):
-            nonlocal buckets_count, users_count, objects_count, objects_size
-            # Use proxy directly to avoid owner-mapping overhead when only
-            # aggregating counts/stats for the UI.
-            buckets = self.proxy(daemon_id, 'GET', 'bucket?stats=true')
-            users = json.loads(RgwUser.list(self, daemon_name=daemon_id))
-            buckets_count += len(buckets)
-            users_count += len(users)
-            for bucket in buckets:
-                usage = bucket.get('usage', {}).get('rgw.main', {})
-                objects_count += usage.get('num_objects', 0) or 0
-                objects_size += usage.get('size_actual', 0) or 0
-
-        for daemon in daemons:
-            realm_name = daemon.get('realm_name', None)
-            if realm_name:
-                if realm_name not in unique_realms:
-                    unique_realms.add(realm_name)
-                    _accumulate(daemon['id'])
-            else:
-                # Single-site: all daemons share the same metadata — overwrite.
-                buckets_count = users_count = objects_count = objects_size = 0
-                _accumulate(daemon['id'])
+    # Share the scan between refreshes and only publish complete totals.
+    @ViewCache()
+    def _bucket_totals(self, daemon_ids):
+        buckets_count = users_count = objects_count = objects_size = 0
+        for daemon_id in daemon_ids:
+            marker = None
+            seen = set()
+            while True:
+                buckets, marker = self._bucket_page(daemon_id, marker, self._MAX_PAGE_SIZE)
+                buckets_count += len(buckets)
+                for bucket in buckets:
+                    usage = bucket.get('usage', {}).get('rgw.main', {})
+                    objects_count += usage.get('num_objects', 0) or 0
+                    objects_size += usage.get('size_actual', 0) or 0
+                if not marker:
+                    break
+                if marker in seen:
+                    raise DashboardException(msg='Repeated RGW bucket marker',
+                                             component='rgw', http_status_code=502)
+                seen.add(marker)
+            users_count += len(RgwUser().list_users(daemon_id))
 
         return {
             'buckets_count': buckets_count,
@@ -1031,7 +1073,9 @@ class RgwUser(RgwRESTController):
                  },
                  responses={200: RGW_USER_SCHEMA})
     def list(self, daemon_name=None, detailed: bool = False):
-        detailed = str_to_bool(detailed)
+        return self.list_users(daemon_name, str_to_bool(detailed))
+
+    def list_users(self, daemon_name, detailed=False):
         users = []  # type: List[Union[str, Dict[str, Any]]]
         marker = None
         while True:

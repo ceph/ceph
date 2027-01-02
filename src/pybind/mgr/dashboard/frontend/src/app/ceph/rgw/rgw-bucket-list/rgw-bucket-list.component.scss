@@ -1,0 +1,4 @@
+// The stock table always renders its offset paginator. Only replace it for cursor pages.
+:host ::ng-deep cd-table.cursor-pages > cds-table-container > cds-pagination {
+  display: none;
+}
