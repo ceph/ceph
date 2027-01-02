@@ -134,15 +134,17 @@ def test_incomplete_pgs(ctx, config):
 
     log.info('Testing incomplete pgs...')
 
-    for i in range(4):
-        manager.set_config(
-            i,
-            osd_recovery_delay_start=1000)
-
     # move data off of osd.0, osd.1
     manager.raw_cluster_cmd('osd', 'out', '0', '1')
     manager.flush_pg_stats([0, 1, 2, 3], [0, 1])
     manager.wait_for_clean()
+
+    # The delay counts from when it is set, so set it only after the
+    # cluster is clean; otherwise it expires in wait_for_clean() above.
+    for i in range(4):
+        manager.set_config(
+            i,
+            osd_recovery_delay_start=1000)
 
     # lots of objects in rbd (no pg log, will backfill)
     p = rados_start(testdir, mon,
