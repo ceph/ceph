@@ -1738,6 +1738,48 @@ TEST_F(ConditionTest, Null)
   }
 }
 
+TEST_F(ConditionTest, RequestObjectTagKeys)
+{
+  const std::string key = "s3:RequestObjectTagKeys";
+  Condition any{TokenID::ForAnyValueStringEquals, key.data(), key.size(), false};
+  any.vals = {"a", "b"};
+  Condition all{TokenID::ForAllValuesStringEquals, key.data(), key.size(), false};
+  all.vals = {"a", "b"};
+
+  auto request_env = [] (std::initializer_list<const char*> tag_keys) {
+    RGWObjTags tags;
+    for (auto k : tag_keys) {
+      tags.add_tag(k, "val");
+    }
+    Environment e;
+    rgw_iam_add_request_objtags(e, tags);
+    return e;
+  };
+
+  {
+    const auto e = request_env({"a", "b"});
+    EXPECT_EQ(4u, e.size());
+    EXPECT_EQ(2u, e.count(key));
+    EXPECT_EQ(1u, e.count("s3:RequestObjectTag/a"));
+    EXPECT_EQ(1u, e.count("s3:RequestObjectTag/b"));
+    EXPECT_TRUE(any.eval(e, nullptr));
+    EXPECT_TRUE(all.eval(e, nullptr));
+  }
+  {
+    // one key listed in the policy, one not
+    const auto e = request_env({"a", "c"});
+    EXPECT_TRUE(any.eval(e, nullptr));
+    EXPECT_FALSE(all.eval(e, nullptr));
+  }
+  {
+    const auto e = request_env({"c"});
+    EXPECT_FALSE(any.eval(e, nullptr));
+    EXPECT_FALSE(all.eval(e, nullptr));
+  }
+  // without tags the key is absent
+  EXPECT_TRUE(request_env({}).empty());
+}
+
 TEST_F(ConditionTest, KeyStoneRoleStringEquals)
 {
   std::string key = "keystone:role";
