@@ -5341,7 +5341,10 @@ void Server::handle_client_readdir(const MDRequestRef& mdr)
     // better for the MDS to do the work, if we think the client will stat any of these files.
     if (dnl->is_remote() && !in) {
       in = mdcache->get_inode(dnl->get_remote_ino());
-      if (in) {
+      if (in && in->is_being_purged()) {
+	dout(10) << "skipping remote link " << *dn << " to purging " << *in << dendl;
+	continue;
+      } else if (in) {
 	dn->link_remote(dnl, in);
       } else if (dn->state_test(CDentry::STATE_BADREMOTEINO)) {
 	dout(10) << "skipping bad remote ino on " << *dn << dendl;
@@ -8157,6 +8160,10 @@ void Server::handle_client_link(const MDRequestRef& mdr)
       dout(10) << "ESTALE on path2, attempting recovery" << dendl;
       inodeno_t ino = req->get_filepath2().get_ino();
       mdcache->find_ino_peers(ino, new C_MDS_TryFindInode(this, mdr, mdcache, ino));
+      return;
+    }
+    if (targeti->state_test(CInode::STATE_PURGING)) {
+      respond_to_request(mdr, -ESTALE);
       return;
     }
     mdr->pin(targeti);
@@ -13236,7 +13243,10 @@ bool Server::build_snap_diff(
     // better for the MDS to do the work, if we think the client will stat any of these files.
     if (dnl->is_remote() && !in) {
       in = mdcache->get_inode(dnl->get_remote_ino());
-      if (in) {
+      if (in && in->is_being_purged()) {
+	dout(10) << "skipping remote link " << *dn << " to purging " << *in << dendl;
+	continue;
+      } else if (in) {
 	dout(20) << __func__ << " remote in: " << *in << dendl;
 	dn->link_remote(dnl, in);
       } else if (dn->state_test(CDentry::STATE_BADREMOTEINO)) {

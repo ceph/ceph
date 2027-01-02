@@ -387,6 +387,8 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   static const int STATE_DISTEPHEMERALPIN       = (1<<20);
   static const int STATE_RANDEPHEMERALPIN       = (1<<21);
   static const int STATE_CLIENTWRITEABLE	= (1<<22);
+  // set with STATE_PURGING: only the head data goes, the inode stays
+  static const int STATE_PURGINGHEAD		= (1<<23);
 
   // orphan inode needs notification of releasing reference
   static const int STATE_ORPHAN =	STATE_NOTIFYREF;
@@ -698,6 +700,16 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   bool will_block_for_quiesce(const MDRequestRef& mdr);
 
   bool is_head() const { return last == CEPH_NOSNAP; }
+
+  /**
+   * The inode is in the purge queue and leaves the cache when its purge is
+   * journaled. Nothing may take a new reference on it, see
+   * StrayManager::_purge_stray_purged(). False for a file that only has its
+   * head data truncated: that one stays, with its snapshots.
+   */
+  bool is_being_purged() const {
+    return state_test(STATE_PURGING) && !state_test(STATE_PURGINGHEAD);
+  }
 
   void set_being_quarantined(unsigned qtine_op) {
      quarantine_op = qtine_op;
