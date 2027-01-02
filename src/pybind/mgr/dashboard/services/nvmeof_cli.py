@@ -40,7 +40,7 @@ def add_nvmeof_gateway(_, inbuf, name: str, group: str, daemon_name: str):
     service_url = inbuf
     try:
         NvmeofGatewaysConfig.add_gateway(name, service_url, group, daemon_name)
-        return 0, 'Success', ''
+        return 0, 'dashboard nvmeof-gateway-add: Successful', ''
     except NvmeofGatewayAlreadyExists as ex:
         return -errno.EEXIST, '', str(ex)
     except ManagedByOrchestratorException as ex:
@@ -56,7 +56,7 @@ def remove_nvmeof_gateway(_, name: str, daemon_name: str = ''):
     '''
     try:
         NvmeofGatewaysConfig.remove_gateway(name, daemon_name)
-        return 0, 'Success', ''
+        return 0, 'dashboard nvmeof-gateway-rm: Successful', ''
     except ManagedByOrchestratorException as ex:
         return -errno.EINVAL, '', str(ex)
 
@@ -544,6 +544,12 @@ class NvmeofCLICommand(DBCLICommand):
                 out = message if message else self._output_formatter.format_output(
                     ret, self._model, template_context=args_map
                 )
+                # Bare EXCLUSIVE_RESULT "Success" is not actionable for operators.
+                if out == 'Success':
+                    out = f'{self.prefix}: Successful'
+                elif isinstance(out, str) and out.startswith('Failure: '):
+                    err = out[len('Failure: '):].strip()
+                    out = f'{self.prefix}: Failed' + (f' ({err})' if err else '')
                 wrn_msg = ret.get('error_message', '') if isinstance(ret, dict) else ''
                 if wrn_msg:
                     out += f"\nWarning: {wrn_msg}"
