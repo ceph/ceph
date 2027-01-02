@@ -1896,7 +1896,19 @@ static int bucket_stats(rgw::sal::Driver* driver, const rgw::SiteConfig& site,
   std::string max_marker;
 
   if (has_index) {
-    ret = bucket->read_stats(dpp, y, index, RGW_NO_SHARD, &bucket_ver, &master_ver, stats, &max_marker);
+#ifdef WITH_RADOSGW_RADOS
+    // Use the store's independent Objecter for Admin Ops index reads. The
+    // standalone CLI already has its own client and passes null_yield.
+    if (auto* store = dynamic_cast<rgw::sal::RadosStore*>(driver); y && store) {
+      ret = store->getRados()->get_bucket_stats(
+          dpp, y, bucket->get_info(), index, RGW_NO_SHARD, &bucket_ver,
+          &master_ver, stats, &max_marker, nullptr, &store->get_neorados());
+    } else
+#endif
+    {
+      ret = bucket->read_stats(dpp, y, index, RGW_NO_SHARD, &bucket_ver,
+                               &master_ver, stats, &max_marker);
+    }
     if (ret < 0) {
       cerr << "error getting bucket stats bucket=" << bucket->get_name() << " ret=" << ret << std::endl;
       return ret;

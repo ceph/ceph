@@ -11001,12 +11001,13 @@ int RGWRados::get_bucket_stats(const DoutPrefixProvider *dpp, optional_yield y,
 			       const rgw::bucket_index_layout_generation& idx_layout,
 			       int shard_id, string *bucket_ver, string *master_ver,
 			       map<RGWObjCategory, RGWStorageStats>& stats,
-			       string *max_marker, bool *syncstopped)
+			       string *max_marker, bool *syncstopped,
+                               neorados::RADOS* stats_client)
 {
   vector<rgw_bucket_dir_header> headers;
   map<int, string> bucket_instance_ids;
   int r = svc.bi_rados->cls_bucket_head(dpp, bucket_info, idx_layout, shard_id,
-                                        &headers, &bucket_instance_ids, y);
+                                        &headers, &bucket_instance_ids, y, stats_client);
   if (r < 0) {
     return r;
   }
