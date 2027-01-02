@@ -224,6 +224,11 @@ class RGWPutBucketLoggingOp : public RGWDefaultResponseOp {
   uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
 
   void execute(optional_yield y) override {
+    if (!configuration.key_filter.has_valid_regex()) {
+      s->err.message = "Invalid regex filter rule";
+      op_ret = -EINVAL;
+      return;
+    }
 
     if (!configuration.enabled) {
       op_ret = rgw::bucketlogging::source_bucket_cleanup(this, driver, s->bucket.get(), true, y, &old_obj);
