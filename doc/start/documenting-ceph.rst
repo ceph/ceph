@@ -254,7 +254,10 @@ To scan for the reachability of external links, execute:
 The results are written to ``build-doc/output/linkcheck/output.txt``.  The
 release notes are not checked.  linkcheck looks for relative links in the
 source tree, so it reports most of them as broken.  Use ``:ref:`` or
-``:doc:`` to link to other pages in this documentation.
+``:doc:`` to link to other pages in this documentation.  The ``Docs linkcheck``
+GitHub workflow runs the same check on ``main`` every Monday.  It fails on
+links that are gone, and lists the other failures, which are often temporary,
+in its summary.
 
 Running ``admin/build-doc`` creates a ``build-doc`` directory under
 ``ceph``.  You may need to create a directory under ``ceph/build-doc`` for

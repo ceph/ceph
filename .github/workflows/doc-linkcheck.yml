@@ -1,0 +1,46 @@
+# Check the links in the docs once a week with admin/build-doc linkcheck.
+# doc/conf.py says which links it skips.
+name: Docs linkcheck
+
+on:
+  schedule:
+    # Mondays at 06:00 UTC
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linkcheck:
+    # Its python3 is 3.12, as on Read the Docs
+    runs-on: ubuntu-24.04
+    # The weekly check need not run on forks
+    if: github.repository == 'ceph/ceph'
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install the doc build packages
+        run: |
+          sudo apt-get update
+          xargs -a doc_deps.deb.txt sudo apt-get install -y -o APT::Install-Recommends=true
+
+      - name: Check the links
+        # sphinx-build exits 1 when a link fails; the next step sorts them
+        run: admin/build-doc linkcheck || [ $? -eq 1 ]
+
+      - name: List the failed links
+        # Fails only on links that are gone; pipefail keeps the script's
+        # exit status through tee
+        run: |
+          set -o pipefail
+          .github/workflows/scripts/linkcheck-report.py \
+            build-doc/output/linkcheck/output.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: linkcheck
+          path: build-doc/output/linkcheck/
+          if-no-files-found: ignore
