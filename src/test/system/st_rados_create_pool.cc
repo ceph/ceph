@@ -84,6 +84,9 @@ run()
   }
 
   RETURN1_IF_NONZERO(rados_connect(cl));
+  // the name may belong to a pool deleted moments ago, and the first map
+  // a lagging peon sends can predate the deletion
+  RETURN1_IF_NONZERO(rados_wait_for_latest_osdmap(cl));
 
   printf("%s: creating pool %s\n", get_id_str(), m_pool_name.c_str());
   rados_pool_create(cl, m_pool_name.c_str());

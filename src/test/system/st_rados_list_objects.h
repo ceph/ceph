@@ -43,6 +43,7 @@ public:
   ~StRadosListObjects() override;
   int run() override;
 private:
+  int list_objects(int &saw);
   std::string m_pool_name;
   bool m_accept_list_errors;
   int m_midway_cnt;
