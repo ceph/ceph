@@ -56,17 +56,25 @@ namespace rgw::s3vector {
       case LANCEDB_INVALID_INPUT:
       case LANCEDB_SCHEMA:
       case LANCEDB_ARROW:
+      case LANCEDB_NOT_A_COMPUTED_COLUMN:
+      case LANCEDB_NOT_A_MATERIALIZED_VIEW:
+      case LANCEDB_INVALID_EXPRESSION:
+      case LANCEDB_SQL:
         return -EINVAL;
       case LANCEDB_TABLE_NOT_FOUND:
       case LANCEDB_DATABASE_NOT_FOUND:
       case LANCEDB_INDEX_NOT_FOUND:
       case LANCEDB_EMBEDDING_FUNCTION_NOT_FOUND:
       case LANCEDB_NOT_FOUND:
+      case LANCEDB_COLUMN_NOT_FOUND:
+      case LANCEDB_FIELD_NOT_FOUND:
+      case LANCEDB_JOB_NOT_FOUND:
         return -ENOENT;
       case LANCEDB_PERMISSION_DENIED:
         return -EACCES;
       case LANCEDB_DATABASE_ALREADY_EXISTS:
       case LANCEDB_TABLE_ALREADY_EXISTS:
+      case LANCEDB_COLUMN_ALREADY_EXISTS:
         return -EEXIST;
       case LANCEDB_NOT_SUPPORTED:
         return -EOPNOTSUPP;
@@ -74,6 +82,8 @@ namespace rgw::s3vector {
         return -EAGAIN;
       case LANCEDB_TIMEOUT:
         return -EBUSY;
+      case LANCEDB_JOB_CANCELLED:
+        return -ECANCELED;
       case LANCEDB_CREATE_DIR:
       case LANCEDB_RUNTIME:
       case LANCEDB_OBJECT_STORE:
@@ -81,6 +91,10 @@ namespace rgw::s3vector {
       case LANCEDB_HTTP:
       case LANCEDB_OTHER:
       case LANCEDB_NAMESPACE:
+      case LANCEDB_TABLE_CORRUPTED:
+      case LANCEDB_JOB_FAILED:
+      case LANCEDB_RESPONSE_INTERRUPTED:
+      case LANCEDB_EXTERNAL:
       case LANCEDB_UNKNOWN:
         return -EIO;
     }

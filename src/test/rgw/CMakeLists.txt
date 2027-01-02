@@ -582,6 +582,13 @@ if(WITH_RADOSGW_FDB)
  add_catch2_test_rgw(fdb_content)
 endif()
 
+# Pure decision logic of the S3 Vectors background maintenance router
+# (header-only, no LanceDB / RGW libraries needed).
+add_executable(unittest_rgw_s3vector_tier test_rgw_s3vector_tier.cc)
+add_ceph_unittest(unittest_rgw_s3vector_tier)
+target_include_directories(unittest_rgw_s3vector_tier PRIVATE ${CMAKE_SOURCE_DIR}/src/rgw)
+target_link_libraries(unittest_rgw_s3vector_tier ${UNITTEST_LIBS})
+
 if(WITH_RADOSGW_LANCEDB)
 add_executable(unittest_rgw_s3vector test_rgw_s3vector.cc)
 add_ceph_unittest(unittest_rgw_s3vector)
