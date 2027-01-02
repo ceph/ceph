@@ -1,8 +1,19 @@
 # the old mount syntax without ms_mode puts the kernel client on the
-# legacy messenger (see qa/config/crimson_osd_type.yaml)
+# legacy messenger. a job that cannot have msgr-v1 (crimson, see
+# qa/config/crimson_osd_type.yaml) mounts with the new syntax instead,
+# its description still says mount-syntax/v1.
 teuthology:
-  requires:
-    - msgr-v1
+  postmerge:
+    - |
+      local unsupported = py_attrgetter(yaml.teuthology).get('unsupported')
+      if unsupported ~= nil then
+        for _, feature in py_enumerate(unsupported) do
+          if feature == "msgr-v1" then
+            log.debug("no msgr-v1 in this job: using the v2 mount syntax")
+            yaml.overrides.kclient.syntax = 'v2'
+          end
+        end
+      end
 overrides:
   kclient:
       syntax: 'v1'
