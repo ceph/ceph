@@ -329,7 +329,7 @@ class Schedule(object):
                 meta_count = db.execute(
                     'SELECT COUNT() FROM schedules_meta WHERE schedule_id = ?',
                     id_)
-                if meta_count.fetchone() == (0,):
+                if meta_count.fetchone()[0] == 0:
                     log.debug(
                         'no more schedules left, cleaning up schedules table')
                     db.execute('DELETE FROM schedules WHERE id = ?;', id_)
