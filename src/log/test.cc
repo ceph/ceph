@@ -15,8 +15,167 @@
 
 #include <limits.h>
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <fstream>
+#include <mutex>
+#include <thread>
+
+#include <fmt/format.h>
+
 using namespace std;
 using namespace ceph::logging;
+
+// A Log that can stop a flush in _flush(). _flush() runs with
+// m_flush_mutex held, so a stopped thread holds a log lock.
+class GatedLog : public Log {
+public:
+  using Log::Log;
+
+  // Make the next calls of _flush() wait until open().
+  void close() {
+    std::scoped_lock l(m_gate_mutex);
+    m_closed = true;
+  }
+
+  void open() {
+    std::scoped_lock l(m_gate_mutex);
+    m_closed = false;
+    m_gate_cond.notify_all();
+  }
+
+  // Wait until a thread waits in _flush(). Return that thread.
+  pthread_t wait_for_stopped() {
+    std::unique_lock l(m_gate_mutex);
+    m_gate_cond.wait(l, [this] { return m_stopped != 0; });
+    return m_stopped;
+  }
+
+protected:
+  void _flush(EntryVector& q, bool crash) override {
+    {
+      std::unique_lock l(m_gate_mutex);
+      if (m_closed) {
+        m_stopped = pthread_self();
+        m_gate_cond.notify_all();
+        m_gate_cond.wait(l, [this] { return !m_closed; });
+        m_stopped = 0;
+      }
+    }
+    Log::_flush(q, crash);
+  }
+
+private:
+  std::mutex m_gate_mutex;
+  std::condition_variable m_gate_cond;
+  bool m_closed = false;
+  pthread_t m_stopped = 0;
+};
+
+// An entry that asks the log if the calling thread holds a log lock.
+// submit_entry() reads the text of the entry with m_queue_mutex held.
+class ProbeEntry : public Entry {
+public:
+  ProbeEntry(Log& log) : Entry(1, 1), m_log(log) {}
+
+  std::string_view strv() const override {
+    if (!m_probed) {
+      m_probed = true;
+      m_inside = m_log.is_inside_log_lock();
+    }
+    return "probe";
+  }
+  std::size_t size() const override {
+    return strv().size();
+  }
+
+  bool probed() const { return m_probed; }
+  bool inside() const { return m_inside; }
+
+private:
+  Log& m_log;
+  mutable bool m_probed = false;
+  mutable bool m_inside = false;
+};
+
+#ifdef __linux__
+// Wait until the thread tid sleeps in the kernel. Return false if the
+// thread ends or does not sleep in 60 seconds.
+static bool wait_until_sleeping(pid_t tid)
+{
+  const auto path = fmt::format("/proc/self/task/{}/stat", tid);
+  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (std::chrono::steady_clock::now() < end) {
+    std::ifstream f(path);
+    std::string stat;
+    if (!std::getline(f, stat)) {
+      // the thread ended
+      return false;
+    }
+    // The state is the first field after the name: "tid (name) S ..."
+    auto pos = stat.rfind(')');
+    if (pos != std::string::npos && pos + 2 < stat.size() &&
+        stat[pos + 2] == 'S') {
+      return true;
+    }
+    usleep(1000);
+  }
+  return false;
+}
+
+// A thread that waits for space in the queue of submit_entry() must be
+// inside the log lock when it adds its entry, also when a different
+// thread took the lock during the wait.
+TEST(Log, InsideLogLockAfterSubmitWait)
+{
+  SubsystemMap subs;
+  subs.set_log_level(1, 20);
+  subs.set_gather_level(1, 10);
+  GatedLog log(&subs);
+  log.start();
+
+  // Stop the log thread in its flush of a first entry.
+  log.close();
+  log.submit_entry(MutableEntry(1, 1));
+  log.wait_for_stopped();
+
+  // Fill the queue. Then the next submit_entry() must wait.
+  log.set_max_new(0);
+  log.submit_entry(MutableEntry(1, 1));
+
+  std::atomic<pid_t> waiter_tid = 0;
+  bool probed = false;
+  bool inside = false;
+  std::thread waiter([&] {
+    ProbeEntry e(log);
+    waiter_tid = ceph_gettid();
+    log.submit_entry(std::move(e));
+    probed = e.probed();
+    inside = e.inside();
+  });
+
+  // The waiter can only sleep in the wait of submit_entry(): no other
+  // thread holds m_queue_mutex.
+  pid_t tid;
+  while ((tid = waiter_tid.load()) == 0) {
+    usleep(1000);
+  }
+  const bool sleeping = wait_until_sleeping(tid);
+  EXPECT_TRUE(sleeping) << "the waiter did not wait in submit_entry()";
+
+  // The log thread takes m_queue_mutex, empties the queue and wakes the
+  // waiter.
+  log.open();
+  waiter.join();
+
+  EXPECT_TRUE(probed);
+  EXPECT_TRUE(inside);
+
+  log.flush();
+  log.stop();
+}
+#endif // __linux__
 
 TEST(Log, Simple)
 {
