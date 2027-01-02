@@ -476,8 +476,13 @@ file system.
 
     ceph mds rmfailed <role> [--yes-i-really-mean-it]
 
-This removes a rank from the failed set. The command is refused unless
-``--yes-i-really-mean-it`` is passed.
+This removes a rank from the ``failed`` set but leaves it in the ``in`` set.
+The command is refused unless ``--yes-i-really-mean-it`` is passed.
+
+A standby can no longer take over the rank automatically. The file system
+remains :ref:`degraded <cephfs-fs-degraded>` until an administrator
+restores the MDS map. Until then, the Monitors do not add or remove MDS
+ranks to match the file system's ``max_mds`` setting.
 
 ::
 
