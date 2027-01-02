@@ -40,6 +40,7 @@
 #include "services/svc_zone.h"
 #include "common/Throttle.h"
 #include "common/ceph_mutex.h"
+#include "common/lru_map.h"
 #include "rgw_cache.h"
 #include "rgw_sal_fwd.h"
 #include "rgw_pubsub.h"
@@ -412,14 +413,10 @@ class RGWRados
 
   ceph::mutex bucket_id_lock{ceph::make_mutex("rados_bucket_id")};
 
-  // write-path FIFO bilog cache
-  // shared_ptr<RGWBILogFIFO> is reused across all operations for the same
-  // (bucket_id, gen) so that LazyFIFO::lazy_init()/FIFO::create() runs at
-  // most once per shard per generation.
-  mutable ceph::shared_mutex fifo_bilog_cache_lock_ =
-      ceph::make_shared_mutex("RGWRados::fifo_bilog_cache");
-  std::map<std::pair<std::string, uint64_t>,
-           std::shared_ptr<RGWBILogFIFO>> fifo_bilog_cache_;
+  // open FIFO bilogs by (bucket_id, gen), so that writes don't have to
+  // reopen them
+  std::optional<lru_map<std::pair<std::string, uint64_t>,
+                        std::shared_ptr<RGWBILogFIFO>>> fifo_bilog_cache_;
 
   uint32_t bucket_index_max_shards{0};
 

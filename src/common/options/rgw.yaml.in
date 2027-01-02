@@ -4253,6 +4253,24 @@ options:
   enum_values:
   - inindex
   - fifo
+- name: rgw_bilog_fifo_cache_size
+  type: uint
+  level: advanced
+  desc: Max number of FIFO bilogs to keep open
+  long_desc: In a multisite setup, RGW keeps the most recently used FIFO bilogs open
+    so that writes do not have to reopen them. There is one FIFO bilog per bucket and
+    log generation. Each one uses about 3 KB of memory with one shard in use, and more
+    as other shards are written to. Consider raising this on an RGW that keeps writing
+    to more buckets than this.
+  default: 10000
+  min: 1
+  max: 2147483647
+  services:
+  - rgw
+  flags:
+  - startup
+  see_also:
+  - rgw_default_bucket_bilog_type
 - name: rgw_d3n_l1_local_datacache_enabled
   type: bool
   level: advanced

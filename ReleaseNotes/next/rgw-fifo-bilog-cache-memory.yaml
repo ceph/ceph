@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Fixed RGW memory growth in multisite when writing to many buckets. The new
+          `rgw_bilog_fifo_cache_size` option limits how many FIFO bucket index logs
+          each RGW keeps open. See
+          [issue 85728](https://tracker.ceph.com/issues/85728).
