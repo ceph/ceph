@@ -6633,6 +6633,14 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       }
     }
 
+    // The OSD can run the operations of a request again. Remove the
+    // output of an earlier run, so that the client gets it one time.
+    // An operation with a finisher can hold its output already, for
+    // example the data of an async read: keep it.
+    if (&ops == ctx->ops && !op_finisher) {
+      osd_op.outdata.clear();
+    }
+
     // TODO: check endianness (ceph_le32 vs uint32_t, etc.)
     // The fields in ceph_osd_op are little-endian (according to the definition in rados.h),
     // but the code in this function seems to treat them as native-endian.  What should the

@@ -709,6 +709,43 @@ TEST_P(LibRadosIoECPP, ReadOpPP) {
   }
 }
 
+// The primary of an EC pool reads the data of a read asynchronously. When
+// the read completes, the primary runs all ops of the request again. The
+// reply must hold the output of each op one time.
+TEST_P(LibRadosIoECPP, ReadOpRunAgainPP) {
+  char buf[128];
+  memset(buf, 0xcc, sizeof(buf));
+  bufferlist bl;
+  bl.append(buf, sizeof(buf));
+  ASSERT_EQ(0, ioctx.write("foo", bl, sizeof(buf), 0));
+
+  // A stat alone has no asynchronous read: the primary runs it one time.
+  bufferlist stat_bl;
+  {
+    ObjectReadOperation op;
+    op.stat(nullptr, nullptr, nullptr);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, &stat_bl));
+  }
+
+  // No BALANCE_READS flag: the request goes to the primary.
+  bufferlist op_bl;
+  uint64_t size = 0;
+  int stat_rval = 1000;
+  ObjectReadOperation op;
+  op.read(0, sizeof(buf), nullptr, nullptr);
+  op.stat(&size, nullptr, &stat_rval);
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, &op_bl));
+  ASSERT_EQ(0, stat_rval);
+  ASSERT_EQ(sizeof(buf), size);
+
+  // The reply holds the data, then the output of the stat one time.
+  bufferlist expected;
+  expected.append(bl);
+  expected.append(stat_bl);
+  ASSERT_EQ(expected.length(), op_bl.length());
+  ASSERT_TRUE(expected.contents_equal(op_bl));
+}
+
 TEST_P(LibRadosIoECPP, SparseReadOpPP) {
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
