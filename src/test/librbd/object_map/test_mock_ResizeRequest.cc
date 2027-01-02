@@ -150,5 +150,32 @@ TEST_F(TestMockObjectMapResizeRequest, UpdateOnDiskError) {
   expect_unlock_exclusive_lock(*ictx);
 }
 
+TEST_F(TestMockObjectMapResizeRequest, ResizeZeroDefault) {
+  ceph::BitVector<2> object_map;
+
+  ResizeRequest::resize(&object_map, 10, OBJECT_NONEXISTENT);
+  ASSERT_EQ(10u, object_map.size());
+  for (uint64_t i = 0; i < object_map.size(); ++i) {
+    ASSERT_EQ(OBJECT_NONEXISTENT, object_map[i]);
+  }
+
+  for (uint64_t i = 0; i < object_map.size(); ++i) {
+    object_map[i] = OBJECT_EXISTS;
+  }
+
+  // Shrink to a non-byte-aligned size, then grow with OBJECT_NONEXISTENT
+  // (0): both the remaining bits in the last byte and newly appended bytes
+  // must be OBJECT_NONEXISTENT.
+  ResizeRequest::resize(&object_map, 5, OBJECT_EXISTS);
+  ResizeRequest::resize(&object_map, 12, OBJECT_NONEXISTENT);
+  ASSERT_EQ(12u, object_map.size());
+  for (uint64_t i = 0; i < 5; ++i) {
+    ASSERT_EQ(OBJECT_EXISTS, object_map[i]);
+  }
+  for (uint64_t i = 5; i < 12; ++i) {
+    ASSERT_EQ(OBJECT_NONEXISTENT, object_map[i]);
+  }
+}
+
 } // namespace object_map
 } // namespace librbd
