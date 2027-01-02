@@ -31,6 +31,8 @@
 #include "rgw_zone.h"
 #include "rgw_sync.h"
 #include "rgw_bucket.h"
+#include "rgw_datalog.h"
+#include "rgw_perf_counters.h"
 
 #include "services/svc_zone.h"
 #include "services/svc_bilog_rados.h"
@@ -509,6 +511,7 @@ class RGWFIFOBILogRemoveShardsCR : public RGWSimpleCoroutine {
 
 struct StatusShards {
   uint64_t generation = 0;
+  BucketSyncState state = BucketSyncState::Init; //< not reported by old peers
   std::vector<rgw_bucket_shard_sync_info> shards;
 };
 
@@ -687,6 +690,7 @@ class BucketTrimInstanceCR : public RGWCoroutine {
   int child_ret = 0;
   const DoutPrefixProvider *dpp;
   std::vector<StatusShards> peer_status; //< sync status for each peer
+  std::shared_ptr<RGWGenericAsyncCR::Action> heal;
 
   /// The log generation to trim
   rgw::bucket_log_layout_generation totrim;
@@ -847,6 +851,7 @@ inline int parse_decode_json<StatusShards>(
     bilog_status_v2 v;
     decode_json_obj(v, &p);
     s.generation = v.sync_status.incremental_gen;
+    s.state = v.sync_status.state;
     s.shards = std::move(v.inc_status);
   } catch (JSONDecoder::err& e) {
     try {
@@ -970,6 +975,115 @@ class TrimFIFOGenerationCR : public RGWCoroutine {
       return set_cr_done();
     }
     return 0;
+  }
+};
+
+/// per bilog shard, the oldest marker of the peers that may be stuck on it
+using PeerMarkers = std::vector<std::optional<std::string>>;
+
+namespace {
+std::optional<ceph::real_time> heal_stuck_before(std::chrono::seconds heal_age)
+{
+  const auto now = ceph::real_clock::now();
+  // don't wrap around the epoch
+  if (heal_age.count() <= 0 ||
+      heal_age >= std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch())) {
+    return std::nullopt;
+  }
+  return now - heal_age;
+}
+
+/// for each shard, the oldest marker of the peers whose last synced entry on it is older than stuck_before
+PeerMarkers take_idle_inc_markers(uint64_t gen, const std::vector<StatusShards>& peer_status, size_t num_shards,
+                                  ceph::real_time stuck_before)
+{
+  PeerMarkers markers(num_shards);
+  for (const auto& peer : peer_status) {
+    if (peer.generation != gen || peer.state != BucketSyncState::Incremental || peer.shards.size() != num_shards) {
+      continue;
+    }
+    for (size_t i = 0; i < num_shards; ++i) {
+      const auto& inc_marker = peer.shards[i].inc_marker;
+      if (inc_marker.timestamp > stuck_before) {
+        continue;
+      }
+      // drop the "<shard>#" prefix so it compares with the bilog's own markers
+      auto m = BucketIndexShardsManager::get_shard_marker(inc_marker.position);
+      if (!markers[i] || m < *markers[i]) {
+        markers[i] = std::move(m);
+      }
+    }
+  }
+  return markers;
+}
+}
+
+/// adds a datalog entry for each shard where the oldest entry a peer hasn't synced is older than stuck_before
+struct HealBILogShards : RGWGenericAsyncCR::Action {
+  const DoutPrefixProvider* const dpp;
+  rgw::sal::RadosStore* const store;
+  const RGWBucketInfo bucket_info;
+  const rgw::bucket_log_layout_generation log;
+  const ceph::real_time stuck_before;
+  const PeerMarkers peer_markers;
+
+  HealBILogShards(const DoutPrefixProvider* dpp, rgw::sal::RadosStore* store, const RGWBucketInfo& bucket_info,
+                  const rgw::bucket_log_layout_generation& log, ceph::real_time stuck_before,
+                  PeerMarkers peer_markers)
+    : dpp(dpp), store(store), bucket_info(bucket_info), log(log), stuck_before(stuck_before),
+      peer_markers(std::move(peer_markers))
+  {}
+
+  int operate() override {
+    std::map<int, std::string> markers; //< newest entry of each shard
+    int r = store->svc()->bilog_rados->get_log_status(dpp, bucket_info, log, -1, &markers, null_yield);
+    if (r < 0) {
+      ldpp_dout(dpp, 4) << "failed to get bilog status of bucket=" << bucket_info.bucket.get_key() << ": "
+          << cpp_strerror(r) << dendl;
+      return r;
+    }
+    // unsharded indexes log their datalog entries for shard -1
+    const bool unsharded = log.layout.type == rgw::BucketLogType::InIndex && log.layout.in_index.layout.num_shards == 0;
+    int ret = 0;
+    for (const auto& [shard_id, marker] : markers) {
+      if (shard_id < 0 || std::cmp_greater_equal(shard_id, peer_markers.size())) {
+        continue;
+      }
+      const auto& peer_marker = peer_markers[shard_id];
+      if (!peer_marker || *peer_marker >= marker) {
+        continue;
+      }
+      // the oldest entry the peer hasn't synced
+      std::string after = *peer_marker;
+      std::list<rgw_bi_log_entry> entries;
+      r = store->svc()->bilog_rados->log_list(dpp, null_yield, bucket_info, log, shard_id, after, 1, entries, nullptr);
+      if (r < 0) {
+        ldpp_dout(dpp, 4) << "failed to list bilog of bucket=" << bucket_info.bucket.get_key() << " shard=" << shard_id
+            << ": " << cpp_strerror(r) << dendl;
+        ret = r;
+        continue;
+      }
+      if (entries.empty() || entries.front().timestamp > stuck_before) {
+        continue;
+      }
+      r = store->svc()->datalog_rados->add_entry(dpp, bucket_info, log, unsharded ? -1 : shard_id, null_yield);
+      if (r < 0) {
+        ldpp_dout(dpp, 4) << "failed to add datalog entry for bucket=" << bucket_info.bucket.get_key()
+            << " shard=" << shard_id << ": " << cpp_strerror(r) << dendl;
+        ret = r;
+        continue;
+      }
+      if (perfcounter) {
+        perfcounter->inc(l_rgw_bilog_trim_heal);
+      }
+      const auto& stuck = entries.front();
+      ldpp_dout(dpp, 1) << "auto-trim added a datalog entry for bucket=" << bucket_info.bucket.get_key()
+          << " gen=" << log.gen << " shard=" << shard_id << ": a peer is stuck at marker=" << *peer_marker
+          << " (newest=" << marker << "), oldest unsynced entry: id=" << stuck.id << " op=" << stuck.op
+          << " object=" << stuck.object << " instance=" << stuck.instance << " timestamp=" << stuck.timestamp
+          << " tag=" << stuck.tag << " flags=" << stuck.bilog_flags << dendl;
+    }
+    return ret;
   }
 };
 
@@ -1205,6 +1319,20 @@ int BucketTrimInstanceCR::operate(const DoutPrefixProvider *dpp)
       }
       if (retcode < 0) {
 	return set_cr_error(retcode);
+      }
+
+      if (auto stuck_before = heal_stuck_before(
+              cct->_conf.get_val<std::chrono::seconds>("rgw_sync_log_trim_heal_age"));
+          stuck_before) {
+        if (auto markers = take_idle_inc_markers(totrim.gen, peer_status, rgw::num_shards(totrim), *stuck_before);
+            std::ranges::any_of(markers, [] (const auto& m) { return m.has_value(); })) {
+          heal = std::make_shared<HealBILogShards>(dpp, store, *pbucket_info, totrim, *stuck_before,
+                                                   std::move(markers));
+        }
+      }
+      if (heal) {
+        set_status("adding datalog entries for shards that peers are stuck on");
+        yield call(new RGWGenericAsyncCR(cct, store->svc()->async_processor, heal));
       }
     }
 
