@@ -23,6 +23,36 @@ from cephadmlib.net_utils import get_fqdn, get_ipv4_address, get_ipv6_address
 
 logger = logging.getLogger()
 
+# Lenovo/IBM style DMI product_name values look like 'NAME - [MTM]-'.
+_DMI_PRODUCT_MTM_RE = re.compile(r'^(.*?)\s*-\s*\[([^\]]+)\]\s*-?\s*$')
+
+
+def _dmi_product_display(product: str) -> str:
+    product = (product or '').strip()
+    if not product:
+        return ''
+    match = _DMI_PRODUCT_MTM_RE.match(product)
+    if not match:
+        return product
+    name = match.group(1).strip().rstrip(':').strip()
+    mtm = match.group(2).strip()
+    return '{} {}'.format(name, mtm)
+
+
+def format_dmi_host_model(family: str, product: str) -> str:
+    """Build a host model string from DMI product_family and product_name."""
+    family = (family or '').strip()
+    product_display = _dmi_product_display(product)
+    if family == 'Unknown':
+        return product_display or family
+    if not product_display:
+        return family
+    family_prefix = family.rstrip(':').strip()
+    if family_prefix and product_display.upper().startswith(family_prefix.upper()):
+        return product_display
+    return '{} ({})'.format(family, product_display)
+
+
 # CPU feature flags (as reported in /proc/cpuinfo) that each x86-64
 # microarchitecture level adds on top of the previous one. Note that
 # /proc/cpuinfo reports the LZCNT instruction as 'abm'.
@@ -681,10 +711,7 @@ class HostFacts:
         """Determine server model information from DMI data in sysfs"""
         family = read_file(HostFacts._dmi_path_list, 'product_family')
         product = read_file(HostFacts._dmi_path_list, 'product_name')
-        if family == 'Unknown' and product:
-            return '{}'.format(product)
-
-        return '{} ({})'.format(family, product)
+        return format_dmi_host_model(family, product)
 
     @property
     def bios_version(self):
