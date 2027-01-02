@@ -5,6 +5,7 @@
 #include "common/ceph_json.h"
 #include "common/Formatter.h"
 #include "common/dout.h"
+#include "common/escape.h"
 #include "common/ceph_context.h"
 #include <arrow/type_fwd.h>
 #include <fmt/format.h>
@@ -223,7 +224,8 @@ namespace rgw::s3vector {
       uri = fmt::format("{}/{}", local_path, qualified_name(ns, vector_bucket_name));
       builder = lancedb_connect(uri.c_str());
       if (!builder) {
-        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create connection builder for: " << uri << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create connection builder for: "
+            << json_stream_escaper(uri) << dendl;
         result = -EIO;
         return nullptr;
       }
@@ -237,7 +239,8 @@ namespace rgw::s3vector {
       uri = make_rgw_uri(ns, vector_bucket_name);
       builder = lancedb_connect(uri.c_str());
       if (!builder) {
-        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create connection builder for: " << uri << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create connection builder for: "
+            << json_stream_escaper(uri) << dendl;
         result = -EIO;
         return nullptr;
       }
@@ -252,7 +255,8 @@ namespace rgw::s3vector {
         create_rgw_session(dpp, driver, use_vector_bucket ? ns.name() : ns.tenant,
                            use_vector_bucket, &opts) : lancedb_session_new(&opts);
     if (!session) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create session for: " << uri << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create session for: "
+          << json_stream_escaper(uri) << dendl;
       lancedb_connect_builder_free(builder);
       result = -EIO;
       return nullptr;
@@ -274,7 +278,7 @@ namespace rgw::s3vector {
     char* error_message = nullptr;
     const auto rc = lancedb_connect_builder_execute(builder, &conn, &error_message);
     if (rc != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to connect to: " << uri
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to connect to: " << json_stream_escaper(uri)
         << " error: " << (error_message ? error_message : "unknown") << dendl;
       lancedb_free_string(error_message);
       result = lancedb_error_to_errno(rc);
@@ -311,7 +315,8 @@ namespace rgw::s3vector {
 
     LanceDBConnectBuilder* builder = lancedb_connect(uri.c_str());
     if (!builder) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create connection builder for: " << uri << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create connection builder for: "
+          << json_stream_escaper(uri) << dendl;
       return LanceDBSessionConnHandle{
         .conn = connect(dpp, driver, ns, vector_bucket_name, backend_config, result)
       };
@@ -323,7 +328,8 @@ namespace rgw::s3vector {
     char* error_message = nullptr;
     const auto rc = lancedb_connect_builder_execute(builder, &conn, &error_message);
     if (rc != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to connect using session to: " << uri
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to connect using session to: "
+          << json_stream_escaper(uri)
         << " error: " << (error_message ? error_message : "unknown")
         << " falling back to connect without session" << dendl;
       lancedb_free_string(error_message);
@@ -350,7 +356,9 @@ namespace rgw::s3vector {
     LanceDBTable* table = nullptr;
     char* error_message = nullptr;
     if (const LanceDBError err = lancedb_connection_open_table(conn, index_name.c_str(), &table, &error_message); err != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to open index: " << index_name << " in: " << vector_bucket_name
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to open index: "
+          << json_stream_escaper(index_name) << " in: "
+          << json_stream_escaper(vector_bucket_name)
         << ", error: " << (error_message ? error_message : "unknown") << dendl;
       lancedb_free_string(error_message);
       lancedb_connection_free(conn);
@@ -372,7 +380,9 @@ namespace rgw::s3vector {
     LanceDBTable* table = nullptr;
     char* error_message = nullptr;
     if (const LanceDBError err = lancedb_connection_open_table(conn_handle.conn, index_name.c_str(), &table, &error_message); err != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to open index: " << index_name << " in: " << vector_bucket_name
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to open index: "
+          << json_stream_escaper(index_name) << " in: "
+          << json_stream_escaper(vector_bucket_name)
         << ", error: " << (error_message ? error_message : "unknown") << dendl;
       lancedb_free_string(error_message);
       lancedb_connection_free(conn_handle.conn);
@@ -541,7 +551,8 @@ namespace rgw::s3vector {
       verify_name(index_name);
       verify_name(vector_bucket_name);
     } catch (const JSONDecoder::err& e) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector invalid index name: " << e.what() << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector invalid index name: "
+          << json_stream_escaper(e.what()) << dendl;
       return -EINVAL;
     }
     return 0;
@@ -672,7 +683,8 @@ namespace rgw::s3vector {
       try {
         JSONDecoder::decode_json("keys", non_filterable_metadata_keys, &parser);
       } catch (const JSONDecoder::err& e) {
-        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to decode nonfilterable metadata JSON: " << e.what() << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to decode nonfilterable metadata JSON: "
+            << json_stream_escaper(e.what()) << dendl;
         lancedb_free_metadata(keys_out, values_out, count);
         return -EINVAL;
       }
@@ -856,11 +868,14 @@ namespace rgw::s3vector {
   int get_vector_dimension(const std::string& index_name, const std::shared_ptr<arrow::Schema>& schema, DoutPrefixProvider* dpp, unsigned int& dimension) {
     auto data_f = schema->GetFieldByName(data_field_str);
     if (!data_f) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector schema missing " << data_field_str << " field for index: " << index_name << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector schema missing " << data_field_str
+          << " field for index: " << json_stream_escaper(index_name) << dendl;
       return -EINVAL;
     }
     if (data_f->type()->id() != arrow::Type::FIXED_SIZE_LIST) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector " << data_field_str << " field is not a FixedSizeList for index: " << index_name << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector " << data_field_str
+          << " field is not a FixedSizeList for index: " << json_stream_escaper(index_name)
+          << dendl;
       return -EINVAL;
     }
     dimension = std::static_pointer_cast<arrow::FixedSizeListType>(data_f->type())->list_size();
@@ -874,14 +889,16 @@ namespace rgw::s3vector {
           table,
           reinterpret_cast<FFI_ArrowSchema**>(&c_schema_ptr),
           &error_message); result != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to get schema for index: " << index_name
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to get schema for index: "
+          << json_stream_escaper(index_name)
                         << ". error: " << error_message << dendl;
       lancedb_free_string(error_message);
       return lancedb_error_to_errno(result);
     }
     auto imported = arrow::ImportSchema(c_schema_ptr);
     if (!imported.ok()) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to import schema for index: " << index_name
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to import schema for index: "
+          << json_stream_escaper(index_name)
                         << ". error: " << imported.status().ToString() << dendl;
       lancedb_free_arrow_schema(reinterpret_cast<FFI_ArrowSchema*>(c_schema_ptr));
       return -EINVAL;
@@ -1006,7 +1023,9 @@ namespace rgw::s3vector {
     if (const LanceDBError result = lancedb_table_create(conn, configuration.index_name.c_str(),
           reinterpret_cast<FFI_ArrowSchema*>(&c_schema),
           nullptr, &table, &error_message); result != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector creating index: " << configuration.index_name << ", lancedb error code: " << result << ", error: " << error_message << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector creating index: "
+          << json_stream_escaper(configuration.index_name) << ", lancedb error code: " << result
+          << ", error: " << error_message << dendl;
       if (result == LANCEDB_SCHEMA || result == LANCEDB_INVALID_INPUT || result == LANCEDB_ARROW || result == LANCEDB_LANCE) {
         errors.push_back({"metadataConfiguration.filterableMetadataKeys", error_message});
         lancedb_free_string(error_message);
@@ -1025,7 +1044,9 @@ namespace rgw::s3vector {
     };
     if (const LanceDBError result = lancedb_table_create_scalar_index(
           table, key_columns, num_key_columns, LANCEDB_INDEX_BTREE, &scalar_config, &error_message); result != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector creating scalar index: " << configuration.index_name << "on 'key' columns, error: " << error_message << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector creating scalar index: "
+          << json_stream_escaper(configuration.index_name) << "on 'key' columns, error: "
+          << error_message << dendl;
       lancedb_table_free(table);
       lancedb_free_string(error_message);
       lancedb_connection_free(conn);
@@ -1114,7 +1135,9 @@ namespace rgw::s3vector {
     if (const LanceDBError result = lancedb_connection_drop_table(conn,
           configuration.index_name.c_str(), nullptr, &error_message);
         result != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to delete index: " << configuration.index_name << ". error: " << error_message  << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to delete index: "
+          << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+          << dendl;
       lancedb_free_string(error_message);
       lancedb_connection_free(conn);
       return lancedb_error_to_errno(result);
@@ -1175,8 +1198,9 @@ namespace rgw::s3vector {
     LanceDBTable* table = nullptr;
     char* open_error_message = nullptr;
     if (const LanceDBError err = lancedb_connection_open_table(conn, configuration.index_name.c_str(), &table, &open_error_message); err != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to open index: " << configuration.index_name
-        << " in: " << configuration.vector_bucket_name
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to open index: "
+          << json_stream_escaper(configuration.index_name)
+        << " in: " << json_stream_escaper(configuration.vector_bucket_name)
         << ", error: " << (open_error_message ? open_error_message : "unknown") << dendl;
       lancedb_free_string(open_error_message);
       lancedb_connection_free(conn);
@@ -1281,7 +1305,7 @@ namespace rgw::s3vector {
       // a genuine backend failure (IO, corruption, runtime, ...). Do not mask it
       // behind fabricated stats — surface it so GetIndexStats fails cleanly.
       ldpp_dout(dpp, 1) << "ERROR: failed to get index stats for "
-          << configuration.index_name << ": "
+          << json_stream_escaper(configuration.index_name) << ": "
           << (error_message ? error_message : "unknown") << dendl;
       if (error_message) {
         lancedb_free_string(error_message);
@@ -1391,7 +1415,9 @@ namespace rgw::s3vector {
     size_t name_count;
     char* error_message;
     if (const LanceDBError result = lancedb_table_names_builder_execute(builder, &table_names, &name_count, &error_message); result != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector listing indexes of: " << configuration.vector_bucket_name << ", error: " << error_message << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector listing indexes of: "
+          << json_stream_escaper(configuration.vector_bucket_name) << ", error: "
+          << error_message << dendl;
       lancedb_free_string(error_message);
       lancedb_connection_free(conn);
       return lancedb_error_to_errno(result);
@@ -1416,8 +1442,11 @@ namespace rgw::s3vector {
         creation_time = get_table_creation_time(table, dpp);
         lancedb_table_free(table);
       } else {
-        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to open index: " << name << " in: " << configuration.vector_bucket_name
-          << " while listing, error: " << (open_error_message ? open_error_message : "unknown") << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to open index: "
+            << json_stream_escaper(name) << " in: "
+            << json_stream_escaper(configuration.vector_bucket_name)
+          << " while listing, error: " << (open_error_message ? open_error_message : "unknown")
+            << dendl;
         lancedb_free_string(open_error_message);
       }
       reply.indexes.emplace_back(
@@ -1492,7 +1521,8 @@ namespace rgw::s3vector {
         ldpp_dout(dpp, 5) << "WARNING: the backend of s3vector bucket: " << bucket_name <<
           " does not exist. error: " << error_message << dendl;
       } else {
-        ldpp_dout(dpp, 1) << "ERROR: failed to list indexes of s3vector bucket: " << bucket_name << ". error: " << error_message << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: failed to list indexes of s3vector bucket: "
+            << json_stream_escaper(bucket_name) << ". error: " << error_message << dendl;
       }
       lancedb_free_string(error_message);
       lancedb_connection_free(conn);
@@ -1500,7 +1530,8 @@ namespace rgw::s3vector {
       return;
     }
     if (name_count > 0 && !ctx->delete_indexes) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector bucket: " << bucket_name << " cannot be deleted, it still has " <<
+      ldpp_dout(dpp, 1) << "ERROR: s3vector bucket: " << json_stream_escaper(bucket_name)
+          << " cannot be deleted, it still has " <<
         name_count << " indexes" << dendl;
       lancedb_free_table_names(table_names, name_count);
       lancedb_connection_free(conn);
@@ -1513,8 +1544,9 @@ namespace rgw::s3vector {
         ldpp_dout(dpp, 10) << "INFO: s3vector index: " << table_names[i] << " does not exist" << dendl;
         lancedb_free_string(error_message);
       } else if (err != LANCEDB_SUCCESS) {
-        ldpp_dout(dpp, 1) << "ERROR: failed to delete index: " << table_names[i] << " of s3vector bucket: " <<
-          bucket_name << ". error: " << error_message << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: failed to delete index: "
+            << json_stream_escaper(table_names[i]) << " of s3vector bucket: " <<
+          json_stream_escaper(bucket_name) << ". error: " << error_message << dendl;
         lancedb_free_string(error_message);
         lancedb_free_table_names(table_names, name_count);
         lancedb_connection_free(conn);
@@ -1619,7 +1651,8 @@ namespace rgw::s3vector {
     size_t name_count;
     char* error_message;
     if (const LanceDBError result = lancedb_connection_table_names(conn, &table_names, &name_count, &error_message); result != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to verify connectivity for: " << bucket_name << ", error: " << error_message << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to verify connectivity for: "
+          << json_stream_escaper(bucket_name) << ", error: " << error_message << dendl;
       lancedb_free_string(error_message);
       lancedb_connection_free(conn);
       ctx->result = lancedb_error_to_errno(result);
@@ -1811,7 +1844,9 @@ namespace rgw::s3vector {
     }
     if (!errors.empty()) {
       for (const auto& error : errors) {
-        ldpp_dout(dpp, 1) << "ERROR: s3vector invalid vector. " << error.path << ": " << error.message << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: s3vector invalid vector. "
+            << json_stream_escaper(error.path) << ": " << json_stream_escaper(error.message)
+            << dendl;
       }
       lancedb_table_free(table);
       lancedb_connection_free(conn);
@@ -1870,7 +1905,8 @@ namespace rgw::s3vector {
       const bool has_metadata = !metadata.IsNull(vi);
       JSONParser parser;
       if (has_metadata && !parser.parse(vector_metadata.data(), vector_metadata.size())) {
-        ldpp_dout(dpp, 1) << "ERROR: s3vector invalid metadata JSON for key: " << vector_key << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: s3vector invalid metadata JSON for key: "
+            << json_stream_escaper(vector_key) << dendl;
         errors.push_back({fmt::format("vectors[{}].metadata", vi), "invalid JSON"});
         break;
       }
@@ -1924,7 +1960,9 @@ namespace rgw::s3vector {
             }
           } catch (const JSONDecoder::err& e) {
             ldpp_dout(dpp, 1) << "ERROR: s3vector failed to decode metadata field '"
-              << fb.name << "' for key: " << vector_key << ". error: " << e.what() << dendl;
+              << json_stream_escaper(fb.name) << "' for key: "
+                << json_stream_escaper(vector_key) << ". error: "
+                << json_stream_escaper(e.what()) << dendl;
             errors.push_back({fmt::format("vectors[{}].metadata.{}", vi, fb.name), "invalid type"});
             break;
           }
@@ -1940,8 +1978,10 @@ namespace rgw::s3vector {
                 static_cast<arrow::DoubleBuilder*>(fb.builder.get())->Append(val).ok();
               } catch (const JSONDecoder::err& err) {
                 ldpp_dout(dpp, 1) << "ERROR: s3vector filterable metadata field '"
-                  << fb.name << "' for key: " << vector_key << " expected number but got:"  << value_str
-                  << ". error: " << err.what() << dendl;
+                  << json_stream_escaper(fb.name) << "' for key: "
+                    << json_stream_escaper(vector_key) << " expected number but got:"
+                    << json_stream_escaper(value_str)
+                  << ". error: " << json_stream_escaper(err.what()) << dendl;
                 errors.push_back({fmt::format("vectors[{}].metadata.{}", vi, fb.name), err.what()});
               }
               break;
@@ -1952,7 +1992,9 @@ namespace rgw::s3vector {
                 static_cast<arrow::BooleanBuilder*>(fb.builder.get())->Append(false).ok();
               } else {
                 ldpp_dout(dpp, 1) << "ERROR: s3vector filterable metadata field '"
-                  << fb.name << "' for key: " << vector_key << " expected boolean but got: " << value_str << dendl;
+                  << json_stream_escaper(fb.name) << "' for key: "
+                    << json_stream_escaper(vector_key) << " expected boolean but got: "
+                    << json_stream_escaper(value_str) << dendl;
                 errors.push_back({fmt::format("vectors[{}].metadata.{}", vi, fb.name), "expected boolean"});
               }
               break;
@@ -1976,8 +2018,10 @@ namespace rgw::s3vector {
                   value_builder->Append(val).ok();
                 } catch (const JSONDecoder::err& err) {
                   ldpp_dout(dpp, 1) << "ERROR: s3vector filterable metadata field '"
-                    << fb.name << "' for key: " << vector_key << " expected number in list but got: " << v
-                    << ". error: " << err.what() << dendl;
+                    << json_stream_escaper(fb.name) << "' for key: "
+                      << json_stream_escaper(vector_key) << " expected number in list but got: "
+                      << json_stream_escaper(v)
+                    << ". error: " << json_stream_escaper(err.what()) << dendl;
                   errors.push_back({fmt::format("vectors[{}].metadata.{}", vi, fb.name), err.what()});
                   break;
                 }
@@ -1995,7 +2039,10 @@ namespace rgw::s3vector {
                   value_builder->Append(false).ok();
                 } else {
                   ldpp_dout(dpp, 1) << "ERROR: s3vector filterable metadata field '"
-                    << fb.name << "' for key: " << vector_key << " expected boolean in list but got: " << v << dendl;
+                    << json_stream_escaper(fb.name) << "' for key: "
+                      << json_stream_escaper(vector_key)
+                      << " expected boolean in list but got: "
+                      << json_stream_escaper(v) << dendl;
                   errors.push_back({fmt::format("vectors[{}].metadata.{}", vi, fb.name), "expected boolean"});
                   break;
                 }
@@ -2172,8 +2219,9 @@ namespace rgw::s3vector {
       const bool* matches = nullptr) {
     const auto schema = arrow::ImportSchema(c_schema_ptr);
     if (!schema.ok()) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to import schema from arrow C ABI for index: " <<
-        index_name << ". error: " << schema.status().ToString() << dendl;
+      ldpp_dout(dpp, 1)
+          << "ERROR: s3vector failed to import schema from arrow C ABI for index: " <<
+        json_stream_escaper(index_name) << ". error: " << schema.status().ToString() << dendl;
       lancedb_free_arrow_arrays(reinterpret_cast<FFI_ArrowArray**>(c_arrays_ptr), count);
       lancedb_free_arrow_schema(reinterpret_cast<FFI_ArrowSchema*>(c_schema_ptr));
       return -EINVAL;
@@ -2185,8 +2233,9 @@ namespace rgw::s3vector {
     for (size_t batch = 0; batch < count; ++batch) {
       const auto array = arrow::ImportRecordBatch(reinterpret_cast<struct ArrowArray*>(c_arrays_ptr[batch]), *schema);
       if (!array.ok()) {
-        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to import record batch from arrow arrays for index: " <<
-          index_name << ". error: " << array.status().ToString() << dendl;
+        ldpp_dout(dpp, 1)
+            << "ERROR: s3vector failed to import record batch from arrow arrays for index: " <<
+          json_stream_escaper(index_name) << ". error: " << array.status().ToString() << dendl;
         lancedb_free_arrow_arrays(reinterpret_cast<FFI_ArrowArray**>(c_arrays_ptr), count);
         lancedb_free_arrow_schema(reinterpret_cast<FFI_ArrowSchema*>(c_schema_ptr));
         return -EINVAL;
@@ -2270,7 +2319,9 @@ namespace rgw::s3vector {
           reinterpret_cast<FFI_ArrowSchema**>(&c_schema_ptr),
           &count_out,
           &error_message); result != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to convert query result to arrow arrays for index: " << index_name << ". error: " << error_message << dendl;
+      ldpp_dout(dpp, 1)
+          << "ERROR: s3vector failed to convert query result to arrow arrays for index: "
+          << json_stream_escaper(index_name) << ". error: " << error_message << dendl;
       lancedb_free_string(error_message);
       return lancedb_error_to_errno(result);
     }
@@ -2299,7 +2350,8 @@ namespace rgw::s3vector {
 
     LanceDBQuery* query = lancedb_query_new(table);
     if (!query) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create query for index: " << configuration.index_name << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create query for index: "
+          << json_stream_escaper(configuration.index_name) << dendl;
       lancedb_table_free(table);
       lancedb_connection_free(conn);
       return -EIO;
@@ -2309,7 +2361,9 @@ namespace rgw::s3vector {
     {
       const auto [columns, count] = get_select_columns(configuration.return_data, configuration.return_metadata);
       if (const LanceDBError result = lancedb_query_select(query, columns, count, &error_message) ; result != LANCEDB_SUCCESS) {
-        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to set select columns for query on index: " << configuration.index_name << ". error: " << error_message << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to set select columns for query on index: "
+            << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+            << dendl;
         lancedb_free_string(error_message);
         lancedb_query_free(query);
         lancedb_table_free(table);
@@ -2326,7 +2380,8 @@ namespace rgw::s3vector {
         for (size_t j = 0; j < i; ++j) {
           lancedb_expr_free(key_exprs[j]);
         }
-        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create literal expression for key: " << configuration.keys[i] << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create literal expression for key: "
+            << json_stream_escaper(configuration.keys[i]) << dendl;
         lancedb_query_free(query);
         lancedb_table_free(table);
         lancedb_connection_free(conn);
@@ -2340,7 +2395,9 @@ namespace rgw::s3vector {
         false,
         &error_message);
     if (!in_expr) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to build filter expression for index: " << configuration.index_name << ". error: " << error_message << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to build filter expression for index: "
+          << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+          << dendl;
       lancedb_free_string(error_message);
       lancedb_query_free(query);
       lancedb_table_free(table);
@@ -2348,7 +2405,10 @@ namespace rgw::s3vector {
       return -EINVAL;
     }
     if (const LanceDBError result = lancedb_query_df_filter(query, in_expr, &error_message); result != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to set filter expression for query on index: " << configuration.index_name << ". error: " << error_message << dendl;
+      ldpp_dout(dpp, 1)
+          << "ERROR: s3vector failed to set filter expression for query on index: "
+          << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+          << dendl;
       lancedb_free_string(error_message);
       lancedb_query_free(query);
       lancedb_table_free(table);
@@ -2358,7 +2418,8 @@ namespace rgw::s3vector {
 
     LanceDBQueryResult* query_result = lancedb_query_execute(query);
     if (!query_result) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to execute query on index: " << configuration.index_name << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to execute query on index: "
+          << json_stream_escaper(configuration.index_name) << dendl;
       lancedb_query_free(query);
       lancedb_table_free(table);
       lancedb_connection_free(conn);
@@ -2449,7 +2510,8 @@ namespace rgw::s3vector {
 
     LanceDBQuery* query = lancedb_query_new(table);
     if (!query) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create query for index: " << configuration.index_name << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create query for index: "
+          << json_stream_escaper(configuration.index_name) << dendl;
       lancedb_table_free(table);
       return -EIO;
     }
@@ -2458,7 +2520,9 @@ namespace rgw::s3vector {
     {
       const auto [columns, count] = get_select_columns(configuration.return_data, configuration.return_metadata);
       if (const LanceDBError result = lancedb_query_select(query, columns, count, &error_message) ; result != LANCEDB_SUCCESS) {
-        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to set select columns for query on index: " << configuration.index_name << ". error: " << error_message << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to set select columns for query on index: "
+            << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+            << dendl;
         lancedb_free_string(error_message);
         lancedb_query_free(query);
         lancedb_table_free(table);
@@ -2467,7 +2531,9 @@ namespace rgw::s3vector {
     }
 
     if (const LanceDBError result = lancedb_query_limit(query, configuration.max_results, &error_message) ; result != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to set query limit on index: " << configuration.index_name << ". error: " << error_message << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to set query limit on index: "
+          << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+          << dendl;
       lancedb_free_string(error_message);
       lancedb_query_free(query);
       lancedb_table_free(table);
@@ -2476,7 +2542,9 @@ namespace rgw::s3vector {
 
     if (configuration.offset > 0) {
       if (const LanceDBError result = lancedb_query_offset(query, configuration.offset, &error_message) ; result != LANCEDB_SUCCESS) {
-        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to set query offset on index: " << configuration.index_name << ". error: " << error_message << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to set query offset on index: "
+            << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+            << dendl;
         lancedb_free_string(error_message);
         lancedb_query_free(query);
         lancedb_table_free(table);
@@ -2486,7 +2554,8 @@ namespace rgw::s3vector {
 
     LanceDBQueryResult* query_result = lancedb_query_execute(query);
     if (!query_result) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to execute query on index: " << configuration.index_name << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to execute query on index: "
+          << json_stream_escaper(configuration.index_name) << dendl;
       lancedb_query_free(query);
       lancedb_table_free(table);
       return -EIO;
@@ -2554,7 +2623,8 @@ namespace rgw::s3vector {
         for (size_t j = 0; j < i; ++j) {
           lancedb_expr_free(key_exprs[j]);
         }
-        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create literal expression for key: " << configuration.keys[i] << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create literal expression for key: "
+            << json_stream_escaper(configuration.keys[i]) << dendl;
         lancedb_table_free(table);
         lancedb_connection_free(conn);
         return -EINVAL;
@@ -2568,7 +2638,9 @@ namespace rgw::s3vector {
         false,
         &error_message);
     if (!in_expr) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to build delete expression for index: " << configuration.index_name << ". error: " << error_message << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to build delete expression for index: "
+          << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+          << dendl;
       lancedb_free_string(error_message);
       lancedb_table_free(table);
       lancedb_connection_free(conn);
@@ -2576,7 +2648,9 @@ namespace rgw::s3vector {
     }
     LanceDBError result = lancedb_table_df_delete(table, in_expr, &error_message);
     if (result != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to delete vectors from index: " << configuration.index_name << ". error: " << error_message << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to delete vectors from index: "
+          << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+          << dendl;
       lancedb_free_string(error_message);
     }
     lancedb_table_free(table);
@@ -2681,8 +2755,10 @@ namespace rgw::s3vector {
 
     const auto query_dimension = configuration.query_vector.size();
     if (table_dimension != query_dimension) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector query vector dimension (" << query_dimension << ") does not match index: " <<
-        configuration.index_name << " vector dimension (" << table_dimension << ")" << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector query vector dimension (" << query_dimension
+          << ") does not match index: " <<
+        json_stream_escaper(configuration.index_name) << " vector dimension ("
+          << table_dimension << ")" << dendl;
       lancedb_table_free(table);
       lancedb_connection_free(conn);
       return -EINVAL;
@@ -2690,7 +2766,8 @@ namespace rgw::s3vector {
 
     LanceDBVectorQuery* query = lancedb_vector_query_new(table, configuration.query_vector.data(), query_dimension);
     if (!query) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create vector query for index: " << configuration.index_name << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to create vector query for index: "
+          << json_stream_escaper(configuration.index_name) << dendl;
       lancedb_table_free(table);
       lancedb_connection_free(conn);
       return -EIO;
@@ -2721,7 +2798,10 @@ namespace rgw::s3vector {
       }
       if (filter_exprs->column_expr) {
         if (const LanceDBError result = lancedb_vector_query_df_filter(query, filter_exprs->column_expr, &error_message); result != LANCEDB_SUCCESS) {
-          ldpp_dout(dpp, 1) << "ERROR: s3vector failed to apply column filter for vector query on index: " << configuration.index_name << ". error: " << error_message << dendl;
+          ldpp_dout(dpp, 1)
+              << "ERROR: s3vector failed to apply column filter for vector query on index: "
+              << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+              << dendl;
           lancedb_free_string(error_message);
           lancedb_expr_free(filter_exprs->json_expr);
           lancedb_vector_query_free(query);
@@ -2738,7 +2818,10 @@ namespace rgw::s3vector {
       const auto num_columns = need_metadata ? 2UL : 1UL;
       const auto* columns = need_metadata ? key_and_metadata_columns : key_columns;
       if (const LanceDBError result = lancedb_vector_query_select(query, columns, num_columns, &error_message) ; result != LANCEDB_SUCCESS) {
-        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to set select columns for vector query on index: " << configuration.index_name << ". error: " << error_message << dendl;
+        ldpp_dout(dpp, 1)
+            << "ERROR: s3vector failed to set select columns for vector query on index: "
+            << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+            << dendl;
         lancedb_free_string(error_message);
         lancedb_expr_free(json_filter_expr);
         lancedb_vector_query_free(query);
@@ -2749,7 +2832,10 @@ namespace rgw::s3vector {
     }
 
     if (const LanceDBError result = lancedb_vector_query_column(query, data_field, &error_message) ; result != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to set select columns for vector query on index: " << configuration.index_name << ". error: " << error_message << dendl;
+      ldpp_dout(dpp, 1)
+          << "ERROR: s3vector failed to set select columns for vector query on index: "
+          << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+          << dendl;
       lancedb_free_string(error_message);
       lancedb_expr_free(json_filter_expr);
       lancedb_vector_query_free(query);
@@ -2762,7 +2848,9 @@ namespace rgw::s3vector {
         ? static_cast<unsigned int>(std::lround(configuration.top_k * dpp->get_cct()->_conf->rgw_s3vector_topk_post_filter_factor))
         : configuration.top_k;
     if (const LanceDBError result = lancedb_vector_query_limit(query, effective_top_k, &error_message) ; result != LANCEDB_SUCCESS) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to set top-k for vector query on index: " << configuration.index_name << ". error: " << error_message << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to set top-k for vector query on index: "
+          << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+          << dendl;
       lancedb_free_string(error_message);
       lancedb_expr_free(json_filter_expr);
       lancedb_vector_query_free(query);
@@ -2775,7 +2863,9 @@ namespace rgw::s3vector {
     if (configuration.explain_plan || configuration.explain_only) {
       char* plan_str = nullptr;
       if (const LanceDBError result = lancedb_vector_query_explain_plan(query, true, &plan_str, &error_message); result != LANCEDB_SUCCESS) {
-        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to get explain plan for index: " << configuration.index_name << ". error: " << error_message << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to get explain plan for index: "
+            << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+            << dendl;
         lancedb_free_string(error_message);
         // non-fatal: continue without the plan
       } else {
@@ -2797,7 +2887,8 @@ namespace rgw::s3vector {
     // execute consumes query regardless of success/failure
     LanceDBQueryResult* query_result = lancedb_vector_query_execute(query);
     if (!query_result) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to execute query on index: " << configuration.index_name << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector failed to execute query on index: "
+          << json_stream_escaper(configuration.index_name) << dendl;
       lancedb_expr_free(json_filter_expr);
       lancedb_table_free(table);
       lancedb_connection_free(conn);
@@ -2815,7 +2906,10 @@ namespace rgw::s3vector {
             reinterpret_cast<FFI_ArrowSchema**>(&c_schema_ptr),
             &count_out,
             &error_message); result != LANCEDB_SUCCESS) {
-        ldpp_dout(dpp, 1) << "ERROR: s3vector failed to convert query result to arrow arrays for index: " << configuration.index_name << ". error: " << error_message << dendl;
+        ldpp_dout(dpp, 1)
+            << "ERROR: s3vector failed to convert query result to arrow arrays for index: "
+            << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+            << dendl;
         lancedb_free_string(error_message);
         lancedb_expr_free(json_filter_expr);
         lancedb_table_free(table);
@@ -2833,7 +2927,10 @@ namespace rgw::s3vector {
               &matches,
               &match_count,
               &error_message); result != LANCEDB_SUCCESS) {
-          ldpp_dout(dpp, 1) << "ERROR: s3vector failed to apply JSON metadata filter for index: " << configuration.index_name << ". error: " << error_message << dendl;
+          ldpp_dout(dpp, 1)
+              << "ERROR: s3vector failed to apply JSON metadata filter for index: "
+              << json_stream_escaper(configuration.index_name) << ". error: " << error_message
+              << dendl;
           lancedb_free_string(error_message);
           lancedb_free_arrow_arrays(reinterpret_cast<FFI_ArrowArray**>(c_arrays_ptr), count_out);
           lancedb_free_arrow_schema(reinterpret_cast<FFI_ArrowSchema*>(c_schema_ptr));

@@ -27,6 +27,7 @@
 #include "common/errno.h"
 #include "common/error_code.h"
 #include "common/mime.h"
+#include "common/escape.h"
 #include "common/utf8.h"
 #include "common/ceph_json.h"
 #include "common/static_ptr.h"
@@ -643,7 +644,7 @@ int rgw_build_bucket_policies(const DoutPrefixProvider *dpp, rgw::sal::Driver* d
 	string bucket_log;
 	bucket_log = rgw_make_bucket_entry_name(s->bucket_tenant, s->bucket_name);
 	ldpp_dout(dpp, 0) << "NOTICE: couldn't get bucket from bucket_name (name="
-	  << bucket_log << ")" << dendl;
+	  << json_stream_escaper(bucket_log) << ")" << dendl;
 	return ret;
       }
       s->bucket_exists = false;
@@ -1338,7 +1339,9 @@ int handle_cloudtier_obj(req_state* s, const DoutPrefixProvider *dpp, rgw::sal::
 		      s->object.get(), tier.get(), days, dpp, y);
 
       if (op_ret < 0) {
-	ldpp_dout(dpp, 0) << "Restore of object " << s->object->get_key() << " failed" << op_ret << dendl;
+	ldpp_dout(dpp, 0) << "Restore of object "
+            << json_stream_escaper(fmt::format("{}", s->object->get_key()))
+            << " failed" << op_ret << dendl;
         s->err.message = "failed to restore object";
         return op_ret;
       }
@@ -2497,7 +2500,7 @@ int RGWGetObj::handle_user_manifest(const char *prefix, optional_yield y)
                             &ubucket, y);
     if (r < 0) {
       ldpp_dout(this, 0) << "could not get bucket info for bucket="
-		       << bucket_name << dendl;
+		       << json_stream_escaper(bucket_name) << dendl;
       return r;
     }
     bucket_acl = &_bucket_acl;
@@ -2628,7 +2631,7 @@ int RGWGetObj::handle_slo_manifest(bufferlist& bl, optional_yield y)
                                     &tmp_bucket, y);
         if (r < 0) {
           ldpp_dout(this, 0) << "could not get bucket info for bucket="
-			   << bucket_name << dendl;
+			   << json_stream_escaper(bucket_name) << dendl;
           return r;
         }
         bucket = tmp_bucket.get();
@@ -4099,7 +4102,7 @@ int select_bucket_placement(const DoutPrefixProvider* dpp,
   auto target = zonegroup.placement_targets.find(rule.name);
   if (target == zonegroup.placement_targets.end()) {
     ldpp_dout(dpp, 0) << "could not find " << selected << " placement target "
-        << rule.name << " within zonegroup" << dendl;
+        << json_stream_escaper(rule.name) << " within zonegroup" << dendl;
     return -ERR_INVALID_LOCATION_CONSTRAINT;
   }
 
@@ -4220,7 +4223,8 @@ void RGWCreateBucket::execute(optional_yield y)
     if (period) {
       auto location_iter = period->period_map.zonegroups_by_api.find(location_constraint);
       if (location_iter == period->period_map.zonegroups_by_api.end()) {
-        ldpp_dout(this, 0) << "location constraint (" << location_constraint
+        ldpp_dout(this, 0) << "location constraint ("
+            << json_stream_escaper(location_constraint)
             << ") can't be found." << dendl;
         op_ret = -ERR_INVALID_LOCATION_CONSTRAINT;
         s->err.message = fmt::format("The {} location constraint is not valid.",
@@ -4229,7 +4233,8 @@ void RGWCreateBucket::execute(optional_yield y)
       }
       bucket_zonegroup = &location_iter->second;
     } else if (location_constraint != my_zonegroup.api_name) { // if we don't have a period, we can only use the current zonegroup - so check if the location matches by api name here
-      ldpp_dout(this, 0) << "location constraint (" << location_constraint
+      ldpp_dout(this, 0) << "location constraint ("
+            << json_stream_escaper(location_constraint)
           << ") doesn't match zonegroup (" << my_zonegroup.api_name << ")" << dendl;
       op_ret = -ERR_ILLEGAL_LOCATION_CONSTRAINT_EXCEPTION;
       s->err.message = fmt::format("The {} location constraint is incompatible "
@@ -4487,7 +4492,8 @@ void RGWDeleteBucket::execute(optional_yield y)
   }
 
   if (!s->bucket_exists) {
-    ldpp_dout(this, 0) << "ERROR: bucket " << s->bucket_name << " not found" << dendl;
+    ldpp_dout(this, 0) << "ERROR: bucket " << json_stream_escaper(s->bucket_name)
+        << " not found" << dendl;
     op_ret = -ERR_NO_SUCH_BUCKET;
     return;
   }
@@ -8600,7 +8606,7 @@ void RGWDeleteMultiObj::handle_individual_object(const RGWMultiDelObject& object
     ObjectPrefix(const DoutPrefixProvider& dpp, const rgw_obj_key& o)
         : DoutPrefixPipe(dpp), o(o) {}
     void add_prefix(std::ostream& out) const override {
-      out << o << ' ';
+      out << json_stream_escaper(fmt::format("{}", o)) << ' ';
     }
   } prefix{*this, o};
   const DoutPrefixProvider* dpp = &prefix;

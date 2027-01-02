@@ -4,6 +4,7 @@
 #include "rgw_s3vector_filter.h"
 #include "common/ceph_json.h"
 #include "common/dout.h"
+#include "common/escape.h"
 #include "lancedb.h"
 #include <charconv>
 #include <fmt/format.h>
@@ -35,7 +36,8 @@ namespace rgw::s3vector {
       std::vector<validation_error_t>& errors) {
     // the value of an operator must be a scalar
     if (value_obj->is_object() || value_obj->is_array()) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector filter: unsupported value type for field '" << field_name << "'" << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector filter: unsupported value type for field '"
+          << json_stream_escaper(field_name) << "'" << dendl;
       errors.push_back({"filter", fmt::format("unsupported value type for field '{}'", field_name)});
       return nullptr;
     }
@@ -47,7 +49,8 @@ namespace rgw::s3vector {
         double val;
         const auto [ptr, ec] = std::from_chars(dv.str.data(), dv.str.data() + dv.str.size(), val);
         if (ec != std::errc()) {
-          ldpp_dout(dpp, 1) << "ERROR: s3vector filter: invalid number value '" << dv.str << "'" << dendl;
+          ldpp_dout(dpp, 1) << "ERROR: s3vector filter: invalid number value '"
+              << json_stream_escaper(dv.str) << "'" << dendl;
           errors.push_back({"filter", fmt::format("invalid number value '{}' for field '{}'", dv.str, field_name)});
           return nullptr;
         }
@@ -56,7 +59,8 @@ namespace rgw::s3vector {
       case FilterableMetadataType::BOOLEAN:
         if (dv.str == "true") return lancedb_expr_literal_bool(true);
         if (dv.str == "false") return lancedb_expr_literal_bool(false);
-        ldpp_dout(dpp, 1) << "ERROR: s3vector filter: invalid boolean value '" << dv.str << "'" << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: s3vector filter: invalid boolean value '"
+            << json_stream_escaper(dv.str) << "'" << dendl;
         errors.push_back({"filter", fmt::format("invalid boolean value '{}' for field '{}'", dv.str, field_name)});
         return nullptr;
       default:
@@ -98,7 +102,8 @@ namespace rgw::s3vector {
     double val;
     auto [ptr, ec] = std::from_chars(dv.str.data(), dv.str.data() + dv.str.size(), val);
     if (ec == std::errc()) return lancedb_expr_literal_f64(val);
-    ldpp_dout(dpp, 1) << "ERROR: s3vector filter: invalid literal value '" << dv.str << "'" << dendl;
+    ldpp_dout(dpp, 1) << "ERROR: s3vector filter: invalid literal value '"
+        << json_stream_escaper(dv.str) << "'" << dendl;
     errors.push_back({"filter", fmt::format("invalid value '{}' for field '{}'", dv.str, field_name)});
     return nullptr;
   }
@@ -128,14 +133,18 @@ namespace rgw::s3vector {
     bool exists;
     const auto& dv = value_obj->get_data_val();
     if (dv.quoted || value_obj->is_object() || value_obj->is_array()) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector filter: $exists operator requires a boolean value for field '" << field_name << "'" << dendl;
+      ldpp_dout(dpp, 1)
+          << "ERROR: s3vector filter: $exists operator requires a boolean value for field '"
+          << json_stream_escaper(field_name) << "'" << dendl;
       errors.push_back({"filter", fmt::format("$exists operator requires a boolean value for field '{}'", field_name)});
       return nullptr;
     }
     if (dv.str == "true") exists = true;
     else if (dv.str == "false") exists = false;
     else {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector filter: $exists operator requires a boolean value for field '" << field_name << "'" << dendl;
+      ldpp_dout(dpp, 1)
+          << "ERROR: s3vector filter: $exists operator requires a boolean value for field '"
+          << json_stream_escaper(field_name) << "'" << dendl;
       errors.push_back({"filter", fmt::format("$exists operator requires a boolean value for field '{}'", field_name)});
       return nullptr;
     }
@@ -164,7 +173,9 @@ namespace rgw::s3vector {
       DoutPrefixProvider* dpp,
       std::vector<validation_error_t>& errors) {
     if (!value_obj->is_array()) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector filter: $" << (negated ? "nin" : "in") << " requires an array of values for field '" << field_name << "'" << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector filter: $" << (negated ? "nin" : "in")
+          << " requires an array of values for field '" << json_stream_escaper(field_name)
+          << "'" << dendl;
       errors.push_back({"filter", fmt::format("${} requires an array of values for field '{}'", negated ? "nin" : "in", field_name)});
       return nullptr;
     }
@@ -175,7 +186,8 @@ namespace rgw::s3vector {
       if (!fk) {
         auto elem_type = infer_value_type(elem);
         if (!elem_type) {
-          ldpp_dout(dpp, 1) << "ERROR: s3vector filter: unsupported value type for field '" << field_name << "'" << dendl;
+          ldpp_dout(dpp, 1) << "ERROR: s3vector filter: unsupported value type for field '"
+              << json_stream_escaper(field_name) << "'" << dendl;
           errors.push_back({"filter", fmt::format("unsupported value type for field '{}'", field_name)});
           for (auto* e : list_exprs) lancedb_expr_free(e);
           return nullptr;
@@ -183,7 +195,8 @@ namespace rgw::s3vector {
         if (list_exprs.empty()) {
           vtype = *elem_type;
         } else if (*elem_type != vtype) {
-          ldpp_dout(dpp, 1) << "ERROR: s3vector filter: mixed types in list for field '" << field_name << "'" << dendl;
+          ldpp_dout(dpp, 1) << "ERROR: s3vector filter: mixed types in list for field '"
+              << json_stream_escaper(field_name) << "'" << dendl;
           errors.push_back({"filter", fmt::format("mixed types in list for field '{}'", field_name)});
           for (auto* e : list_exprs) lancedb_expr_free(e);
           return nullptr;
@@ -197,7 +210,8 @@ namespace rgw::s3vector {
       list_exprs.push_back(elem_expr);
     }
     if (list_exprs.empty()) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector filter: empty list for field '" << field_name << "'" << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector filter: empty list for field '"
+          << json_stream_escaper(field_name) << "'" << dendl;
       errors.push_back({"filter", fmt::format("empty list for field '{}'", field_name)});
       return nullptr;
     }
@@ -229,7 +243,8 @@ namespace rgw::s3vector {
       std::vector<validation_error_t>& errors) {
     auto binary_op = s3vector_to_lance_op(op);
     if (binary_op == invalid_binary_op) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector filter: unknown operator '" << op << "'" << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector filter: unknown operator '"
+          << json_stream_escaper(op) << "'" << dendl;
       errors.push_back({"filter", fmt::format("unknown filter operator '{}'", op)});
       return nullptr;
     }
@@ -243,7 +258,8 @@ namespace rgw::s3vector {
     } else {
       auto vtype = infer_value_type(value_obj);
       if (!vtype) {
-        ldpp_dout(dpp, 1) << "ERROR: s3vector filter: unsupported value type for field '" << field_name << "'" << dendl;
+        ldpp_dout(dpp, 1) << "ERROR: s3vector filter: unsupported value type for field '"
+            << json_stream_escaper(field_name) << "'" << dendl;
         errors.push_back({"filter", fmt::format("unsupported value type for field '{}'", field_name)});
         return nullptr;
       }
@@ -300,13 +316,16 @@ namespace rgw::s3vector {
     // no such key could have been stored. note that a '.' is rejected here as
     // well, so nested documents cannot be addressed either
     if (const auto result = validate_metadata_key_name(field_name); !result) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector filter: field name '" << field_name << "' " << result.error() << dendl;
+      ldpp_dout(dpp, 1) << "ERROR: s3vector filter: field name '"
+          << json_stream_escaper(field_name) << "' " << result.error() << dendl;
       errors.push_back({"filter", fmt::format("field name '{}' {}", field_name, result.error())});
       return std::nullopt;
     }
 
     if (is_nonfilterable_key(field_name, nonfilterable_keys)) {
-      ldpp_dout(dpp, 1) << "ERROR: s3vector filter: cannot filter on non-filterable metadata key '" << field_name << "'" << dendl;
+      ldpp_dout(dpp, 1)
+          << "ERROR: s3vector filter: cannot filter on non-filterable metadata key '"
+          << json_stream_escaper(field_name) << "'" << dendl;
       errors.push_back({"filter", fmt::format("cannot filter on non-filterable metadata key '{}'", field_name)});
       return std::nullopt;
     }
@@ -329,7 +348,9 @@ namespace rgw::s3vector {
       }
     } else if (value_obj->is_array()) {
       // implicit eqality with an array is not permitted
-      ldpp_dout(dpp, 1) << "ERROR: s3vector filter: cannot use implicit equality with an array value for field '" << field_name << "'" << dendl;
+      ldpp_dout(dpp, 1)
+          << "ERROR: s3vector filter: cannot use implicit equality with an array value for field '"
+          << json_stream_escaper(field_name) << "'" << dendl;
       errors.push_back({"filter", fmt::format("cannot use implicit equality with an array value for field '{}'", field_name)});
       return std::nullopt;
     } else {
@@ -361,7 +382,8 @@ namespace rgw::s3vector {
       if (is_logical_operator(name) && child->is_array()) {
         // top level logical operators
         if (child->find_first().end()) {
-          ldpp_dout(dpp, 1) << "ERROR: s3vector filter: " << name << " requires a non-empty array of conditions" << dendl;
+          ldpp_dout(dpp, 1) << "ERROR: s3vector filter: " << json_stream_escaper(name)
+              << " requires a non-empty array of conditions" << dendl;
           errors.push_back({"filter", fmt::format("{} requires a non-empty array of conditions", name)});
           free_filter_exprs(combined);
           return std::nullopt;
@@ -372,7 +394,8 @@ namespace rgw::s3vector {
         bool has_json = false;
         for (auto arr_it = child->find_first(); !arr_it.end(); ++arr_it) {
           if (!(**arr_it).is_object()) {
-            ldpp_dout(dpp, 1) << "ERROR: s3vector filter: " << name << " array elements must be filter objects" << dendl;
+            ldpp_dout(dpp, 1) << "ERROR: s3vector filter: " << json_stream_escaper(name)
+                << " array elements must be filter objects" << dendl;
             errors.push_back({"filter", fmt::format("{} array elements must be filter objects", name)});
             free_filter_exprs(logical);
             free_filter_exprs(combined);

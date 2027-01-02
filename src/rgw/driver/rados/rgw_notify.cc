@@ -19,6 +19,7 @@
 #include "rgw_perf_counters.h"
 #include "services/svc_zone.h"
 #include "common/dout.h"
+#include "common/escape.h"
 #include "rgw_url.h"
 #include <chrono>
 #include <fmt/format.h>
@@ -38,12 +39,12 @@ static inline std::ostream& operator<<(std::ostream& out,
   std::string user;
   std::string password;
   parse_url_authority(e.push_endpoint, host, user, password);
-  return out << "notification id=" << e.event.configurationId
-             << " topic=" << e.arn_topic << " endpoint=" << host
-             << " endpoint_user=" << user
+  return out << "notification id=" << json_stream_escaper(e.event.configurationId)
+             << " topic=" << e.arn_topic << " endpoint=" << json_stream_escaper(host)
+             << " endpoint_user=" << json_stream_escaper(user)
              << " bucket_owner=" << e.event.bucket_ownerIdentity
-             << " bucket=" << e.event.bucket_name
-             << " object=" << e.event.object_key
+             << " bucket=" << json_stream_escaper(e.event.bucket_name)
+             << " object=" << json_stream_escaper(e.event.object_key)
              << " object_versionId=" << e.event.object_versionId
              << " x_amz_request_id=" << e.event.x_amz_request_id
              << " event type=" << e.event.eventName;

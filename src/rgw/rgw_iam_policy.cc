@@ -17,6 +17,7 @@
 
 #include "rapidjson/reader.h"
 
+#include "common/escape.h"
 #include "rgw_auth.h"
 #include "rgw_iam_policy.h"
 #include "rgw_oidc_provider.h"
@@ -902,8 +903,9 @@ bool ParseState::do_string(CephContext* cct, const char* s, size_t l) {
       annotate(std::move(errmsg));
       return false;
     } else {
-      ldout(cct, 0) << "Ignored principle `" << std::string_view{s, l} << "`: "
-		    << errmsg << dendl;
+      ldout(cct, 0) << "Ignored principle `"
+		    << json_stream_escaper(std::string_view{s, l}) << "`: "
+		    << json_stream_escaper(errmsg) << dendl;
     }
   } else {
     // Failure

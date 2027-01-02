@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #include "common/errno.h"
+#include "common/escape.h"
 #include "common/Throttle.h"
 #include "common/WorkQueue.h"
 #include "include/scope_guard.h"
@@ -626,7 +627,7 @@ done:
   }
   dout(1) << "====== req done req=" << hex << req << dec
           << " op=" << (op ? op->name() : "unknown")
-          << " bucket=" << s->bucket_name
+          << " bucket=" << json_stream_escaper(s->bucket_name)
           << " status=" << op_ret
           << " http_status=" << s->err.http_ret
           << " latency=" << lat

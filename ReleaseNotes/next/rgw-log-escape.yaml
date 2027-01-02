@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Fixed newlines in bucket names and other client strings splitting
+          `radosgw` log messages. Control characters, quotes, and backslashes in
+          these values are now escaped.
+          See [issue 85754](https://tracker.ceph.com/issues/85754).

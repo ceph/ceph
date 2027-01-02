@@ -16,6 +16,7 @@
 #include "rgw_lc.h"
 #include "rgw_lc_tier.h"
 #include "rgw_string.h"
+#include "common/escape.h"
 #include "rgw_zone.h"
 #include "rgw_common.h"
 #include "rgw_rest.h"
@@ -339,7 +340,9 @@ int rgw_cloud_tier_restore_object(RGWLCCloudTierCtx& tier_ctx,
       ret = cloud_tier_restore(tier_ctx.dpp, tier_ctx.conn, dest_obj, days, glacier_params, tier_ctx.y);
       ldpp_dout(tier_ctx.dpp, 20) << __func__ << "Restoring object=" << target_obj_name << "returned ret = " << ret << dendl;
       if (ret < 0 ) {
-        ldpp_dout(tier_ctx.dpp, -1) << __func__ << "ERROR: failed to restore object=" << dest_obj << "; ret = " << ret << dendl;
+        ldpp_dout(tier_ctx.dpp, -1) << __func__ << "ERROR: failed to restore object="
+            << dest_obj.bucket.name << ":" << json_stream_escaper(dest_obj.get_oid())
+            << "; ret = " << ret << dendl;
         return ret;
       }
       in_progress = true;
@@ -1116,9 +1119,13 @@ int cloud_tier_restore(const DoutPrefixProvider *dpp, RGWRESTConn& dest_conn,
 
   if (ret == -EBUSY) return ret;
   if (ret < 0) {
-    ldpp_dout(dpp, 0) << __func__ << "ERROR: failed to send Restore request to cloud for obj=" << dest_obj << " , ret = " << ret << dendl;
+    ldpp_dout(dpp, 0) << __func__ << "ERROR: failed to send Restore request to cloud for obj="
+        << dest_obj.bucket.name << ":" << json_stream_escaper(dest_obj.get_oid())
+        << " , ret = " << ret << dendl;
   } else {
-    ldpp_dout(dpp, 0) << __func__ << "Sent Restore request to cloud for obj=" << dest_obj << " , ret = " << ret << dendl;
+    ldpp_dout(dpp, 0) << __func__ << "Sent Restore request to cloud for obj="
+        << dest_obj.bucket.name << ":" << json_stream_escaper(dest_obj.get_oid())
+        << " , ret = " << ret << dendl;
   }
 
   if (out_bl.length() > 0) {
@@ -1170,7 +1177,9 @@ static int cloud_tier_abort_multipart(const DoutPrefixProvider *dpp,
 
   if (ret == -EBUSY) return ret;
   if (ret < 0) {
-    ldpp_dout(dpp, 0) << "ERROR: failed to abort multipart upload for dest object=" << dest_obj << " (ret=" << ret << ")" << dendl;
+    ldpp_dout(dpp, 0) << "ERROR: failed to abort multipart upload for dest object="
+        << dest_obj.bucket.name << ":" << json_stream_escaper(dest_obj.get_oid())
+        << " (ret=" << ret << ")" << dendl;
     return ret;
   }
 
@@ -1206,7 +1215,9 @@ static int cloud_tier_init_multipart(const DoutPrefixProvider *dpp,
 
   if (ret == -EBUSY) return ret;
   if (ret < 0) {
-    ldpp_dout(dpp, 0) << "ERROR: failed to initialize multipart upload for dest object=" << dest_obj << dendl;
+    ldpp_dout(dpp, 0) << "ERROR: failed to initialize multipart upload for dest object="
+        << dest_obj.bucket.name << ":" << json_stream_escaper(dest_obj.get_oid())
+        << dendl;
     return ret;
   }
   /*
@@ -1294,7 +1305,9 @@ static int cloud_tier_complete_multipart(const DoutPrefixProvider *dpp,
 
 
   if (ret < 0) {
-    ldpp_dout(dpp, 0) << "ERROR: failed to complete multipart upload for dest object=" << dest_obj << dendl;
+    ldpp_dout(dpp, 0) << "ERROR: failed to complete multipart upload for dest object="
+        << dest_obj.bucket.name << ":" << json_stream_escaper(dest_obj.get_oid())
+        << dendl;
     return ret;
   }
   /*
@@ -1337,7 +1350,9 @@ static int cloud_tier_abort_multipart_upload(RGWLCCloudTierCtx& tier_ctx,
   });
 
   if (ret < 0) {
-    ldpp_dout(tier_ctx.dpp, 0) << "ERROR: failed to abort multipart upload dest obj=" << dest_obj << " upload_id=" << upload_id << " ret=" << ret << dendl;
+    ldpp_dout(tier_ctx.dpp, 0) << "ERROR: failed to abort multipart upload dest obj="
+        << dest_obj.bucket.name << ":" << json_stream_escaper(dest_obj.get_oid())
+        << " upload_id=" << upload_id << " ret=" << ret << dendl;
     /* ignore error, best effort */
   }
   /* remove status obj */

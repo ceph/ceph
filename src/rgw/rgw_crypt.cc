@@ -29,6 +29,7 @@
 
 #include <openssl/evp.h>
 #include "common/ceph_crypto.h"
+#include "common/escape.h"
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_rgw
@@ -287,7 +288,7 @@ mec_option::empty };
     b = make_everything_canonical(d, allocator, ccs, options) == mec_error::success;
     if (!b) {
 	ldpp_dout(s, -1) << "ERROR: can't make canonical json <"
-	    << context << ">" << dendl;
+	    << json_stream_escaper(context) << ">" << dendl;
 	s->err.message = "context: can't make canonical";
         return -ERR_INVALID_REQUEST;
     }

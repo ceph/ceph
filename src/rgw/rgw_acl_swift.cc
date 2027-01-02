@@ -7,8 +7,10 @@
 #include <vector>
 
 #include <boost/algorithm/string/predicate.hpp>
+#include <fmt/ranges.h>
 
 #include "common/ceph_json.h"
+#include "common/escape.h"
 #include "common/split.h"
 #include "rgw_common.h"
 #include "driver/rados/rgw_user.h"
@@ -295,7 +297,8 @@ int create_account_policy(const DoutPrefixProvider* dpp,
   if (!iter.end() && (*iter)->is_array()) {
     std::vector<std::string> admin;
     decode_json_obj(admin, *iter);
-    ldpp_dout(dpp, 0) << "admins: " << admin << dendl;
+    ldpp_dout(dpp, 0) << "admins: "
+        << json_stream_escaper(fmt::format("[{}]", fmt::join(admin, ","))) << dendl;
 
     add_grants(dpp, driver, admin, SWIFT_PERM_ADMIN, acl);
   }
@@ -304,7 +307,8 @@ int create_account_policy(const DoutPrefixProvider* dpp,
   if (!iter.end() && (*iter)->is_array()) {
     std::vector<std::string> readwrite;
     decode_json_obj(readwrite, *iter);
-    ldpp_dout(dpp, 0) << "read-write: " << readwrite << dendl;
+    ldpp_dout(dpp, 0) << "read-write: "
+        << json_stream_escaper(fmt::format("[{}]", fmt::join(readwrite, ","))) << dendl;
 
     add_grants(dpp, driver, readwrite, SWIFT_PERM_RWRT, acl);
   }
@@ -313,7 +317,8 @@ int create_account_policy(const DoutPrefixProvider* dpp,
   if (!iter.end() && (*iter)->is_array()) {
     std::vector<std::string> readonly;
     decode_json_obj(readonly, *iter);
-    ldpp_dout(dpp, 0) << "read-only: " << readonly << dendl;
+    ldpp_dout(dpp, 0) << "read-only: "
+        << json_stream_escaper(fmt::format("[{}]", fmt::join(readonly, ","))) << dendl;
 
     add_grants(dpp, driver, readonly, SWIFT_PERM_READ, acl);
   }

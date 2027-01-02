@@ -13,6 +13,7 @@
 
 #include "rgw_s3vector.h"
 #include "common/dout.h"
+#include "common/escape.h"
 #include "common/ceph_context.h"
 #include <arrow/api.h>
 #include <fmt/format.h>
@@ -261,11 +262,11 @@ int parse_put_vectors(const DoutPrefixProvider* dpp, std::string_view payload, p
   if (const auto error = glz::read<json_opts>(parsed, payload); error) {
     if (errors.empty()) {
       ldpp_dout(dpp, 1) << "ERROR: failed to parse JSON s3vector PutVectors payload: "
-        << glz::format_error(error, payload) << dendl;
+        << json_stream_escaper(glz::format_error(error, payload)) << dendl;
     } else {
       // the parsing was stopped at an invalid vector
       ldpp_dout(dpp, 1) << "ERROR: s3vector invalid vector in PutVectors payload. "
-        << errors.front().path << ": " << errors.front().message << dendl;
+        << json_stream_escaper(errors.front().path) << ": " << errors.front().message << dendl;
     }
     data = {};
     return -EINVAL;

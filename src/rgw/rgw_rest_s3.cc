@@ -18,6 +18,7 @@
 #include "common/ceph_json.h"
 #include "common/safe_io.h"
 #include "common/errno.h"
+#include "common/escape.h"
 #include "auth/Crypto.h"
 #include "rgw_cksum.h"
 #include "rgw_common.h"
@@ -2878,7 +2879,7 @@ int RGWCreateBucket_ObjStore_S3::get_params(optional_yield y)
     ldpp_dout(this, 20) << "create bucket input data=" << buf << dendl;
 
     if (!success) {
-      ldpp_dout(this, 0) << "failed to parse input: " << buf << dendl;
+      ldpp_dout(this, 0) << "failed to parse input: " << json_stream_escaper(buf) << dendl;
       return -EINVAL;
     }
 
@@ -3490,7 +3491,7 @@ int RGWPostObj_ObjStore_S3::get_params(optional_yield y)
     s->dest_placement.storage_class = storage_class;
     if (!driver->valid_placement(s->dest_placement)) {
       ldpp_dout(this, 0) << "NOTICE: invalid dest placement: "
-			 << s->dest_placement.to_str() << dendl;
+			 << json_stream_escaper(s->dest_placement.to_str()) << dendl;
       err_msg = "The storage class you specified is not valid";
       return -EINVAL;
     }
@@ -3711,7 +3712,7 @@ int RGWPostObj_ObjStore_S3::get_policy(optional_yield y)
       if (err_msg.empty()) {
 	err_msg = "Failed to parse policy";
       }
-      ldpp_dout(this, 0) << err_msg << dendl;
+      ldpp_dout(this, 0) << json_stream_escaper(err_msg) << dendl;
       return -EINVAL;
     }
 

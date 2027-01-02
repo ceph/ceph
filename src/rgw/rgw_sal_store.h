@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "common/escape.h"
 #include "rgw_sal.h"
 
 /**
@@ -404,7 +405,7 @@ class StoreObject : public Object {
     virtual void print(std::ostream& out) const override {
       if (bucket)
 	out << bucket << ":";
-      out << state.obj.key;
+      out << json_stream_escaper(fmt::format("{}", state.obj.key));
     }
 };
 
