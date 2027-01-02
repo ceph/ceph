@@ -40,6 +40,11 @@ describe('ConfigurationComponent', () => {
     expect(component).toBeTruthy();
   });
 
+  it('should label the can_update_at_runtime column "Updatable at runtime"', () => {
+    const column = component.columns.find((c) => c.prop === 'can_update_at_runtime');
+    expect(column?.name).toBe('Updatable at runtime');
+  });
+
   describe('collapsible value lists', () => {
     const row: any = { name: 'crush_location' };
 
@@ -178,7 +183,7 @@ describe('ConfigurationComponent', () => {
     cdTableComponent.ngAfterViewInit();
     fixture.detectChanges();
     const actual = fixture.debugElement.query(By.css('thead')).nativeElement.textContent.trim();
-    const expected = 'Name  Description  Current value  Default  Editable';
+    const expected = 'Name  Description  Current value  Default  Updatable at runtime';
     expect(actual).toBe(expected);
   });
 });
