@@ -31,6 +31,7 @@
 #include "common/strtol.h"
 
 #include "rgw_asio_client.h"
+#include "rgw_asio_error.h"
 #include "rgw_asio_frontend.h"
 #include "rgw_asio_thread.h"
 
@@ -154,7 +155,8 @@ class StreamIO : public rgw::asio::ClientIO {
       if (!fatal_ec) {
         fatal_ec = ec;
       }
-      throw rgw::io::Exception(ec.value(), std::system_category());
+      throw rgw::io::Exception(rgw::asio::error_to_errno(ec),
+                               std::system_category());
     }
     return bytes;
   }
@@ -183,7 +185,8 @@ class StreamIO : public rgw::asio::ClientIO {
         if (!fatal_ec) {
           fatal_ec = ec;
         }
-        throw rgw::io::Exception(ec.value(), std::system_category());
+        throw rgw::io::Exception(rgw::asio::error_to_errno(ec),
+                                 std::system_category());
       }
     }
     return max - body_remaining.size;
