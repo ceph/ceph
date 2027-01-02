@@ -1,8 +1,13 @@
 [workspace]
 members = [
-    "lancedb-c",
     "lancedb-rgw-store",
     "rgw-lancedb",
+]
+# lancedb-c declares its own workspace, so it cannot be a member of this one.
+# It is still built as a path dependency of rgw-lancedb, with this
+# workspace's Cargo.lock and profiles.
+exclude = [
+    "lancedb-c",
 ]
 resolver = "3"
 
