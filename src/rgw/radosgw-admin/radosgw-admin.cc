@@ -67,6 +67,7 @@ extern "C" {
 #include "rgw_acl.h"
 #include "rgw_acl_s3.h"
 #include "rgw_datalog.h"
+#include "rgw_log_backing.h"
 #include "rgw_lc.h"
 #include "rgw_log.h"
 #include "rgw_formats.h"
@@ -2354,6 +2355,7 @@ static void get_data_sync_status(const rgw_zone_id& source_zone, list<string>& s
   }
 
   std::optional<std::pair<int, ceph::real_time>> oldest;
+  int shards_behind_generation = 0;
   if (!shards_behind.empty()) {
     map<int, rgw_datalog_shard_data> master_pos;
     ret = sync.read_source_log_shards_next(dpp(), shards_behind, &master_pos);
@@ -2364,6 +2366,19 @@ static void get_data_sync_status(const rgw_zone_id& source_zone, list<string>& s
       for (auto iter : master_pos) {
         rgw_datalog_shard_data& shard_data = iter.second;
         if (shard_data.entries.empty()) {
+          // An empty listing only means that we are caught up if it covers
+          // everything up to the source's head marker. A listing that starts
+          // in an older data log generation than the head marker does not:
+          // it ends at the end of its own generation, so it comes back empty
+          // while the newer generation holds entries we have not applied.
+          auto local = shards_behind.find(iter.first);
+          auto source = source_shards_info.find(iter.first);
+          if (local != shards_behind.end() &&
+              source != source_shards_info.end() &&
+              cursor_gen_behind(local->second, source->second.marker)) {
+            ++shards_behind_generation;
+            continue;
+          }
           // there aren't any entries in this shard, so we're not really behind
           shards_behind.erase(iter.first);
           shards_behind_set.erase(iter.first);
@@ -2390,6 +2405,10 @@ static void get_data_sync_status(const rgw_zone_id& source_zone, list<string>& s
     if (oldest) {
       push_ss(ss, status, tab) << "oldest incremental change not applied: "
           << oldest->second << " [" << oldest->first << ']';
+    }
+    if (shards_behind_generation > 0) {
+      push_ss(ss, status, tab) << "sync marker is in an older data log generation on "
+          << shards_behind_generation << " shards";
     }
   }
 
