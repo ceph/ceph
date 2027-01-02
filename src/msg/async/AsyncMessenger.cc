@@ -202,10 +202,20 @@ void Processor::accept()
 	ldout(msgr->cct, 10) << __func__ << " accepted incoming on sd "
 			     << cli_socket.fd() << dendl;
 
-	msgr->add_accept(
-	  w, std::move(cli_socket),
-	  msgr->get_myaddrs().v[listen_socket.get_addr_slot()],
-	  addr);
+	const auto& myaddrs = msgr->get_myaddrs();
+	const unsigned slot = listen_socket.get_addr_slot();
+	if (slot >= myaddrs.v.size()) {
+	  // bindv() listens only where a public address stands for the
+	  // listener; never hand a connection an address past myaddrs
+	  ldout(msgr->cct, 1) << __func__ << " listener " << slot
+			      << " has no address in " << myaddrs
+			      << ", closing incoming sd " << cli_socket.fd()
+			      << dendl;
+	  cli_socket.close();
+	  --w->references;
+	  continue;
+	}
+	msgr->add_accept(w, std::move(cli_socket), myaddrs.v[slot], addr);
 	accept_error_num = 0;
 	continue;
       } else {
@@ -618,9 +628,21 @@ int AsyncMessenger::bindv(const entity_addrvec_t &bind_addrs,
     saved_public_addrs = std::move(public_addrs);
   }
 
+  // A connection accepted on the listener for bind_addrs.v[i] is told
+  // it arrived on public address i (Processor::accept()). Listen only
+  // on the bind addresses that have one.
+  entity_addrvec_t listen_addrs = bind_addrs;
+  if (saved_public_addrs && !saved_public_addrs->v.empty() &&
+      saved_public_addrs->v.size() < listen_addrs.v.size()) {
+    listen_addrs.v.resize(saved_public_addrs->v.size());
+    ldout(cct, 0) << __func__ << " public addrs " << *saved_public_addrs
+                  << " have fewer entries than bind addrs " << bind_addrs
+                  << "; listening on " << listen_addrs << " only" << dendl;
+  }
+
   if (!stack->is_ready()) {
     ldout(cct, 10) << __func__ << " Network Stack is not ready for bind yet - postponed" << dendl;
-    pending_bind_addrs = bind_addrs;
+    pending_bind_addrs = listen_addrs;
     pending_bind = true;
     lock.unlock();
     return 0;
@@ -633,7 +655,7 @@ int AsyncMessenger::bindv(const entity_addrvec_t &bind_addrs,
   entity_addrvec_t bound_addrs;
   unsigned i = 0;
   for (auto &&p : processors) {
-    int r = p->bind(bind_addrs, avoid_ports, &bound_addrs);
+    int r = p->bind(listen_addrs, avoid_ports, &bound_addrs);
     if (r) {
       // Note: this is related to local tcp listen table problem.
       // Posix(default kernel implementation) backend shares listen table
@@ -649,7 +671,7 @@ int AsyncMessenger::bindv(const entity_addrvec_t &bind_addrs,
     }
     ++i;
   }
-  _finish_bind(bind_addrs, bound_addrs);
+  _finish_bind(listen_addrs, bound_addrs);
   return 0;
 }
 

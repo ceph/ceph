@@ -1,0 +1,12 @@
+release-notes:
+  section:
+    mon:
+      notes:
+        - |
+          A monitor started with `public_bind_addr` now listens only on
+          the bind addresses that have a counterpart in its public addresses (its
+          monmap entry), matched by position. For example, with a
+          `public_bind_addr` without a port, which binds ports 3300 (msgr2) and
+          6789 (msgr1), and a monmap entry that lists only a `v2:` address, the
+          monitor no longer listens on port 6789. It logs, at startup, the bind
+          addresses it leaves out.
