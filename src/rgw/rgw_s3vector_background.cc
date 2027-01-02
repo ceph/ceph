@@ -568,7 +568,7 @@ private:
     std::string body = lock_body.to_json_str();
     bufferlist bl;
     bl.append(body);
-    const auto etag = TOPNSPC::crypto::digest<TOPNSPC::crypto::MD5>(bl).to_str();
+    const auto etag = TOPNSPC::crypto::digest<TOPNSPC::crypto::MD5NonCrypto>(bl).to_str();
     ret = writer->process(std::move(bl), 0);
     if (ret < 0) return ret;
 
@@ -632,7 +632,7 @@ private:
     std::string body = lock_body.to_json_str();
     bufferlist bl;
     bl.append(body);
-    const auto etag = TOPNSPC::crypto::digest<TOPNSPC::crypto::MD5>(bl).to_str();
+    const auto etag = TOPNSPC::crypto::digest<TOPNSPC::crypto::MD5NonCrypto>(bl).to_str();
     ret = writer->process(std::move(bl), 0);
     if (ret < 0) return {ret, {}};
 
