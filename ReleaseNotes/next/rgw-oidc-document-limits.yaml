@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `AssumeRoleWithWebIdentity` now reads at most 256 KiB of an OpenID
+          Connect provider's discovery document and key set, and waits at most
+          10 seconds for each. A longer or slower one makes the request fail.

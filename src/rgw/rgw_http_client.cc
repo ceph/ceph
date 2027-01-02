@@ -384,7 +384,9 @@ size_t RGWHTTPClient::receive_http_header(void * const ptr,
   if (ret < 0) {
     dout(5) << "WARNING: client->receive_header() returned ret=" << ret << dendl;
     req_data->user_ret = ret;
-    return CURLE_WRITE_ERROR;
+    // libcurl ends the transfer when fewer bytes are taken than it gave;
+    // CURLE_WRITE_ERROR would be taken as a count of 23 bytes
+    return 0;
   }
 
   return len;
@@ -422,7 +424,7 @@ size_t RGWHTTPClient::receive_http_data(void * const ptr,
   if (ret < 0) {
     dout(5) << "WARNING: client->receive_data() returned ret=" << ret << dendl;
     req_data->user_ret = ret;
-    return CURLE_WRITE_ERROR;
+    return 0; // ends the transfer, as in receive_http_header()
   }
 
   if (pause) {
