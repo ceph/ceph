@@ -472,6 +472,14 @@ target_link_libraries(unittest_rgw_lua unit-main ${rgw_libs})
 endif()
 
 if(WITH_RADOSGW_RADOS)
+add_executable(unittest_rgw_bulk_upload test_rgw_bulk_upload.cc)
+add_ceph_unittest(unittest_rgw_bulk_upload)
+target_include_directories(unittest_rgw_bulk_upload
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+target_link_libraries(unittest_rgw_bulk_upload unit-main ${rgw_libs})
+endif()
+
+if(WITH_RADOSGW_RADOS)
 add_executable(radosgw-cr-test rgw_cr_test.cc)
 target_link_libraries(radosgw-cr-test ${rgw_libs} librados
   cls_rgw_client cls_otp_client cls_lock_client cls_refcount_client
