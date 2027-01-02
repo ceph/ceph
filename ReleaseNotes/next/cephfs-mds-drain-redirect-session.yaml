@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          At the end of its drain, a rank other than 0 now answers a new
+          client session and forwards the requests to rank 0. Before, a
+          kernel client waited. The option `mds_drain_redirect_session_open`
+          (default `true`) controls this.

@@ -46,6 +46,7 @@
 #include "messages/MClientReconnect.h"
 #include "messages/MClientReply.h"
 #include "messages/MClientRequest.h"
+#include "messages/MClientRequestForward.h"
 #include "messages/MClientSession.h"
 #include "messages/MClientSnap.h"
 #include "messages/MClientReclaim.h"
@@ -207,6 +208,23 @@ void Server::create_logger()
   plb.add_u64_counter(l_mdss_cap_acquisition_throttle,
                       "cap_acquisition_throttle", "Cap acquisition throttle counter", "cat",
                       PerfCountersBuilder::PRIO_INTERESTING);
+  plb.add_u64_counter(l_mdss_redirect_session_open, "redirect_session_open",
+                      "Session opens that a draining rank answered with no session",
+                      nullptr, PerfCountersBuilder::PRIO_USEFUL);
+  plb.add_u64_counter(l_mdss_redirect_request_forward, "redirect_request_forward",
+                      "Requests of redirect sessions forwarded to the root rank",
+                      nullptr, PerfCountersBuilder::PRIO_USEFUL);
+  plb.add_u64_counter(l_mdss_redirect_request_drop, "redirect_request_drop",
+                      "Replayed requests of redirect sessions dropped",
+                      nullptr, PerfCountersBuilder::PRIO_USEFUL);
+  plb.add_u64_counter(l_mdss_redirect_request_loop_drop, "redirect_request_loop_drop",
+                      "Requests of redirect sessions dropped after the forward limit",
+                      nullptr, PerfCountersBuilder::PRIO_USEFUL);
+  plb.add_u64_counter(l_mdss_redirect_session_close, "redirect_session_close",
+                      "Redirect sessions closed",
+                      nullptr, PerfCountersBuilder::PRIO_USEFUL);
+  plb.add_u64(l_mdss_redirect_sessions, "redirect_sessions",
+              "Redirect sessions", nullptr, PerfCountersBuilder::PRIO_USEFUL);
 
   // fop latencies are useful
   plb.set_prio_default(PerfCountersBuilder::PRIO_USEFUL);
@@ -336,7 +354,7 @@ void Server::dispatch(const cref_t<Message> &m)
   bool sessionclosed_isok = replay_unsafe_with_closed_session;
   // active?
   // handle_peer_request()/handle_client_session() will wait if necessary
-  if (m->get_type() == CEPH_MSG_CLIENT_REQUEST && !mds->is_active()) {
+  if (m->get_type() == CEPH_MSG_CLIENT_REQUEST && !mds->has_active_role()) {
     const auto &req = ref_cast<MClientRequest>(m);
     // requests from another mds have no session, they wait for active below
     if (!req->get_source().is_mds() &&
@@ -385,7 +403,7 @@ void Server::dispatch(const cref_t<Message> &m)
     }
 
     bool wait_for_active = true;
-    if (mds->is_stopping()) {
+    if (mds->is_stopping_or_draining()) {
       wait_for_active = false;
     } else if (mds->is_clientreplay()) {
       if (req->is_queued_for_replay()) {
@@ -477,7 +495,7 @@ Session* Server::find_session_by_uuid(std::string_view uuid)
 
 void Server::reclaim_session(Session *session, const cref_t<MClientReclaim> &m)
 {
-  if (!session->is_open() && !session->is_stale()) {
+  if (!session->redirect_open && !session->is_open() && !session->is_stale()) {
     dout(10) << "session not open, dropping this req" << dendl;
     return;
   }
@@ -508,10 +526,34 @@ void Server::reclaim_session(Session *session, const cref_t<MClientReclaim> &m)
       return;
     }
 
+    if (session->redirect_open) {
+      /* A redirect session is not in the SessionMap, so the reply after
+       * the kill cannot find it by the client id: send the reply on the
+       * connection of the request. The rank holds no state of the
+       * redirect session, so FLAG_FINISH has nothing to do.
+       */
+      dout(10) << __func__ << " redirect session reclaims " << target->info.inst
+	       << dendl;
+      reply->set_addrs(entity_addrvec_t(target->info.inst.addr));
+      ConnectionRef con = m->get_connection();
+      auto send_reply = new LambdaContext([this, con, reply](int r) {
+	  ceph_assert(ceph_mutex_is_locked_by_me(mds->mds_lock));
+	  auto epoch = mds->objecter->with_osdmap([](const OSDMap &map){ return map.get_epoch(); });
+	  reply->set_epoch(epoch);
+	  mds->send_message(reply, con);
+	});
+      reclaim_target_session(target, send_reply);
+      return;
+    }
+
     ceph_assert(!target->reclaiming_from);
     ceph_assert(!session->reclaiming_from);
     session->reclaiming_from = target;
     reply->set_addrs(entity_addrvec_t(target->info.inst.addr));
+  } else if (session->redirect_open) {
+    // the rank holds no session to reclaim: do not wait for a session
+    dout(10) << __func__ << " no session by uuid " << m->get_uuid()
+	     << " for redirect session" << dendl;
   } else {
     derr << ": could not find session by uuid:" << m->get_uuid() << dendl;
     mds->sessionmap.dump();
@@ -539,24 +581,53 @@ void Server::finish_reclaim_session(Session *session, const ref_t<MClientReclaim
 	    }
 	    auto epoch = mds->objecter->with_osdmap([](const OSDMap &map){ return map.get_epoch(); });
 	    reply->set_epoch(epoch);
-	    mds->send_message_client(reply, session);
+	    send_reclaim_reply(session, reply);
 	  });
     } else {
       send_reply = nullptr;
     }
 
-    bool blocklisted = mds->objecter->with_osdmap([target](const OSDMap &map) {
-	  return map.is_blocklisted(target->info.inst.addr);
-	});
-
-    if (blocklisted || !g_conf()->mds_session_blocklist_on_evict) {
-      kill_session(target, send_reply);
-    } else {
-      CachedStackStringStream css;
-      mds->evict_client(target->get_client().v, false, true, *css, send_reply);
-    }
+    reclaim_target_session(target, send_reply);
   } else if (reply) {
+    send_reclaim_reply(session, reply);
+  }
+}
+
+void Server::send_reclaim_reply(Session *session, const ref_t<MClientReclaimReply> &reply)
+{
+  auto delay = g_conf().get_val<double>("mds_inject_reclaim_reply_delay");
+  if (likely(delay <= 0)) {
     mds->send_message_client(reply, session);
+    return;
+  }
+
+  // the session can close before the reply goes out: then drop the reply
+  dout(0) << __func__ << " delaying reclaim reply to " << session->info.inst
+	  << " by " << delay << "s (injected)" << dendl;
+  int64_t session_id = session->get_client().v;
+  mds->timer.add_event_after(delay, new LambdaContext([this, session_id, reply](int r) {
+	ceph_assert(ceph_mutex_is_locked_by_me(mds->mds_lock));
+	Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(session_id));
+	if (!session || (!session->is_open() && !session->is_stale())) {
+	  dout(0) << "send_reclaim_reply: session of client." << session_id
+		  << " is not open, dropping the delayed reclaim reply" << dendl;
+	  return;
+	}
+	mds->send_message_client(reply, session);
+      }));
+}
+
+void Server::reclaim_target_session(Session *target, Context *send_reply)
+{
+  bool blocklisted = mds->objecter->with_osdmap([target](const OSDMap &map) {
+	return map.is_blocklisted(target->info.inst.addr);
+      });
+
+  if (blocklisted || !g_conf()->mds_session_blocklist_on_evict) {
+    kill_session(target, send_reply);
+  } else {
+    CachedStackStringStream css;
+    mds->evict_client(target->get_client().v, false, true, *css, send_reply);
   }
 }
 
@@ -596,6 +667,239 @@ void Server::handle_client_reclaim(const cref_t<MClientReclaim> &m)
   } else {
     reclaim_session(session, m);
   }
+}
+
+/* A rank that leaves (MDSRank::is_leaving()) serves its clients while it
+ * has metadata, also while a quiesce set keeps a subtree on the rank. Thus
+ * a rank other than the root rank accepts a new session while it has an auth
+ * subtree other than its MDS directory
+ * (MDCache::has_auth_subtree_except_mdsdir()). The dirfrag of an unlinked
+ * directory in a stray directory does not count: no client gets to it by a
+ * path. While only such a dirfrag is left, the rank drops each session open
+ * request and keeps the sessions that are open, until the dirfrag leaves.
+ * MDCache::shutdown_pass() closes the sessions only when no auth subtree is
+ * left, so a session that opens late does not hold the stop or the drain.
+ * MDCache::is_leaving_with_nothing_to_quiesce() uses the same subtree test.
+ *
+ * shutdown_pass() caps the log only when no subtree other than the MDS
+ * directory is left, so the subtree test is false after the cap. The test
+ * of the cap keeps a session open out of the journal also if a later
+ * change breaks that order: a journal entry after the cap aborts the
+ * daemon.
+ *
+ * The root rank in up:stopping always drops the request. It stops only as
+ * the last rank, and it always has the root subtree: new sessions could
+ * stop "fs set down true" from ending. The root rank in up:draining does
+ * not leave: it has the active role and accepts the request.
+ */
+bool Server::drops_session_open() const
+{
+  if (!mds->is_leaving())
+    return false;
+  if (mds->get_nodeid() == mds->mdsmap->get_root())
+    return true;
+  if (mdlog->is_capped())
+    return true;
+  return !mdcache->has_auth_subtree_except_mdsdir();
+}
+
+/* A client that has no session with a draining rank can still choose the
+ * rank: a kernel client chooses a random rank for a request with no
+ * better target. When the rank drops the session open request, the
+ * request waits until the rank is drained, and the end of a drain can
+ * wait for the purge queue. Thus a draining rank other than the root rank
+ * answers the request with OPEN, but keeps the session closed and out of
+ * the SessionMap and the journal: a redirect session. The rank forwards
+ * each request of the session to the root rank, which forwards it to the
+ * auth rank. MDSRank::stopping_done() closes the redirect sessions before
+ * the rank requests down:drained.
+ */
+bool Server::redirects_session_open() const
+{
+  if (!g_conf().get_val<bool>("mds_drain_redirect_session_open"))
+    return false;
+  if (!mds->is_draining() || !mds->is_leaving())
+    return false;
+  if (mds->get_nodeid() == mds->mdsmap->get_root())
+    return false;
+  return drops_session_open();
+}
+
+void Server::send_redirect_session_open(Session *session)
+{
+  auto reply = make_message<MClientSession>(CEPH_SESSION_OPEN);
+  if (session->info.has_feature(CEPHFS_FEATURE_MIMIC)) {
+    reply->supported_features = supported_features;
+    /* A kernel client sends its metrics to the first session with this
+     * feature, and keeps that session. This rank has no metrics of the
+     * client.
+     */
+    reply->supported_features.erase(CEPHFS_FEATURE_METRIC_COLLECT);
+    reply->metric_spec = supported_metric_spec;
+  }
+  // a kernel client replaces its cap auths with those of each OPEN
+  session->auth_caps.get_cap_auths(&reply->cap_auths);
+  mds->send_message_client(reply, session);
+  if (mdcache->is_readonly()) {
+    auto m = make_message<MClientSession>(CEPH_SESSION_FORCE_RO);
+    mds->send_message_client(m, session);
+  }
+}
+
+void Server::open_redirect_session(Session *session)
+{
+  ceph_assert(session->is_closed());
+  dout(10) << __func__ << " " << session->info.inst << dendl;
+  send_redirect_session_open(session);
+  if (!session->redirect_open) {
+    session->redirect_open = true;
+    redirect_sessions.insert(ceph::ref_t<Session>(session));
+    if (logger) {
+      logger->inc(l_mdss_redirect_session_open);
+      logger->set(l_mdss_redirect_sessions, redirect_sessions.size());
+    }
+  }
+}
+
+bool Server::handle_redirect_session(Session *session,
+                                     const cref_t<MClientSession> &m)
+{
+  ceph_assert(session->redirect_open);
+  switch (m->get_op()) {
+  case CEPH_SESSION_REQUEST_OPEN:
+    if (mds->mdsmap->test_flag(CEPH_MDSMAP_REFUSE_CLIENT_SESSION)) {
+      // refuse the open as for a new session: the caller sends the REJECT
+      dout(10) << "redirect session " << session->info.inst
+               << ", refusing open: refuse_client_session is set" << dendl;
+      forget_redirect_session(session);
+      return false;
+    }
+    dout(10) << "redirect session " << session->info.inst
+             << " is open, sending open again" << dendl;
+    send_redirect_session_open(session);
+    return true;
+
+  case CEPH_SESSION_REQUEST_RENEWCAPS:
+    {
+      // The session holds no caps. Without the reply, a kernel client
+      // marks the session hung.
+      auto reply = make_message<MClientSession>(CEPH_SESSION_RENEWCAPS, m->get_seq());
+      mds->send_message_client(reply, session);
+    }
+    return true;
+
+  case CEPH_SESSION_REQUEST_CLOSE:
+    // the rank pushed no message to the session: ignore the push seq
+    close_redirect_session(session);
+    return true;
+
+  default:
+    return false;
+  }
+}
+
+void Server::redirect_client_request(Session *session,
+                                     const cref_t<MClientRequest> &req)
+{
+  ceph_assert(session->redirect_open);
+  if (req->is_replay()) {
+    // the rank completed no request of the session
+    dout(5) << "redirect session, dropping replayed request " << *req << dendl;
+    if (logger)
+      logger->inc(l_mdss_redirect_request_drop);
+    return;
+  }
+
+  /* A client keeps the forward count of a request across its resends, and
+   * a resend can choose this rank again. Thus limit the forwards of each
+   * tid, not the forward count of the request. A tid below the oldest tid
+   * of the client is complete.
+   */
+  auto& forwards = session->redirect_forwards;
+  forwards.erase(forwards.begin(),
+                 forwards.lower_bound(req->get_oldest_client_tid()));
+  auto& count = forwards[req->get_tid()];
+  if (count >= REDIRECT_MAX_FORWARDS) {
+    /* Do not close the session: the client could send the request to
+     * this rank again on a new session, with a new count.
+     */
+    dout(1) << "redirect session, dropping request " << *req << " after "
+            << unsigned(count) << " forwards" << dendl;
+    if (logger)
+      logger->inc(l_mdss_redirect_request_loop_drop);
+    return;
+  }
+  ++count;
+
+  mds_rank_t target = mds->mdsmap->get_root();
+  dout(7) << "redirect session, forwarding " << *req << " to mds." << target
+          << dendl;
+  auto f = make_message<MClientRequestForward>(req->get_tid(), target,
+                                               req->get_num_fwd() + 1, true);
+  mds->send_message_client(f, session);
+  if (mds->logger)
+    mds->logger->inc(l_mds_forward);
+  if (logger)
+    logger->inc(l_mdss_redirect_request_forward);
+
+  /* The rank requested down:drained, and the last sweep of the redirect
+   * sessions is done. The client gets the forward first, and then the
+   * CLOSE.
+   */
+  if (mds->get_want_state() == MDSMap::STATE_DRAINED)
+    close_redirect_session(session);
+}
+
+void Server::close_redirect_session(Session *session)
+{
+  ceph_assert(session->redirect_open);
+  dout(10) << __func__ << " " << session->info.inst << dendl;
+  // hold a reference: forget_redirect_session() drops the reference of the set
+  ceph::ref_t<Session> ref(session);
+  /* As for a session close: if the connection fails, the reset cleans it
+   * up. A client that did not get the CLOSE reconnects, gets a remote
+   * reset, and knows that the session is closed.
+   */
+  if (session->get_connection())
+    session->get_connection()->mark_disposable();
+  mds->send_message_client(make_message<MClientSession>(CEPH_SESSION_CLOSE), session);
+  forget_redirect_session(session);
+  if (logger)
+    logger->inc(l_mdss_redirect_session_close);
+}
+
+void Server::close_redirect_sessions()
+{
+  if (!redirect_sessions.empty()) {
+    dout(5) << __func__ << " closing " << redirect_sessions.size()
+            << " redirect sessions" << dendl;
+  }
+  while (!redirect_sessions.empty())
+    close_redirect_session(redirect_sessions.begin()->get());
+}
+
+void Server::forget_redirect_session(Session *session)
+{
+  if (!session->redirect_open)
+    return;
+  dout(10) << __func__ << " " << session->info.inst << dendl;
+  session->redirect_open = false;
+  session->redirect_forwards.clear();
+  // the set can hold the last reference: do not use the session after this
+  redirect_sessions.erase(ceph::ref_t<Session>(session));
+  if (logger)
+    logger->set(l_mdss_redirect_sessions, redirect_sessions.size());
+}
+
+void Server::clear_redirect_sessions()
+{
+  for (auto& session : redirect_sessions) {
+    session->redirect_open = false;
+    session->redirect_forwards.clear();
+  }
+  redirect_sessions.clear();
+  if (logger)
+    logger->set(l_mdss_redirect_sessions, 0);
 }
 
 void Server::handle_client_session(const cref_t<MClientSession> &m)
@@ -642,7 +946,11 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
   if (logger)
     logger->inc(l_mdss_handle_client_session);
 
+  if (session->redirect_open && handle_redirect_session(session, m))
+    return;
+
   uint64_t sseq = 0;
+  bool redirect = false;
   switch (m->get_op()) {
   case CEPH_SESSION_REQUEST_OPEN:
     if(mds->mdsmap->test_flag(CEPH_MDSMAP_REFUSE_CLIENT_SESSION)) {
@@ -658,6 +966,9 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
     if (!session->client_opened) {
       session->client_opened = true;
     }
+    // terminating_sessions does not hold a redirect session: the rank
+    // closes the redirect sessions at the end of the drain
+    redirect = session->is_closed() && redirects_session_open();
     if (session->is_closing()) {
       mdlog->wait_for_safe(
         new MDSInternalContextWrapper(mds, new C_MDS_RetryMessage(mds, m)));
@@ -666,9 +977,9 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
 	session->is_open() ||
 	session->is_stale() ||
 	session->is_killing() ||
-	terminating_sessions) {
+	(terminating_sessions && !redirect)) {
       if (m->supported_features.test(CEPHFS_FEATURE_NOTIFY_SESSION_STATE)) {
-	if (session->is_open() && !mds->is_stopping()) {
+	if (session->is_open() && !drops_session_open()) {
           dout(10) << "currently already opened" << dendl;
 
           auto reply = make_message<MClientSession>(CEPH_SESSION_OPEN,
@@ -689,8 +1000,9 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
     }
     ceph_assert(session->is_closed() || session->is_closing());
 
-    if (mds->is_stopping()) {
-      dout(10) << "mds is stopping, dropping open req" << dendl;
+    if (drops_session_open() && !redirect) {
+      dout(10) << "mds is stopping or draining and accepts no new session, "
+               << "dropping open req" << dendl;
       return;
     }
 
@@ -771,7 +1083,9 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
 
       std::string_view fs_name = mds->mdsmap->get_fs_name();
       bool client_caps_check = client_metadata.features.test(CEPHFS_FEATURE_MDS_AUTH_CAPS_CHECK);
-      if (session->auth_caps.root_squash_in_caps(fs_name) && !client_caps_check) {
+      // a redirect session does not go into the SessionMap
+      if (session->auth_caps.root_squash_in_caps(fs_name) && !client_caps_check &&
+          !redirect) {
         mds->sessionmap.add_to_broken_root_squash_clients(session);
       }
       // Special case for the 'root' metadata path; validate that the claimed
@@ -808,6 +1122,12 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
 	  session->clear();
 	  break;
 	}
+      }
+
+      if (redirect) {
+        open_redirect_session(session);
+        log_session_status("REDIRECTED", "");
+        break;
       }
 
       if (session->is_closed()) {
@@ -883,7 +1203,8 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
     break;
 
   case CEPH_SESSION_REQUEST_FLUSH_MDLOG:
-    if (mds->is_active())
+    // A rank in up:draining serves its clients until the end of the drain.
+    if (mds->is_active() || mds->is_draining())
       mdlog->flush();
     break;
 
@@ -939,7 +1260,7 @@ void Server::_session_logged(Session *session, uint64_t state_seq, bool open, ve
       ceph_assert(ls);
       session->info.prealloc_inos.subtract(inos_to_purge);
       ls->purging_inodes.insert(inos_to_purge);
-      if (mds->is_clientreplay() || mds->is_active() || mds->is_stopping())
+      if (mds->is_clientreplay() || mds->is_active() || mds->is_stopping_or_draining())
 	mdcache->purge_inodes(inos_to_purge, ls);
     }
 
@@ -1535,6 +1856,27 @@ size_t Server::apply_blocklist()
     kill_session(s, nullptr);
   }
 
+  // A redirect session has no state to kill: close its connection. The
+  // count of victims does not include it.
+  std::vector<ceph::ref_t<Session>> redirect_victims;
+  mds->objecter->with_osdmap(
+    [&](const OSDMap& o) {
+      for (const auto& session : redirect_sessions) {
+	if (o.is_blocklisted(session->info.inst.addr)) {
+	  redirect_victims.push_back(session);
+	}
+      }
+    });
+  for (const auto& session : redirect_victims) {
+    dout(10) << "apply_blocklist: closing the connection of redirect session "
+	     << session->info.inst << dendl;
+    if (auto con = session->get_connection(); con) {
+      con->mark_down();
+      con->set_priv(nullptr);
+    }
+    forget_redirect_session(session.get());
+  }
+
   dout(10) << "apply_blocklist: killed " << victims.size() << dendl;
 
   return victims.size();
@@ -1626,6 +1968,8 @@ void Server::handle_client_reconnect(const cref_t<MClientReconnect> &m)
                          " file system flag refuse_client_session is set";
     dout(0) << "client cannot reconnect when file system flag"
                " refuse_client_session is set" << dendl;
+    // the client drops the redirect session at the CLOSE
+    forget_redirect_session(session);
     auto reply = make_message<MClientSession>(CEPH_SESSION_CLOSE);
     reply->metadata["error_string"] = "client cannot reconnect when file system flag" 
                                         " refuse_client_session is set";
@@ -1635,6 +1979,8 @@ void Server::handle_client_reconnect(const cref_t<MClientReconnect> &m)
 
   if (!session->is_open()) {
     dout(0) << " ignoring msg from not-open session " << *m << dendl;
+    // the client knows that the redirect session is closed
+    forget_redirect_session(session);
     auto reply = make_message<MClientSession>(CEPH_SESSION_CLOSE);
     mds->send_message(reply, m->get_connection());
     return;
@@ -2659,6 +3005,10 @@ void Server::handle_client_request(const cref_t<MClientRequest> &req)
   Session *session = 0;
   if (req->is_a_client()) {
     session = mds->get_session(req);
+    if (session && session->redirect_open) {
+      redirect_client_request(session, req);
+      return;
+    }
     if (!session) {
       dout(5) << "no session for " << req->get_source() << ", dropping" << dendl;
     } else if ((session->is_closed() && (!mds->is_clientreplay() || !sessionclosed_isok)) ||
@@ -2774,18 +3124,27 @@ void Server::handle_client_reply(const cref_t<MClientReply> &reply)
   }
 
   // a stopping mds waits for each stray it migrates, see
-  // MDCache::shutdown_export_strays(). -EAGAIN comes from
-  // MDCache::request_forward(): the rename was not done, so migrate
-  // the stray again.
+  // MDCache::shutdown_export_strays(). A negative result tells that the
+  // rename was not done, so migrate the stray again. -EAGAIN comes from
+  // MDCache::request_forward(): migrate the stray again at once. Another
+  // error can stay for some time, for example -ENOSPC from a full
+  // stray dirfrag of the target. Then migrate the stray again in a
+  // later MDCache::shutdown_pass(), so that the two ranks do not send the
+  // request and the error with no pause.
   inodeno_t again;
   bool retry = false;
-  if (reply->get_result() == -EAGAIN && mds->is_stopping()) {
+  int r = reply->get_result();
+  if (r < 0 && mds->is_leaving()) {
     auto req = dynamic_cast<StrayManager::StrayEvalRequest*>(it->second.get());
     if (req) {
       auto dnl = req->dentry->get_projected_linkage();
       if (dnl->is_primary()) {
 	again = dnl->get_inode()->ino();
 	retry = true;
+	if (r != -EAGAIN) {
+	  dout(5) << " rename of stray " << again << " failed: "
+		  << cpp_strerror(r) << ", try again in a later pass" << dendl;
+	}
       }
     }
   }
@@ -2794,7 +3153,7 @@ void Server::handle_client_reply(const cref_t<MClientReply> &reply)
   mds->internal_client_requests.erase(it);
 
   if (retry)
-    mdcache->shutdown_export_stray_finish(again);
+    mdcache->shutdown_export_stray_finish(again, r == -EAGAIN);
 }
 
 void Server::handle_osd_map()
@@ -3042,7 +3401,7 @@ void Server::handle_peer_request(const cref_t<MMDSPeerRequest> &m)
     m->straybl.clear();
   }
 
-  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping()) {
+  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping_or_draining()) {
     dout(3) << "not clientreplay|active yet, waiting" << dendl;
     mds->wait_for_replay(new C_MDS_RetryMessage(mds, m));
     return;
@@ -3128,7 +3487,7 @@ void Server::handle_peer_request_reply(const cref_t<MMDSPeerRequest> &m)
 {
   mds_rank_t from = mds_rank_t(m->get_source().num());
   
-  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping()) {
+  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping_or_draining()) {
     metareqid_t r = m->get_reqid();
     if (!mdcache->have_uncommitted_leader(r, from)) {
       dout(10) << "handle_peer_request_reply ignoring peer reply from mds."
@@ -11259,7 +11618,7 @@ void Server::_commit_peer_rename(const MDRequestRef& mdr, int r,
     }
   }
 
-  if (migrated_stray && mds->is_stopping())
+  if (migrated_stray && mds->is_leaving())
     mdcache->shutdown_export_stray_finish(migrated_stray);
 }
 

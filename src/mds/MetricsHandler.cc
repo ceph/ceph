@@ -451,8 +451,6 @@ void MetricsHandler::handle_mds_ping(const cref_t<MMDSPing> &m) {
 void MetricsHandler::notify_mdsmap(const MDSMap &mdsmap) {
   dout(10) << dendl;
 
-  std::set<mds_rank_t> active_set;
-
   std::scoped_lock locker(lock);
 
   // reset sequence number when rank0 is unavailable or a new
@@ -461,9 +459,9 @@ void MetricsHandler::notify_mdsmap(const MDSMap &mdsmap) {
   // this also allows to cut-short metric remove operations to
   // be satisfied locally in many cases.
 
-  // update new rank0 address
-  mdsmap.get_active_mds_set(active_set);
-  if (!active_set.count((mds_rank_t)0)) {
+  // update new rank0 address. Rank 0 in up:draining has the active role:
+  // it aggregates the metrics.
+  if (!mdsmap.has_active_role((mds_rank_t)0)) {
     dout(10) << ": rank0 is unavailable" << dendl;
     addr_rank0 = boost::none;
     reset_seq();

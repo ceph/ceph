@@ -1,8 +1,10 @@
 import time
 import logging
+import threading
 import struct
 from io import BytesIO, StringIO
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
+from teuthology.exceptions import CommandFailedError
 
 log = logging.getLogger(__name__)
 
@@ -186,3 +188,123 @@ class OpenFileTable(CephFSTestCase):
 
         self.fs.wait_for_daemons()
         self.assertEqual(self.fs.get_rank(rank=0)['gid'], gid)
+
+    def test_flush_journal_during_commit(self):
+        """
+        A log segment can expire only once an open file table commit past
+        its seq is done.  Expire the newest segment, seq N, while the
+        commit for N is in flight: completing that commit must not lose
+        the segment's waiter, or the segment never expires and "flush
+        journal" never returns.
+        """
+
+        delay = 5
+        # Start from an idle journal with no commit in flight
+        self.fs.rank_tell(["flush", "journal"])
+        self.config_set('mds', 'mds_delay_oft_commit_finish_for_testing',
+                        f'{delay * 1000}')
+
+        # The first flush opens segment N and starts the commit for N
+        # without waiting for it.
+        flush1 = threading.Thread(
+            target=self.fs.rank_tell, args=(["flush", "journal"],))
+        flush1.start()
+        time.sleep(1)
+
+        # The second flush opens segment N+1 and expires segment N while
+        # the commit for N is still in flight.
+        start = time.time()
+        hung = False
+        try:
+            self.fs.rank_tell(["flush", "journal"], timeoutcmd=60)
+        except CommandFailedError as e:
+            log.info(f"second flush journal failed: {e}")
+            hung = True
+        took = time.time() - start
+        log.info(f"second flush journal took {took:.1f}s, hung={hung}")
+
+        self.config_set('mds', 'mds_delay_oft_commit_finish_for_testing', '0')
+        if hung:
+            # The expiring segment is stuck for good: get a fresh MDS.
+            self.fs.rank_fail()
+            self.fs.wait_for_daemons()
+        flush1.join(timeout=120)
+        self.assertFalse(flush1.is_alive())
+        self.assertFalse(hung, "flush journal hung waiting for a segment "
+                               "to expire")
+        # It must have waited for the in-flight commit, so the window
+        # was really open.
+        self.assertGreaterEqual(took, delay - 2)
+
+    @staticmethod
+    def _encode_anchor(ino, dirino, d_name, d_type):
+        """
+        Encode an Anchor and the empty frag list that follows it in a value
+        of the open file table.
+        """
+        name = d_name.encode()
+        body = struct.pack("<QQ", ino, dirino) + \
+            struct.pack("<I", len(name)) + name + \
+            struct.pack("<B", d_type) + \
+            struct.pack("<I", 0)  # frags
+        return struct.pack("<BBI", 2, 1, len(body)) + body + \
+            struct.pack("<I", 0)  # unused frag list
+
+    def test_prefetch_auth_hint_of_stopped_rank(self):
+        """
+        In up:rejoin, rank 0 opens the inodes of its open file table. The
+        anchor of a stray directory gives the owner rank of the directory
+        as the auth hint of the inodes in the directory. If that rank
+        stopped, it is not active and it does not come back. Rank 0 must
+        ask the active ranks, and not wait for the rank that stopped.
+        """
+
+        if len(self.mds_cluster.mds_ids) < 3:
+            self.skipTest("Require three MDSes")
+
+        self.fs.set_max_mds(3)
+        self.fs.wait_for_daemons()
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+        self.assertIn(2, self.fs.get_mds_map()['stopped'])
+
+        # Make rank 0 write its open file table.
+        p = self.mount_a.open_background("open_file")
+        def oft_written():
+            self.fs.rank_asok(["flush", "journal"], rank=0)
+            try:
+                self.fs.radosm(["stat", "mds0_openfiles.0"])
+                return True
+            except CommandFailedError:
+                return False
+        self.wait_until_true(oft_written, timeout=60)
+        self.mount_a.kill_background(p)
+        self.mount_a.umount_wait()
+
+        self.fs.fail()
+
+        # Add the anchors of a file in ~mds2/stray0. The file does not
+        # exist, so the prefetch cannot find it on a rank.
+        DT_DIR = 4
+        DT_REG = 8
+        stray_ino = 0x600 + 2 * 10 + 0  # MDS_INO_STRAY(2, 0)
+        mdsdir_ino = 0x100 + 2          # MDS_INO_MDSDIR(2)
+        file_ino = (2 + 1) << 40        # an inode number of rank 2
+        anchors = {
+            stray_ino: self._encode_anchor(stray_ino, mdsdir_ino,
+                                           "stray0", DT_DIR),
+            file_ino: self._encode_anchor(file_ino, stray_ino,
+                                          f"{file_ino:x}", DT_REG),
+        }
+        for ino, blob in anchors.items():
+            self._write_metadata_blob(
+                ["setomapval", "mds0_openfiles.0", f"{ino:x}"], blob)
+
+        # Without a fix, rank 0 waits in up:rejoin for rank 2 to be
+        # active.
+        self.fs.set_joinable()
+        try:
+            self.fs.wait_for_state('up:active', rank=0, timeout=120)
+        except RuntimeError as e:
+            self.fail(f"rank 0 did not become active: {e}")
+        self.fs.wait_for_daemons()

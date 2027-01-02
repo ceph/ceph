@@ -7,8 +7,10 @@ import time
 from teuthology.contextutil import MaxWhileTries
 from teuthology.exceptions import CommandFailedError
 from teuthology.orchestra.run import wait
+from tasks.cephfs.filesystem import ROOT_INO
 from tasks.cephfs.fuse_mount import FuseMount
 from tasks.cephfs.cephfs_test_case import CephFSTestCase, for_teuthology
+from tasks.cephfs.fragmented_root import FragmentedRoot
 
 DAMAGED_ON_START = "damaged_on_start"
 DAMAGED_ON_LS = "damaged_on_ls"
@@ -692,6 +694,55 @@ class TestDamage(CephFSTestCase):
             self.assertTrue("Input/output error" in p.stderr.getvalue())
         else:
             self.fail("command should fail")
+
+
+    def test_damaged_root_dirfrag(self):
+        """
+        That a corrupt fnode in a dirfrag of a fragmented root directory
+        makes the rank that reads the dirfrag damaged, and that
+        "cephfs-data-scan scan_frags --force-corrupt" repairs the dirfrag.
+        """
+        FragmentedRoot.configure(self)
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        root.split()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        leaf_of = root.check_spread(self)
+        self.fs.fail()
+
+        # Corrupt the fnode of a dirfrag of the root that holds entries
+        victim = leaf_of[root.files[0]]
+        leaf = [f for f in root.leaves if f['str'] == victim][0]
+        obj = self.fs.dirfrag_obj_name(ROOT_INO, leaf)
+        log.info(f"corrupting the fnode of dirfrag {victim} of the root: {obj}")
+        self.fs.radosm(["setomapheader", obj, "junk"])
+
+        # Damage to a dirfrag of the root is fatal for the rank
+        self.fs.set_joinable()
+        self.wait_until_true(lambda: self.is_marked_damaged(0), 60)
+        self.fs.fail()
+
+        # The tool does not overwrite a corrupt fnode without --force-corrupt
+        with self.assertRaises(CommandFailedError):
+            self.fs.data_scan(["scan_frags"])
+        self.fs.data_scan(["scan_frags", "--force-corrupt"])
+
+        # It may have incorrect dir stats
+        self.config_set('mds', 'mds_verify_scatter', 'false')
+        self.config_set('mds', 'mds_debug_scatterstat', 'false')
+
+        self.run_ceph_cmd('mds', 'repaired', '0')
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.assertEqual(
+            sorted(f['str'] for f in self.fs.dirfrag_leaves("/")),
+            sorted(f['str'] for f in root.leaves))
+        root.scrub(self)
+        self.mount_a.mount_wait()
+        # The new fnode keeps the dentries of the dirfrag
+        root.validate(self)
+        root.check_new_files(self)
 
 
 class TestDamageExport(CephFSTestCase):

@@ -83,6 +83,16 @@ class MDSMonitor : public PaxosService, public PaxosFSMap, protected CommandHand
    */
   bool fail_mds_gid(FSMap &fsmap, mds_gid_t gid);
 
+  /**
+   * Move the daemons that hold a rank in the draining set from up:active
+   * to up:draining. Rank 0 keeps the root inode and the active role in
+   * up:draining: it moves the dirfrags of the root directory to the other
+   * ranks.
+   *
+   * @returns true if fsmap changed
+   */
+  bool maybe_drain_ranks(FSMap &fsmap, const Filesystem& fs);
+
   bool is_leader() const override;
 
  protected:

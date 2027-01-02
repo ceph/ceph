@@ -323,6 +323,11 @@ struct ceph_mon_subscribe_ack {
 #define CEPH_MDS_STATE_ACTIVE       13 /* up, active */
 #define CEPH_MDS_STATE_STOPPING     14 /* up, but exporting metadata */
 #define CEPH_MDS_STATE_DAMAGED      15 /* rank not replayable, need repair */
+#define CEPH_MDS_STATE_DRAINING     16 /* up, exporting metadata before the
+					  rank is drained */
+#define CEPH_MDS_STATE_DRAINED      17 /* down, rank drained: no subtrees,
+					  empty log, no daemon until the
+					  drain is cleared */
 
 extern const char *ceph_mds_state_name(int s);
 

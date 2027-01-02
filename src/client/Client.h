@@ -1249,6 +1249,8 @@ protected:
   void encode_dentry_release(Dentry *dn, MetaRequest *req,
 			     mds_rank_t mds, int drop, int unless);
   mds_rank_t choose_target_mds(MetaRequest *req, Inode** phash_diri=NULL);
+  // client_debug_target_mds: the rank for each new request, or MDS_RANK_NONE
+  mds_rank_t get_debug_target_mds() const;
   void connect_mds_targets(mds_rank_t mds);
   void send_request(MetaRequest *request, MetaSession *session,
 		    bool drop_cap_releases=false);
@@ -2385,6 +2387,9 @@ private:
   int _posix_acl_permission(const InodeRef& in, const UserPerm& perms, unsigned want);
 
   mds_rank_t _get_random_up_mds() const;
+  // a random rank with the active role (up:active, or rank 0 in
+  // up:draining), if possible not in the draining set, or MDS_RANK_NONE
+  mds_rank_t _get_random_active_mds() const;
 
   int _ll_getattr(Inode *in, int caps, const UserPerm& perms);
   int _lookup_parent(Inode *in, const UserPerm& perms, Inode **parent=NULL);

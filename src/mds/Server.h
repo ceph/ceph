@@ -130,6 +130,12 @@ enum {
   l_mdss_cap_acquisition_throttle,
   l_mdss_req_getvxattr_latency,
   l_mdss_req_file_blockdiff_latency,
+  l_mdss_redirect_session_open,
+  l_mdss_redirect_request_forward,
+  l_mdss_redirect_request_drop,
+  l_mdss_redirect_request_loop_drop,
+  l_mdss_redirect_session_close,
+  l_mdss_redirect_sessions,
   l_mdss_last,
 };
 
@@ -188,7 +194,29 @@ public:
   Session *find_session_by_uuid(std::string_view uuid);
   void reclaim_session(Session *session, const cref_t<MClientReclaim> &m);
   void finish_reclaim_session(Session *session, const ref_t<MClientReclaimReply> &reply=nullptr);
+  // send the reply now, or after mds_inject_reclaim_reply_delay
+  void send_reclaim_reply(Session *session, const ref_t<MClientReclaimReply> &reply);
   void handle_client_reclaim(const cref_t<MClientReclaim> &m);
+
+  /**
+   * Sessions of a draining rank that answered the session open of a
+   * client, but keeps the session closed and out of the SessionMap and
+   * the journal (Session::redirect_open, see open_redirect_session()).
+   *
+   * Forget the session: clear the flag and drop the reference. Call it
+   * when the connection resets, or when a SessionMap session takes the
+   * place of the session on its connection.
+   */
+  void forget_redirect_session(Session *session);
+  /**
+   * Send CLOSE to each redirect session and forget it. A draining rank
+   * calls this before it requests down:drained.
+   */
+  void close_redirect_sessions();
+  /**
+   * Forget all redirect sessions with no message, when the rank shuts down.
+   */
+  void clear_redirect_sessions();
 
   void reconnect_clients(MDSContext *reconnect_done_);
   void handle_client_reconnect(const cref_t<MClientReconnect> &m);
@@ -404,6 +432,37 @@ public:
   void journal_quarantine_inode(MDRequestRef const& mdr, CInode *cur, unsigned qtine_op, QtineMgr qtine_mgr);
 
 private:
+  /**
+   * Return true if this rank drops a session open request: a rank that
+   * leaves (MDSRank::is_leaving()) and that is the root rank, that capped
+   * its log, or for which MDCache::has_auth_subtree_except_mdsdir() is
+   * false. Rank 0 in up:draining does not leave: it accepts the request.
+   */
+  bool drops_session_open() const;
+  /**
+   * Return true if this rank answers a session open request with OPEN,
+   * but keeps the session closed (a redirect session): the option
+   * mds_drain_redirect_session_open is true, the rank is in up:draining
+   * and leaves, it is not the root rank, and drops_session_open() is
+   * true. Only a new open reads the option.
+   */
+  bool redirects_session_open() const;
+  // the forwards of one request tid on a redirect session; the rank drops
+  // the request after this number
+  static constexpr uint8_t REDIRECT_MAX_FORWARDS = 2;
+  void open_redirect_session(Session *session);
+  void send_redirect_session_open(Session *session);
+  /**
+   * Handle the session message of a redirect session. Return false if the
+   * caller must handle the message as for a closed session.
+   */
+  bool handle_redirect_session(Session *session,
+                               const cref_t<MClientSession> &m);
+  void redirect_client_request(Session *session,
+                               const cref_t<MClientRequest> &req);
+  void close_redirect_session(Session *session);
+  void reclaim_target_session(Session *target, Context *send_reply);
+
   friend class MDSContinuation;
   friend class ServerContext;
   friend class ServerLogContext;
@@ -662,6 +721,9 @@ private:
 
   // record laggy clients due to laggy OSDs
   std::set<client_t> laggy_clients;
+
+  // the sessions with Session::redirect_open (see open_redirect_session())
+  std::set<ceph::ref_t<Session>> redirect_sessions;
 };
 
 static inline constexpr auto operator|(Server::RecallFlags a, Server::RecallFlags b) {

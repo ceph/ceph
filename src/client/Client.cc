@@ -1221,6 +1221,15 @@ void Client::_fragmap_remove_stopped_mds(Inode *in, mds_rank_t mds)
       in->fragmap.erase(p++);
     else
       ++p;
+  // Only a reply of the auth rank changes the replica map, so a stopped
+  // rank can stay in it. Remove the rank, and each list with no rank.
+  for (auto p = in->frag_repmap.begin(); p != in->frag_repmap.end(); ) {
+    std::erase(p->second, mds);
+    if (p->second.empty())
+      p = in->frag_repmap.erase(p);
+    else
+      ++p;
+  }
 }
 
 Inode * Client::add_update_inode(InodeStat *st, utime_t from,
@@ -2142,6 +2151,13 @@ mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
     goto out;
   }
 
+  if (mds_rank_t target = get_debug_target_mds(); target >= 0) {
+    mds = target;
+    ldout(cct, 10) << __func__ << " client_debug_target_mds is mds." << mds
+		   << dendl;
+    goto out;
+  }
+
   if (cct->_conf->client_use_random_mds)
     goto random_mds;
 
@@ -2202,6 +2218,8 @@ mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
           auto& repmap = repmapit->second;
           auto r = ceph::util::generate_random_number<uint64_t>(0, repmap.size()-1);
           mds = repmap.at(r);
+          if (phash_diri)
+            *phash_diri = in;
         }
       } else {
         auto it = in->fragmap.find(fg);
@@ -2243,14 +2261,23 @@ out:
   return mds;
 }
 
+mds_rank_t Client::get_debug_target_mds() const
+{
+  auto target = cct->_conf.get_val<int64_t>("client_debug_target_mds");
+  return target >= 0 ? mds_rank_t(target) : MDS_RANK_NONE;
+}
+
 void Client::connect_mds_targets(mds_rank_t mds)
 {
   ldout(cct, 10) << __func__ << " for mds." << mds << dendl;
   ceph_assert(mds_sessions.count(mds));
   const MDSMap::mds_info_t& info = mdsmap->get_mds_info(mds);
   for (const auto &rank : info.export_targets) {
+    // A rank that leaves can drop the session open request, and no rank
+    // exports metadata to it.
     if (mds_sessions.count(rank) == 0 &&
-	mdsmap->is_clientreplay_or_active_or_stopping(rank)) {
+	mdsmap->is_clientreplay_or_active_or_stopping(rank) &&
+	!mdsmap->is_leaving(rank)) {
       ldout(cct, 10) << "check_mds_sessions opening mds." << mds
 		     << " export target mds." << rank << dendl;
 
@@ -2435,6 +2462,8 @@ int Client::make_request(MetaRequest *request,
   if (use_mds >= 0)
     request->resend_mds = use_mds;
 
+  // the rank that the last forward of an MDS named for this request
+  mds_rank_t fwd_mds = MDS_RANK_NONE;
   MetaSessionRef session = NULL;
   while (1) {
     if (request->aborted())
@@ -2453,20 +2482,63 @@ int Client::make_request(MetaRequest *request,
     Inode *hash_diri = NULL;
     mds_rank_t mds = choose_target_mds(request, &hash_diri);
     int mds_state = (mds == MDS_RANK_NONE) ? MDSMap::STATE_NULL : mdsmap->get_state(mds);
-    if (mds_state != MDSMap::STATE_ACTIVE && mds_state != MDSMap::STATE_STOPPING) {
-      if (mds_state == MDSMap::STATE_NULL && mds >= mdsmap->get_max_mds()) {
+    if (mds_state != MDSMap::STATE_ACTIVE &&
+	mds_state != MDSMap::STATE_STOPPING &&
+	mds_state != MDSMap::STATE_DRAINING) {
+      // a drained rank has no metadata, like a stopped rank
+      if (mds_state == MDSMap::STATE_NULL &&
+	  (mds >= mdsmap->get_max_mds() || mdsmap->is_drained(mds))) {
 	if (hash_diri) {
 	  ldout(cct, 10) << " target mds." << mds << " has stopped, remove it from fragmap" << dendl;
 	  _fragmap_remove_stopped_mds(hash_diri, mds);
 	} else {
-	  ldout(cct, 10) << " target mds." << mds << " has stopped, trying a random mds" << dendl;
-	  request->resend_mds = _get_random_up_mds();
+	  mds_rank_t other = _get_random_up_mds();
+	  if (other == MDS_RANK_NONE) {
+	    // without a wait, the loop would hold client_lock, and no new
+	    // MDSMap could come in
+	    ldout(cct, 10) << " target mds." << mds << " has stopped and no mds is up, waiting for new mdsmap" << dendl;
+	    wait_on_list(waiting_for_mdsmap);
+	  } else {
+	    ldout(cct, 10) << " target mds." << mds << " has stopped, trying mds." << other << dendl;
+	    request->resend_mds = other;
+	  }
 	}
       } else {
 	ldout(cct, 10) << " target mds." << mds << " not active, waiting for new mdsmap" << dendl;
 	wait_on_list(waiting_for_mdsmap);
       }
       continue;
+    }
+
+    /* A rank that leaves (up:stopping, or up:draining of a rank other
+     * than 0) can drop a session open request until it leaves the
+     * MDSMap: a rank other than 0 accepts a session only while it has a
+     * subtree, and rank 0 in up:stopping accepts none. Rank 0 in
+     * up:draining has the active role and accepts a session. If the
+     * client has no open session with a rank that leaves and chose the
+     * rank itself (from the fragment map or at random; the callers that
+     * give use_mds also choose a random rank), send the request to a
+     * rank with the active role. That rank forwards the request to the
+     * auth rank if necessary. After a forward to the rank, open the
+     * session and wait: the rank is the auth, and an active rank would
+     * forward the request back to it. A test can send the request to
+     * the rank with client_debug_target_mds.
+     */
+    if (mds != fwd_mds && mds != get_debug_target_mds() &&
+	mdsmap->is_leaving(mds) && !have_open_session(mds)) {
+      mds_rank_t other = _get_random_active_mds();
+      if (other != MDS_RANK_NONE) {
+	ldout(cct, 10) << " target mds." << mds << " is "
+		       << ceph_mds_state_name(mds_state)
+		       << " and has no open session, trying mds." << other
+		       << dendl;
+	if (hash_diri) {
+	  // do not choose the rank from the fragment map again
+	  _fragmap_remove_stopped_mds(hash_diri, mds);
+	}
+	request->resend_mds = other;
+	continue;
+      }
     }
 
     // open a session?
@@ -2513,6 +2585,8 @@ int Client::make_request(MetaRequest *request,
     // did we get a reply?
     if (request->reply)
       break;
+    // only handle_client_request_forward() sets resend_mds during the wait
+    fwd_mds = request->resend_mds;
   }
 
   if (!request->reply) {
@@ -2831,6 +2905,9 @@ void Client::_closed_mds_session(MetaSession *s, int err, bool rejected)
   s->con->mark_down();
   s->deferred_msgs.clear();
   signal_context_list(s->waiting_for_open);
+  // no reclaim reply comes on a closed session: start_reclaim() tries again
+  if (s->reclaim_state == MetaSession::RECLAIMING)
+    signal_cond_list(waiting_for_reclaim);
   mount_cond.notify_all();
   remove_session_caps(s, err);
   kick_requests_closed(s);
@@ -3678,11 +3755,19 @@ void Client::handle_mds_map(const MConstRef<MMDSMap>& m)
 	  kick_flushing_caps(session.get());
 	  signal_context_list(session->waiting_for_open);
 	  wake_up_session_caps(session.get(), true);
+	} else if (mdsmap->is_leaving(mds) &&
+		   session->state == MetaSession::STATE_OPENING) {
+	  /* The rank leaves, so it can drop the session open request.
+	   * Rank 0 in up:draining does not leave. Wake up the
+	   * requests that wait for the session, so that they do not wait
+	   * until the rank leaves the MDSMap (see make_request()).
+	   */
+	  signal_context_list(session->waiting_for_open);
 	}
 	connect_mds_targets(mds);
       }
     } else if (newstate == MDSMap::STATE_NULL &&
-	       mds >= mdsmap->get_max_mds()) {
+	       (mds >= mdsmap->get_max_mds() || mdsmap->is_drained(mds))) {
       _closed_mds_session(session.get());
     }
   }
@@ -7930,8 +8015,9 @@ void Client::collect_and_send_global_metrics() {
   ldout(cct, 20) << __func__ << dendl;
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
 
-  /* Do not send the metrics until the MDS rank is ready */
-  if (!mdsmap->is_active((mds_rank_t)0)) {
+  /* Do not send the metrics until the MDS rank is ready. Rank 0 in
+   * up:draining has the active role and collects the metrics. */
+  if (!mdsmap->has_active_role((mds_rank_t)0)) {
     ldout(cct, 5) << __func__ << " MDS rank 0 is not ready yet -- not sending metric"
                   << dendl;
     return;
@@ -19517,6 +19603,17 @@ int Client::start_reclaim(const std::string& uuid, unsigned flags,
 
   reclaim_errno = 0;
   for (unsigned mds = 0; mds < mdsmap->get_num_in_mds(); ) {
+    /* A drained rank other than 0 stays in, but it has no daemon and no
+     * sessions. A held drained rank does not come up until the drain is
+     * cleared: do not wait for it. Rank 0 keeps its daemon and its
+     * sessions when it is drained: reclaim its sessions.
+     */
+    if (mdsmap->is_drained_down(mds)) {
+      ldout(cct, 10) << "mds." << mds << " is drained, skipping" << dendl;
+      mds++;
+      continue;
+    }
+
     if (!mdsmap->is_up(mds)) {
       ldout(cct, 10) << "mds." << mds << " not active, waiting for new mdsmap" << dendl;
       wait_on_list(waiting_for_mdsmap);
@@ -19773,6 +19870,34 @@ mds_rank_t Client::_get_random_up_mds() const
     return MDS_RANK_NONE;
   std::set<mds_rank_t>::const_iterator p = up.begin();
   for (int n = rand() % up.size(); n; n--)
+    ++p;
+  return *p;
+}
+
+mds_rank_t Client::_get_random_active_mds() const
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+
+  /* The ranks with the active role: up:active, and rank 0 in
+   * up:draining. None of them leaves. */
+  std::set<mds_rank_t> active;
+  mdsmap->get_active_role_mds_set(active);
+
+  /* Prefer a rank that is not in the draining set. Rank 0 in the draining
+   * set keeps the active role and takes requests if no other rank has it.
+   */
+  std::set<mds_rank_t> staying;
+  for (const auto& r : active) {
+    if (!mdsmap->is_drain_requested(r))
+      staying.insert(r);
+  }
+  if (!staying.empty())
+    active.swap(staying);
+
+  if (active.empty())
+    return MDS_RANK_NONE;
+  auto p = active.begin();
+  for (int n = rand() % active.size(); n; n--)
     ++p;
   return *p;
 }

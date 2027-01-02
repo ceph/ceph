@@ -845,7 +845,15 @@ class LocalCephManager(CephManager):
         self.testdir = None
         self.RADOS_CMD = [RADOS_CMD]
 
-        self.save_conf_epoch()
+        # CephTestCase.tearDown() resets the configuration to ctx.conf_epoch.
+        # teuthology saves that epoch once, when it sets up the cluster (the
+        # conf_epoch task of tasks/ceph.py). Do the same: save it only for
+        # the first LocalCephManager of the context. A test creates more
+        # managers, for example for each new file system. If such a manager
+        # saved the epoch again, the reset would keep the settings of the
+        # test.
+        if getattr(self.ctx, 'conf_epoch', None) is None:
+            self.save_conf_epoch()
 
     def get_ceph_cmd(self, **kwargs):
         return [CEPH_CMD]

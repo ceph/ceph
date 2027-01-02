@@ -1,0 +1,89 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          The new command `ceph fs drain <fs_name> <rank>` puts an MDS rank in
+          the new state `up:draining` and moves its metadata to the other
+          ranks. A drained rank other than 0 holds no MDS daemon until
+          `ceph fs clear-drain <fs_name> <rank>`. See
+          [Draining a rank](https://docs.ceph.com/en/latest/cephfs/multimds/#cephfs-drain).
+        - |
+          A drain of rank 0 moves the dirfrags of the root directory to the
+          other ranks, so that a failover of rank 0 stops fewer client
+          operations. Its MDS daemon serves clients in `up:draining` until
+          `ceph fs clear-drain <fs_name> 0`. A failover does not end the drain.
+        - |
+          The drain of rank 0 does not depend on `mds_bal_export_pin`.
+        - |
+          An MDS daemon in `up:draining` takes part in a quiesce. A quiesce
+          set delays the drain until the set ends.
+        - |
+          `ceph fs dump` shows the new rank sets `draining` and `drained`.
+          `ceph fs status` shows the states `draining` and `drained`. The new
+          health warning `FS_WITH_DRAINING_RANK` names each rank that drains
+          or is drained.
+        - |
+          While a rank drains or is drained,
+          `ceph fs set <fs_name> max_mds 1` and
+          `ceph fs set <fs_name> down true` can fail with `EBUSY`. If
+          `down true` succeeds, it clears the drains.
+        - |
+          The MDS now splits and merges the root directory by size, like
+          other directories, but not by load. Ranks other than 0 can own its
+          dirfrags. The new option `mds_bal_fragment_root` (default `true`)
+          controls the split and the merge of the root directory. Clients
+          need no change.
+        - |
+          A fragmented root directory needs the new incompat feature
+          `fragmented root directory` of the MDS map. A new file system gets
+          the feature when its first MDS daemon starts.
+        - |
+          After a split or a merge of the root directory, the MDS flushes its
+          journal, by default at most one time in 10 seconds. The developer
+          options `mds_flush_journal_after_root_fragment` and
+          `mds_flush_journal_after_root_fragment_interval` control this flush.
+        - |
+          The recovery tools `cephfs-data-scan`, `cephfs-journal-tool` and
+          `first-damage.py` now handle a fragmented root directory.
+        - |
+          Run `cephfs-data-scan scan_frags` before
+          `cephfs-data-scan scan_inodes`. `scan_frags` now repairs the
+          fragment tree of the root directory.
+        - |
+          `cephfs-data-scan scan_inodes` and `cephfs-data-scan scan_links` now
+          stop with exit status 251 when a leaf of the root directory has no
+          readable dirfrag object. An example is a lost object `1.00000000` of
+          an unfragmented root directory.
+        - |
+          If ranks other than 0 own dirfrags of the root directory, reset the
+          journal of each rank before `ceph fs reset`. See
+          [Advanced: Metadata repair tools](https://docs.ceph.com/en/latest/cephfs/disaster-recovery-experts/)
+          for the limits of a journal reset.
+    upgrade:
+      notes:
+        - |
+          Upgrade all Monitors and all MDS daemons of a file system to Vampire
+          before you run `ceph fs drain`.
+        - |
+          Clear each drain with `ceph fs clear-drain <fs_name> <rank>` before
+          a `cephadm` upgrade. Otherwise the upgrade can pause.
+        - |
+          Clients and MDS daemons older than Vampire see a draining rank as
+          `up:stopping`, but draining rank 0 as `up:active`. An older
+          `ceph-fuse` or libcephfs client can wait on a drained rank until the
+          drain is cleared.
+        - |
+          An existing file system gets the incompat feature
+          `fragmented root directory` during the MDS upgrade only while it is
+          down, or while it has one rank or no MDS daemon up and
+          `allow_standby_replay` is off.
+        - |
+          After a file system has the incompat feature
+          `fragmented root directory`, MDS daemons older than Vampire cannot
+          hold its ranks, and a downgrade is not possible. Do not run
+          `ceph fs compat <fs_name> rm_incompat 13`.
+        - |
+          Do not increase `max_mds` until all MDS daemons run Vampire. When a
+          file system gets the incompat feature `fragmented root directory`,
+          each MDS daemon of an older release in the file system stops.

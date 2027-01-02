@@ -1010,21 +1010,31 @@ void ScrubStack::handle_scrub(const cref_t<MMDSScrub> &m)
   switch (m->get_op()) {
   case MMDSScrub::OP_QUEUEDIR:
     {
+      /* The sender can have an old view of the authority of a dirfrag, for
+       * example after an export. Then this rank can have a replica of the
+       * inode and no dirfrag, or no inode if it trimmed its replica. Skip
+       * such a dirfrag: the ACK does not name it, and the sender asks the
+       * new auth rank.
+       */
       CInode *diri = mdcache->get_inode(m->get_ino());
-      ceph_assert(diri);
 
       std::vector<CDir*> dfs;
       bool has_dirty_dirfrag = false;
       MDSGatherBuilder gather(g_ceph_context);
       frag_vec_t frags;
-      diri->dirfragtree.get_leaves(frags);
+      if (diri)
+	diri->dirfragtree.get_leaves(frags);
+      else
+	dout(10) << __func__ << " no inode " << m->get_ino() << dendl;
       for (const auto& fg : m->get_frags()) {
 	for (auto f : frags) {
 	  if (!fg.contains(f)) {
 	    dout(20) << __func__ << " skipping " << f << dendl;
 	    continue;
 	  }
-	  CDir *dir = diri->get_or_open_dirfrag(mdcache, f);
+	  // Only the auth rank of the inode can open a dirfrag.
+	  CDir *dir = diri->is_auth() ? diri->get_or_open_dirfrag(mdcache, f)
+				      : diri->get_dirfrag(f);
 	  if (!dir) {
 	    dout(10) << __func__ << " no frag " << f << dendl;
 	    continue;
@@ -1294,7 +1304,12 @@ void ScrubStack::advance_scrub_status()
   } else if (mds_scrub_stats.size() > (size_t)(up_max)) {
     bool any_aborting = false;
     bool fully_acked = true;
-    for (const auto& stat : mds_scrub_stats) {
+    for (mds_rank_t rank = 0; rank < (mds_rank_t)mds_scrub_stats.size(); rank++) {
+      // A drained rank with no daemon has no metadata: it sends no stats.
+      // Rank 0 keeps its daemon when it is drained.
+      if (mds->get_mds_map()->is_drained_down(rank))
+	continue;
+      const auto& stat = mds_scrub_stats[rank];
       if (stat.aborting || stat.epoch_acked <= scrub_epoch_last_abort)
 	any_aborting = true;
       if (stat.epoch_acked != scrub_epoch) {

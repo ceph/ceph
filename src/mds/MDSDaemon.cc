@@ -995,6 +995,10 @@ void MDSDaemon::suicide()
     timer.cancel_event(tick_event);
     tick_event = 0;
   }
+  if (mds_rank) {
+    mds_rank->cancel_shutdown_tick();
+    mds_rank->cancel_queued_journal_flush();
+  }
 
   clean_up_admin_socket();
 
@@ -1192,6 +1196,9 @@ bool MDSDaemon::ms_handle_reset(Connection *con)
   if (auto session = static_cast<Session *>(priv.get()); session) {
     if (session->is_closed()) {
       dout(3) << "ms_handle_reset closing connection for session " << session->info.inst << dendl;
+      if (mds_rank) {
+        mds_rank->server->forget_redirect_session(session);
+      }
       con->mark_down();
       con->set_priv(nullptr);
     }
@@ -1220,6 +1227,9 @@ void MDSDaemon::ms_handle_remote_reset(Connection *con)
   if (auto session = static_cast<Session *>(priv.get()); session) {
     if (session->is_closed()) {
       dout(3) << "ms_handle_remote_reset closing connection for session " << session->info.inst << dendl;
+      if (mds_rank) {
+        mds_rank->server->forget_redirect_session(session);
+      }
       con->mark_down();
       con->set_priv(nullptr);
     }
@@ -1283,6 +1293,23 @@ void MDSDaemon::ms_handle_accept(Connection *con)
     // If we do hold a rank, see if this is an existing client establishing
     // a new connection, rather than a new client
     s = mds_rank->sessionmap.get_session(n);
+
+    /* A redirect session is not in the SessionMap. A reconnect of the
+     * messenger accepts the same connection again: keep its redirect
+     * session. Forget a redirect session that a SessionMap session
+     * replaces.
+     */
+    auto priv = con->get_priv();
+    if (auto old = static_cast<Session *>(priv.get());
+        old && old->redirect_open) {
+      if (!s) {
+        dout(10) << " existing redirect session " << old << " for "
+                 << old->info.inst << " con " << con << dendl;
+        s = old;
+      } else if (s != old) {
+        mds_rank->server->forget_redirect_session(old);
+      }
+    }
   }
 
   // Wire up a Session* to this connection

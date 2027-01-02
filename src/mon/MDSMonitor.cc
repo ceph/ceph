@@ -188,19 +188,14 @@ void MDSMonitor::create_pending()
 
 void MDSMonitor::assign_quiesce_db_leader(FSMap &fsmap) {
 
-  // the quiesce leader is the lowest rank with the highest state up to ACTIVE
-  auto less_leader = [](MDSMap::mds_info_t const* l, MDSMap::mds_info_t const* r) {
-    ceph_assert(l->rank != MDS_RANK_NONE);
-    ceph_assert(r->rank != MDS_RANK_NONE);
-    ceph_assert(l->state <= MDSMap::STATE_ACTIVE);
-    ceph_assert(r->state <= MDSMap::STATE_ACTIVE);
-    if (l->rank == r->rank) {
-      return l->state < r->state;
-    } else {
-      return l->rank > r->rank;
-    }
-  };
-
+  /* The members of the quiesce db cluster are the daemons in up:active,
+   * up:draining and up:stopping. A daemon of an older release in
+   * up:stopping is not a member: it does not quiesce its metadata. The
+   * leader is the member with the active role (up:active, or rank 0 in
+   * up:draining) and the lowest rank. A member that leaves (up:stopping,
+   * or up:draining of a rank other than 0) is the leader only if no
+   * member has the active role (see MDSMap::calc_quiesce_db_cluster()).
+   */
   for (const auto& [fscid, fs] : std::as_const(fsmap)) {
     auto &&mdsmap = fs.get_mds_map();
 
@@ -212,21 +207,9 @@ void MDSMonitor::assign_quiesce_db_leader(FSMap &fsmap) {
       continue;
     }
 
-    std::priority_queue<MDSMap::mds_info_t const*, std::vector<MDSMap::mds_info_t const*>, decltype(less_leader)> 
-      member_info(less_leader);
-    
+    mds_gid_t leader = MDS_GID_NONE;
     std::unordered_set<mds_gid_t> members;
-
-    for (auto&& [gid, info] : mdsmap.get_mds_info()) {
-      // if it has a rank and state <= ACTIVE, it's good enough
-      // if (info.rank != MDS_RANK_NONE && info.state <= MDSMap::STATE_ACTIVE) {
-      if (info.rank != MDS_RANK_NONE && info.state == MDSMap::STATE_ACTIVE) {
-        member_info.push(&info);
-        members.insert(info.global_id);
-      }
-    }
-
-    auto leader = member_info.empty() ? MDS_GID_NONE : member_info.top()->global_id;
+    mdsmap.calc_quiesce_db_cluster(leader, members);
 
     fsmap.modify_filesystem(fscid, [&leader, &members](auto &writable_fs) -> bool {
       return writable_fs.get_mds_map().update_quiesce_db_cluster(leader, std::move(members));
@@ -533,8 +516,32 @@ bool MDSMonitor::preprocess_beacon(MonOpRequestRef op)
 
   // is there a state change here?
   if (info.state != state) {
-    _note_beacon(m);
-    return false;
+    /* Rank 0 keeps its daemon in up:draining when it is drained. The
+     * daemon requests down:drained until it sees rank 0 in the drained
+     * set. A repeated request is not a change.
+     *
+     * The monitor holds down:drained from another rank in up:draining
+     * while a rank recovers (see prepare_beacon()). The daemon requests
+     * it again at each tick. Do not propose a new map for each request.
+     */
+    const auto fscid = fsmap.fscid_from_gid(gid);
+    bool repeated = false;
+    if (state == MDSMap::STATE_DRAINED && fscid != FS_CLUSTER_ID_NONE) {
+      const auto& mds_map = fsmap.get_filesystem(fscid).get_mds_map();
+      if (info.rank == 0 && info.state == MDSMap::STATE_DRAINING &&
+          mds_map.is_drained(0)) {
+        repeated = true;
+      } else if (mds_map.must_hold_drained_report(info)) {
+        dout(10) << "mds_beacon " << *m << " holding "
+                 << ceph_mds_state_name(state) << " of rank " << info.rank
+                 << " while a rank recovers" << dendl;
+        repeated = true;
+      }
+    }
+    if (!repeated) {
+      _note_beacon(m);
+      return false;
+    }
   }
 
   // Comparing known daemon health with m->get_health()
@@ -777,6 +784,67 @@ bool MDSMonitor::prepare_beacon(MonOpRequestRef op)
       goto evict;
     }
 
+    const auto& committed = get_fsmap();
+    if (info.state == MDSMap::STATE_DRAINING &&
+        state == MDSMap::STATE_ACTIVE &&
+        !(committed.gid_exists(gid) &&
+          committed.get_info_gid(gid).state == MDSMap::STATE_DRAINING)) {
+      // The pending map has up:draining, and its proposal can come later
+      // ("fs drain", or up:draining in place of up:active below). A daemon
+      // that saw up:draining never reports up:active: it sets the wanted
+      // state to up:draining when the map changes its state, and nothing
+      // requests up:active after that. Thus this daemon did not see the map
+      // with up:draining yet. Keep up:draining and do not fail the daemon.
+      // After the commit of up:draining, preprocess_beacon() ignores the
+      // state of a beacon from a daemon that did not see the newest map.
+      // Thus a beacon with up:active then is an invalid transition, also
+      // for rank 0: only FSMap::clear_drain() moves rank 0 from
+      // up:draining to up:active (see beacon_transition_valid()). The
+      // test below catches it.
+      dout(1) << "daemon " << gid << " (rank " << info.rank << ") reported "
+              << ceph_mds_state_name(state) << " but did not see "
+              << ceph_mds_state_name(info.state) << " yet; keeping "
+              << ceph_mds_state_name(info.state) << dendl;
+      state = MDSMap::STATE_DRAINING;
+    } else if (info.state == MDSMap::STATE_ACTIVE &&
+               state == MDSMap::STATE_DRAINING) {
+      // Only the monitor sets up:draining: a daemon reports it only after
+      // it saw it in a map. "fs clear-drain" moved rank 0 from up:draining
+      // to up:active in the pending map, and this daemon did not see that
+      // map yet. Keep up:active.
+      dout(1) << "daemon " << gid << " (rank " << info.rank << ") reported "
+              << ceph_mds_state_name(state) << " but did not see "
+              << ceph_mds_state_name(info.state) << " yet; keeping "
+              << ceph_mds_state_name(info.state) << dendl;
+      state = MDSMap::STATE_ACTIVE;
+    } else if (info.rank == 0 && state == MDSMap::STATE_DRAINED &&
+               info.state != MDSMap::STATE_STANDBY_REPLAY &&
+               !pending.get_filesystem(pending.fscid_from_gid(gid))
+                  .get_mds_map().can_rank0_report_drained()) {
+      // Rank 0 requests down:drained only in up:draining, while rank 0 is
+      // in the draining set. "fs clear-drain" ended the drain in the
+      // pending map before this request came. Ignore the request: the
+      // daemon sees the new map, and it then requests the new state.
+      dout(1) << "daemon " << gid << " (rank 0) reported "
+              << ceph_mds_state_name(state) << " after the end of the "
+              << "drain; keeping " << ceph_mds_state_name(info.state)
+              << dendl;
+      state = info.state;
+    } else if (state == MDSMap::STATE_DRAINED &&
+               info.state == MDSMap::STATE_DRAINING &&
+               pending.get_filesystem(pending.fscid_from_gid(gid))
+                  .get_mds_map().must_hold_drained_report(info)) {
+      // A rank in up:resolve, up:reconnect or up:rejoin has this rank in
+      // its recovery set, and it would wait for the drained rank with no
+      // end (see MDSMap::must_hold_drained_report()). Keep up:draining:
+      // the daemon takes part in the recovery, and it requests
+      // down:drained again at each tick.
+      dout(1) << "daemon " << gid << " (rank " << info.rank << ") reported "
+              << ceph_mds_state_name(state) << " while a rank recovers; "
+              << "keeping " << ceph_mds_state_name(info.state) << dendl;
+      state = info.state;
+    }
+
     // legal state change?
     if ((info.state == MDSMap::STATE_STANDBY && state != info.state) ||
         (info.state == MDSMap::STATE_STANDBY_REPLAY && state != info.state && state != MDSMap::STATE_DAMAGED)) {
@@ -787,8 +855,9 @@ bool MDSMonitor::prepare_beacon(MonOpRequestRef op)
            << ceph_mds_state_name(state) << ", rejecting" << dendl;
       goto evict;
     } else if (info.state != MDSMap::STATE_STANDBY && state != info.state &&
-               !MDSMap::state_transition_valid(info.state, state)) {
-      // Validate state transitions for daemons that hold a rank
+               !MDSMap::beacon_transition_valid(info.state, state,
+                                                info.rank)) {
+      // Validate state transitions for daemons that hold a rank.
       derr << "daemon " << gid << " (rank " << info.rank << ") "
            << "reported invalid state transition "
            << ceph_mds_state_name(info.state) << " -> "
@@ -840,6 +909,80 @@ bool MDSMonitor::prepare_beacon(MonOpRequestRef op)
           pending_daemon_health_rm.insert(erased_gid);
         }
       }
+    } else if (state == MDSMap::STATE_DRAINED && info.rank == 0) {
+      /* Rank 0 reports down:drained when it has no root dirfrag and no
+       * other subtree with entries. It keeps the root inode: add the rank
+       * to the drained set, and keep its daemon in up:draining. The rank
+       * stays drained until "fs clear-drain" or until its daemon leaves.
+       * The test above ignored a late request.
+       */
+      const auto fscid = pending.fscid_from_gid(gid);
+      const auto& fs = pending.get_filesystem(fscid);
+      if (fs.get_mds_map().is_drained(info.rank)) {
+        dout(10) << "rank 0 of " << fs.get_mds_map().fs_name
+                 << " is already drained" << dendl;
+      } else {
+        mon.clog->info() << info.human_name() << " finished draining rank 0"
+                         << " in filesystem " << fs.get_mds_map().fs_name
+                         << ": all dirfrags of / are on other ranks; the"
+                         << " daemon stays up:draining until 'ceph fs"
+                         << " clear-drain'";
+        auto erased = pending.drained(gid);
+        ceph_assert(erased.empty());
+      }
+    } else if (state == MDSMap::STATE_DRAINED) {
+      const auto fscid = pending.fscid_from_gid(gid);
+      const auto& fs = pending.get_filesystem(fscid);
+      const auto rank = info.rank;
+      const auto max_mds = fs.get_mds_map().get_max_mds();
+      const bool drain_requested = fs.get_mds_map().is_drain_requested(rank);
+
+      /* info.state is the state before this beacon. A daemon that was not
+       * in up:draining recovered a rank with no metadata and no drain
+       * request (MDSRank::rejoin_done()).
+       */
+      const bool was_draining = info.state == MDSMap::STATE_DRAINING;
+      CachedStackStringStream css;
+      if (was_draining) {
+        *css << info.human_name() << " finished draining rank " << rank
+             << " in filesystem " << fs.get_mds_map().fs_name;
+      } else {
+        *css << info.human_name() << " recovered rank " << rank
+             << " in filesystem " << fs.get_mds_map().fs_name
+             << " with no metadata; rank is now drained";
+      }
+      if (rank >= max_mds) {
+        // maybe_resize_cluster() stops the drained rank when it is the
+        // highest rank, also a held rank. No standby daemon starts it.
+        *css << "; max_mds is " << max_mds << ", the monitor stops the rank"
+             << " when it is the highest rank";
+      } else if (drain_requested) {
+        *css << "; rank stays drained until 'ceph fs clear-drain'";
+      } else {
+        if (was_draining) {
+          *css << "; drain was cleared,";
+        } else {
+          *css << ";";
+        }
+        if (fs.get_mds_map().joinable()) {
+          *css << " a standby daemon will start the rank";
+        } else {
+          *css << " no standby daemon starts the rank while the file system"
+               << " is not joinable";
+        }
+      }
+      mon.clog->info() << css->strv();
+
+      auto erased = pending.drained(gid);
+      erased.push_back(gid);
+
+      for (const auto& erased_gid : erased) {
+        last_beacon.erase(erased_gid);
+        if (pending_daemon_health.count(erased_gid)) {
+          pending_daemon_health.erase(erased_gid);
+          pending_daemon_health_rm.insert(erased_gid);
+        }
+      }
     } else if (state == MDSMap::STATE_DAMAGED) {
       if (!mon.osdmon()->is_writeable()) {
         dout(1) << __func__ << ": DAMAGED from rank " << info.rank
@@ -875,12 +1018,39 @@ bool MDSMonitor::prepare_beacon(MonOpRequestRef op)
 
       /* MDS expects beacon reply back */
     } else {
-      if (info.state != MDSMap::STATE_ACTIVE && state == MDSMap::STATE_ACTIVE) {
+      // Only a daemon that holds a rank reports these states. A standby
+      // daemon also comes here, and it has no file system.
+      if (state == MDSMap::STATE_ACTIVE || state == MDSMap::STATE_DRAINING) {
         const auto& fscid = pending.fscid_from_gid(gid);
         const auto& fs = pending.get_filesystem(fscid);
-        mon.clog->info() << info.human_name() << " is now active in "
-                          << "filesystem " << fs.get_mds_map().fs_name << " as rank "
-                          << info.rank;
+        if (state == MDSMap::STATE_ACTIVE &&
+            fs.get_mds_map().is_drain_requested(info.rank) &&
+            info.can_drain() &&
+            info.state != MDSMap::STATE_ACTIVE &&
+            MDSMap::state_transition_valid(info.state,
+                                           MDSMap::STATE_DRAINING,
+                                           info.rank)) {
+          // A rank in the draining set drains as soon as it can serve
+          // metadata: it never goes to up:active. Rank 0 has the active
+          // role in up:draining: it keeps the root inode and moves the
+          // dirfrags of the root directory to the other ranks. A daemon in
+          // up:starting or up:creating goes to up:active first, and
+          // maybe_drain_ranks() drains it when up:active is committed.
+          dout(1) << "rank " << info.rank << " is in the draining set, "
+                  << "setting " << ceph_mds_state_name(MDSMap::STATE_DRAINING)
+                  << " in place of " << ceph_mds_state_name(state) << dendl;
+          state = MDSMap::STATE_DRAINING;
+        }
+
+        if (info.state != MDSMap::STATE_DRAINING && state == MDSMap::STATE_DRAINING) {
+          mon.clog->info() << info.human_name() << " is now draining in "
+                            << "filesystem " << fs.get_mds_map().fs_name << " as rank "
+                            << info.rank;
+        } else if (info.state != MDSMap::STATE_ACTIVE && state == MDSMap::STATE_ACTIVE) {
+          mon.clog->info() << info.human_name() << " is now active in "
+                            << "filesystem " << fs.get_mds_map().fs_name << " as rank "
+                            << info.rank;
+        }
       }
 
       // Made it through special cases and validations, record the
@@ -969,8 +1139,11 @@ void MDSMonitor::_updated(MonOpRequestRef op)
 		     << m->get_orig_source_addrs() << " "
 		     << ceph_mds_state_name(m->get_state());
 
-  if (m->get_state() == MDSMap::STATE_STOPPED) {
+  if ((m->get_state() == MDSMap::STATE_STOPPED ||
+       m->get_state() == MDSMap::STATE_DRAINED) &&
+      !fsmap.gid_exists(m->get_global_id())) {
     // send the map manually (they're out of the map, so they won't get it automatic)
+    // Rank 0 keeps its daemon when it is drained: it gets the beacon reply.
     auto m = make_message<MMDSMap>(mon.monmap->fsid, MDSMap::create_null_mdsmap());
     mon.send_reply(op, m.detach());
   } else {
@@ -2141,6 +2314,7 @@ int MDSMonitor::print_nodes(Formatter *f)
  * If a cluster is undersized (with respect to max_mds), then
  * attempt to find daemons to grow it. If the cluster is oversized
  * (with respect to max_mds) then shrink it by stopping its highest rank.
+ * Also start a standby in a drained rank below max_mds that is not held.
  */
 bool MDSMonitor::maybe_resize_cluster(FSMap &fsmap, const Filesystem& fs)
 {
@@ -2163,9 +2337,38 @@ bool MDSMonitor::maybe_resize_cluster(FSMap &fsmap, const Filesystem& fs)
     return false;
   }
 
+  if (in <= max && !mds_map.test_flag(CEPH_MDSMAP_NOT_JOINABLE)) {
+    /* A drained rank that is not held (its drain was cleared) gets a
+     * standby. The rank has an empty journal and no metadata, so it starts
+     * in up:starting, like a stopped rank.
+     */
+    std::set<mds_rank_t> drained;
+    mds_map.get_drained_down_mds_set(drained);
+    for (const auto& rank : drained) {
+      if (rank >= max || mds_map.is_drain_requested(rank)) {
+        continue;
+      }
+      auto info = fsmap.find_replacement_for({fscid, rank});
+      if (!info) {
+        return false;
+      }
+      dout(1) << "assigned standby " << info->addrs
+              << " to start drained mds." << rank << dendl;
+      mon.clog->info() << info->human_name() << " assigned to "
+                           "filesystem " << mds_map.fs_name << " to start "
+                           "drained rank " << rank;
+      fsmap.promote(info->global_id, fscid, rank);
+      return true;
+    }
+  }
+
   if (in < max && !mds_map.test_flag(CEPH_MDSMAP_NOT_JOINABLE)) {
     mds_rank_t mds = mds_rank_t(0);
-    while (mds_map.is_in(mds)) {
+    // Select the lowest rank that is not up, not failed and not drained.
+    // The loop above starts a drained rank that is not held. A rank that
+    // "mds rmfailed" removed from the failed set is in "in" with no daemon:
+    // this loop selects it, and a standby creates it again.
+    while (mds_map.is_in(mds) || mds_map.is_drained(mds)) {
       mds++;
     }
     auto info = fsmap.find_replacement_for({fscid, mds});
@@ -2182,9 +2385,35 @@ bool MDSMonitor::maybe_resize_cluster(FSMap &fsmap, const Filesystem& fs)
     fsmap.promote(info->global_id, fscid, mds);
     return true;
   } else if (in > max) {
-    mds_rank_t target = in - 1;
-    const auto &info = mds_map.get_info(target);
+    mds_rank_t target = mds_map.get_last_in_mds();
+    if (mds_map.is_drained_down(target)) {
+      /* A drained rank has no metadata and no daemon: stop it at once. */
+      dout(1) << "stopping drained rank " << target << dendl;
+      mon.clog->info() << "drained rank " << target << " of filesystem "
+                       << mds_map.fs_name << " is now stopped (max_mds is "
+                       << max << ")";
+      fsmap.stop_drained(fscid, target);
+      return true;
+    }
+    // After "mds rmfailed", the target can be in "in" with no daemon:
+    // get_info() is valid only for a rank that is up.
     if (mds_map.is_active(target)) {
+      const auto &info = mds_map.get_info(target);
+      /* Propose up:stopping only after up:active is committed, as
+       * maybe_drain_ranks() does for up:draining. "fs set down true"
+       * moves rank 0 from up:draining to up:active in the pending map
+       * (FSMap::clear_drain()). The transition from up:draining to
+       * up:stopping is not valid: a daemon that misses the epoch with
+       * up:active respawns.
+       */
+      const auto& committed = get_fsmap();
+      if (!committed.gid_exists(info.global_id) ||
+          committed.get_info_gid(info.global_id).state !=
+            MDSMap::STATE_ACTIVE) {
+        dout(10) << "rank " << target << " is not active in the committed "
+                 << "map yet; skipping its stop" << dendl;
+        return false;
+      }
       dout(1) << "stopping " << target << dendl;
       mon.clog->info() << "stopping " << info.human_name();
       auto f = [](auto& info) {
@@ -2201,6 +2430,48 @@ bool MDSMonitor::maybe_resize_cluster(FSMap &fsmap, const Filesystem& fs)
   return false;
 }
 
+
+bool MDSMonitor::maybe_drain_ranks(FSMap &fsmap, const Filesystem& fs)
+{
+  auto& mds_map = fs.get_mds_map();
+  bool changed = false;
+
+  for (const auto& [gid, info] : mds_map.get_mds_info()) {
+    /* Rank 0 keeps the root inode and the active role in up:draining: it
+     * moves the dirfrags of the root directory to the other ranks. */
+    if (info.state == MDSMap::STATE_ACTIVE &&
+        mds_map.is_drain_requested(info.rank)) {
+      if (!info.can_drain()) {
+        dout(5) << "rank " << info.rank << " is in the draining set but "
+                << info.human_name() << " cannot drain" << dendl;
+        continue;
+      }
+      /* Propose up:draining only after up:active is committed: the
+       * transition from up:starting or up:creating to up:draining is not
+       * valid. A daemon that misses the epoch with up:active sees that
+       * transition and respawns, as for up:stopping.
+       */
+      const auto& committed = get_fsmap();
+      if (!committed.gid_exists(gid) ||
+          committed.get_info_gid(gid).state != MDSMap::STATE_ACTIVE) {
+        dout(10) << "rank " << info.rank << " is in the draining set but "
+                 << info.human_name() << " is not active in the committed "
+                 << "map yet" << dendl;
+        continue;
+      }
+      dout(1) << "draining rank " << info.rank << " (" << info.human_name()
+              << ")" << dendl;
+      mon.clog->info() << info.human_name() << " is now draining in "
+                       << "filesystem " << mds_map.fs_name << " as rank "
+                       << info.rank;
+      fsmap.modify_daemon(gid, [](auto& info) {
+        info.state = MDSMap::STATE_DRAINING;
+      });
+      changed = true;
+    }
+  }
+  return changed;
+}
 
 /**
  * Fail a daemon and replace it with a suitable standby.
@@ -2379,7 +2650,9 @@ bool MDSMonitor::check_health(FSMap& fsmap, bool* propose_osdmap)
           if (state == MDSMap::STATE_STANDBY_REPLAY) {
             auto avoid_addrs = get_rank_addrs(fs, rank);
             rep_info = fsmap.get_available_standby(fs, avoid_addrs);
-          } else if (state == MDSMap::STATE_ACTIVE) {
+          } else if (MDSMap::state_has_active_role(state, rank)) {
+            // rank 0 in up:draining has the active role: is_resizeable()
+            // is true for it
             rep_info = fsmap.find_replacement_for({fscid, rank});
           } else {
             /* N.B. !is_degraded() */
@@ -2561,6 +2834,11 @@ void MDSMonitor::tick()
   /* Resize the cluster according to max_mds. */
   for ([[maybe_unused]] const auto& [fscid, fs] : std::as_const(pending)) {
     do_propose |= maybe_resize_cluster(pending, fs);
+  }
+
+  /* Drain the ranks in the draining set. */
+  for ([[maybe_unused]] const auto& [fscid, fs] : std::as_const(pending)) {
+    do_propose |= maybe_drain_ranks(pending, fs);
   }
 
   /* Replace any failed ranks. */

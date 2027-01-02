@@ -829,6 +829,11 @@ void MetricAggregator::notify_mdsmap(const MDSMap &mdsmap) {
   std::scoped_lock locker(lock);
   std::set<mds_rank_t> current_active;
   mdsmap.get_active_mds_set(current_active);
+  // A rank in up:draining serves its clients until the end of the drain:
+  // keep its metrics and its ping until it leaves the map.
+  std::set<mds_rank_t> draining;
+  mdsmap.get_mds_set(draining, MDSMap::STATE_DRAINING);
+  current_active.insert(draining.begin(), draining.end());
 
   std::set<mds_rank_t> active_set;
   boost::copy(active_rank_addrs | boost::adaptors::map_keys,

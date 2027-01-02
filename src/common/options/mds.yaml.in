@@ -284,6 +284,29 @@ options:
   services:
   - mds
   with_legacy: true
+- name: mds_drain_redirect_session_open
+  type: bool
+  level: advanced
+  desc: answer a new client session on a draining rank that accepts no session
+  long_desc: At the end of a drain, a rank other than 0 accepts no new client
+    session. If this option is true, the rank answers the session open
+    request of a client, but keeps no session state and writes nothing to its
+    journal. The rank forwards each request of the client to rank 0. It drops
+    a request that it forwarded 2 times, and the request waits until the rank
+    closes the session. The rank closes these sessions at the end of the
+    drain. The perf counters redirect_session_open, redirect_request_forward,
+    redirect_request_drop, redirect_request_loop_drop, redirect_session_close
+    and redirect_sessions of mds_server count them. If this option is false,
+    the rank drops the session open request, and the client waits. The wait
+    of a kernel client does not end when the rank is drained. A request
+    waits until the rank is active again, and a new mount waits at most for
+    its mount_timeout. A change applies only to the next session open
+    requests.
+  default: true
+  services:
+  - mds
+  flags:
+  - runtime
 # how many sessions should I try to load/store in a single OMAP operation?
 - name: mds_sessionmap_keys_per_op
   type: uint
@@ -739,6 +762,11 @@ options:
   type: bool
   level: advanced
   desc: allow setting directory export pins to particular ranks
+  long_desc: If this option is false, the MDS ignores the export pins
+    (ceph.dir.pin) and the ephemeral pins. The option does not apply to the
+    dirfrags of the root directory, because no operator can pin them. The
+    MDS moves them to the other ranks during a drain of rank 0, and back to
+    rank 0 when the drain is cleared, also if this option is false.
   default: true
   services:
   - mds
@@ -953,6 +981,27 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_bal_fragment_root
+  type: bool
+  level: advanced
+  desc: let the balancer split and merge the root directory
+  long_desc: If this option is true, the balancer splits and merges the
+    dirfrags of the root directory by size, like other directories. Unlike
+    other directories, the root does not split by load, because each
+    dirfrag of the root stays on the root rank while rank 0 does not
+    drain. If this option is false, the balancer does not split or merge
+    the root directory. The option has an effect only if the MDSMap has the
+    incompat feature "fragmented root directory". The drain of rank 0 and
+    the "dirfrag split" and "dirfrag merge" commands do not depend on it.
+  default: true
+  services:
+  - mds
+  flags:
+  - runtime
+  see_also:
+  - mds_bal_fragment_dirs
+  - mds_bal_split_size
+  - mds_bal_merge_size
 - name: mds_bal_idle_threshold
   type: float
   level: advanced
@@ -1176,6 +1225,45 @@ options:
   fmt_desc: Ceph will verify directory fragmentation invariants
     when convenient (developers only).
   with_legacy: true
+- name: mds_flush_journal_after_root_fragment
+  type: bool
+  level: dev
+  desc: flush the journal when the dirfrags of the root directory change
+  long_desc: An MDS rank flushes its journal when a fragment operation on the
+    root directory ends, when the root rank gathers a change of the fragment
+    tree of the root directory, when a rank learns of a fragment operation on
+    the root directory, and when a rank exports a dirfrag of the root
+    directory. Then the root inode object has the current fragment tree, and
+    the journal has no events of the old dirfrags. Tests set this option to
+    false to keep the fragment tree only in the journal. When the option
+    becomes false, a queued flush does not start, and a flush that runs
+    continues to its end.
+  default: true
+  services:
+  - mds
+  flags:
+  - runtime
+  see_also:
+  - mds_flush_journal_after_root_fragment_interval
+- name: mds_flush_journal_after_root_fragment_interval
+  type: secs
+  level: dev
+  desc: minimum interval between two journal flushes after a change of the
+    dirfrags of the root directory
+  long_desc: An MDS rank starts a journal flush of
+    mds_flush_journal_after_root_fragment no earlier than this interval after
+    the end of its last such flush. A request in the interval starts one flush
+    when the interval ends, unless mds_flush_journal_after_root_fragment is
+    false at that time. The first flush after a quiet time starts
+    immediately. 0 means no interval.
+  default: 10
+  min: 0
+  services:
+  - mds
+  flags:
+  - runtime
+  see_also:
+  - mds_flush_journal_after_root_fragment
 - name: mds_debug_auth_pins
   type: bool
   level: dev
@@ -1686,6 +1774,33 @@ options:
   default: 0
   services:
   - mds
+- name: mds_inject_reclaim_reply_delay
+  type: float
+  level: dev
+  desc: delay (in seconds) the reply to a client session reclaim request
+  long_desc: Testing only. The MDS completes the reclaim but sends the reply
+    to the client only after this delay. If the session of the client is no
+    longer open after the delay, the MDS does not send the reply.
+  default: 0
+  services:
+  - mds
+  flags:
+  - runtime
+- name: mds_inject_drain_hold
+  type: uint
+  level: dev
+  desc: keep a draining rank in up:draining at the end of its drain
+  long_desc: Testing only. A rank other than 0 that drains does all the work
+    of the drain, and then does not request down:drained while the option is
+    not 0. With 1, MDSRank::shutdown_tick() does not call
+    MDSRank::stopping_done() and runs again after 0.5 seconds. With 2,
+    MDSRank::stopping_done() runs at each tick and returns before it requests
+    down:drained. Set the option to 0 to end the drain.
+  default: 0
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_inject_rename_forward
   type: bool
   level: dev
@@ -1931,6 +2046,16 @@ options:
   default: 1000
   services:
   - mds
+- name: mds_delay_oft_commit_finish_for_testing
+  type: millisecs
+  level: dev
+  desc: Delay the completion of each open file table commit
+  long_desc: Delay the completion of each open file table commit by this long after its writes are done, so that the journal can open and expire new log segments while the commit is still in flight. Used to reproduce https://tracker.ceph.com/issues/84633.
+  default: 0
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_delay_journal_replay_for_testing
   type: millisecs
   level: dev

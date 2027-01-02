@@ -1,0 +1,16 @@
+overrides:
+  ceph:
+    log-ignorelist:
+      - Replacing daemon mds
+      - FS_WITH_DRAINING_RANK
+      - draining or drained
+      - slow request
+      - Error loading MDS rank
+      - Error recovering journal
+      - \(MDS_TRIM\)
+      - evicting unresponsive client
+tasks:
+- cephfs_test_runner:
+    fail_on_skip: false
+    modules:
+      - tasks.cephfs.test_mds_drain

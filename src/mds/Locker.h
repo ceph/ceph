@@ -149,6 +149,7 @@ public:
 
   void scatter_tick();
   void scatter_nudge(ScatterLock *lock, MDSContext *c, bool forcelockchange=false);
+  bool defer_nudge_for_export(CInode *in);
 
   void mark_updated_scatterlock(ScatterLock *lock);
 

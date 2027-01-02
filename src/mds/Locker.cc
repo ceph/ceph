@@ -3510,7 +3510,7 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
 	  << " flags 0x" << std::hex << m->flags << std::dec << dendl;
 
   Session *session = mds->get_session(m);
-  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping()) {
+  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping_or_draining()) {
     if (!session) {
       dout(5) << " no session, dropping " << *m << dendl;
       return;
@@ -4385,7 +4385,7 @@ void Locker::handle_client_cap_release(const cref_t<MClientCapRelease> &m)
   client_t client = m->get_source().num();
   dout(10) << "handle_client_cap_release " << *m << dendl;
 
-  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping()) {
+  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping_or_draining()) {
     mds->wait_for_replay(new C_MDS_RetryMessage(mds, m));
     return;
   }
@@ -4829,7 +4829,7 @@ SimpleLock *Locker::get_lock(int lock_type, const MDSCacheObjectInfo &info)
 void Locker::handle_lock(const cref_t<MLock> &m)
 {
   // nobody should be talking to us during recovery.
-  ceph_assert(mds->is_rejoin() || mds->is_clientreplay() || mds->is_active() || mds->is_stopping());
+  ceph_assert(mds->is_rejoin() || mds->is_clientreplay() || mds->is_active() || mds->is_stopping_or_draining());
 
   SimpleLock *lock = get_lock(m->get_lock_type(), m->get_object_info());
   if (!lock) {
@@ -5461,6 +5461,20 @@ void Locker::scatter_writebehind_finish(ScatterLock *lock, MutationRef& mut)
   if (lock->is_stable())
     lock->finish_waiters(ScatterLock::WAIT_STABLE);
 
+  /* The root rank gathered a change of the fragment tree of the root from
+   * another rank, for example a split or a merge of a dirfrag of the
+   * root that the other rank owns, or the resolve after a journal reset
+   * changed the tree (MDCache::mark_root_fragtree_dirty()). The root
+   * inode object gets the new fragment tree only when the log segment of
+   * this event expires. A root rank with little work can keep the segment
+   * for a long time, so flush the journal. The event is safe and the root
+   * inode is dirty in its segment here.
+   */
+  if (lock->get_type() == CEPH_LOCK_IDFT && in->is_root()) {
+    mds->mdcache->queue_root_journal_flush(
+      "fragment tree of the root directory changed");
+  }
+
   //scatter_eval_gather(lock);
 }
 
@@ -5537,6 +5551,40 @@ void Locker::mark_updated_scatterlock(ScatterLock *lock)
   }
 }
 
+/* A periodic nudge of a scatterlock of the inode can cancel an export of
+ * a dirfrag of the inode.
+ *
+ * Migrator::export_frozen() must get a wrlock on the filelock and the
+ * nestlock of the inode of the subtree root. It only tries once and
+ * cancels the export when a lock is in a change, for example a replica
+ * in (inest lock flushing) after a nudge. scatter_nudge() does not nudge
+ * an inode in a frozen tree, but the inode of the subtree root is outside
+ * the tree.
+ *
+ * A freeze under client load completes when the journal write of the log
+ * flush of a tick commits, because the commit releases the last auth pin.
+ * scatter_tick() runs in the same tick, and a dirty lock comes back to the
+ * queue on each tick. Thus the nudge can cancel each retry of the export.
+ * A stopping rank exports its subtrees again on each tick, and its nudge
+ * can start a lock change just before the export starts. Thus a stopping
+ * rank also defers the nudge for all of its subtree roots, except its MDS
+ * directory, which it does not export.
+ *
+ * The deferral is safe: a nudge only pushes the dirty fragstat and rstat
+ * up early. A lock change that a request needs is not deferred, and the
+ * dirty fnode moves with the exported dirfrag.
+ */
+bool Locker::defer_nudge_for_export(CInode *in)
+{
+  for (const auto& dir : in->get_dirfrags()) {
+    if (dir->is_auth() && dir->is_subtree_root() &&
+        (dir->is_exporting() || (mds->is_leaving() && !in->is_mdsdir()))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /*
  * this is called by scatter_tick and LogSegment::try_to_trim() when
  * trying to flush dirty scattered data (i.e. updated fnode) back to
@@ -5555,6 +5603,14 @@ void Locker::scatter_nudge(ScatterLock *lock, MDSContext *c, bool forcelockchang
       p->add_waiter(MDSCacheObject::WAIT_UNFREEZE, c);
     else if (lock->is_dirty())
       // just requeue.  not ideal.. starvation prone..
+      updated_scatterlocks.push_back(lock->get_updated_item());
+    return;
+  }
+
+  if (!c && defer_nudge_for_export(p)) {
+    dout(10) << "scatter_nudge deferred for an export of a subtree of "
+             << *p << dendl;
+    if (lock->is_dirty())
       updated_scatterlocks.push_back(lock->get_updated_item());
     return;
   }

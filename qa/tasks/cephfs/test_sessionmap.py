@@ -2,8 +2,11 @@ import time
 import json
 import logging
 
+from io import StringIO
+
 from tasks.cephfs.fuse_mount import FuseMount
 from teuthology.exceptions import CommandFailedError
+from teuthology.orchestra import run
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 
 log = logging.getLogger(__name__)
@@ -273,3 +276,63 @@ class TestSessionMap(CephFSTestCase):
 
         self.mount_a.kill_cleanup()
         self.mount_a.mount_wait()
+
+    def test_reclaim_session_closed_by_stopping_rank(self):
+        """
+        That a session reclaim ends when the MDS closes the session after
+        the session open reply and before the reclaim reply.
+
+        The program ceph_test_libcephfs_reclaim (test LibCephFS.ReclaimReset)
+        starts a child client that reclaims a session that does not exist.
+        The child opens a session with each rank, and sends a reclaim
+        request on each session. Rank 1 delays its reclaim reply by 60 s
+        (mds_inject_reclaim_reply_delay). While the child waits for the
+        reply, the test stops rank 1. The stopping rank closes the session
+        and drops the delayed reply. The child must then retry the reclaim
+        and get -ENOENT, as the program expects.
+        """
+        delay = 60
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+        rank1 = self.fs.get_rank(rank=1, status=status)['name']
+        self.config_set(f"mds.{rank1}", 'mds_inject_reclaim_reply_delay', delay)
+
+        def delay_set():
+            out = self.fs.mds_asok(['config', 'get', 'mds_inject_reclaim_reply_delay'],
+                                   mds_id=rank1)
+            return float(out['mds_inject_reclaim_reply_delay']) == delay
+        self.wait_until_true(delay_set, timeout=30, period=1)
+
+        # On a timeout, "timeout" kills its process group. The group also
+        # has the child client of the program, which also waits.
+        limit = 180
+        p = self.mount_a.client_remote.run(
+            args=["timeout", "-k", "10", str(limit), "ceph_test_libcephfs_reclaim",
+                  "--gtest_filter=LibCephFS.ReclaimReset"],
+            wait=False, stdin=run.PIPE, stdout=StringIO(), stderr=StringIO(),
+            check_status=False)
+        # a test that fails waits until "timeout" ends the program
+        self.addCleanup(lambda: self.wait_until_true(
+            lambda: p.finished, timeout=limit + 30, period=1))
+
+        # Only a session that opens before a mount has no "root" in its
+        # metadata: this is the session of the child reclaim.
+        def reclaim_session_open():
+            sessions = self.fs.mds_asok(['session', 'ls'], mds_id=rank1)
+            return any(s['state'] == 'open' and
+                       'root' not in s['client_metadata'] for s in sessions)
+        self.wait_until_true(reclaim_session_open, timeout=60, period=1)
+
+        t0 = time.monotonic()
+        self.fs.set_max_mds(1)
+        self.fs.wait_for_daemons(timeout=delay)
+        elapsed = time.monotonic() - t0
+        # the session closed before rank 1 sent the delayed reply
+        self.assertLess(elapsed, delay)
+
+        self.wait_until_true(lambda: p.finished, timeout=120, period=1)
+        p.wait()
+        log.info(f"ceph_test_libcephfs_reclaim: {p.stdout.getvalue()}")
+        self.assertEqual(p.exitstatus, 0,
+                         f"exit status {p.exitstatus} (124: timeout): "
+                         f"{p.stderr.getvalue()}")
