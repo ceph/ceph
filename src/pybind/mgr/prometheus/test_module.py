@@ -515,6 +515,40 @@ MOCK_HW_FULLREPORT = {
 }
 
 
+class CephadmDaemonStatusTest(TestCase):
+    def setUp(self):
+        self.module = mock.MagicMock(spec=Module)
+        self.module.log = mock.MagicMock()
+        self.metric = mock.MagicMock()
+        self.module.metrics = {'cephadm_daemon_status': self.metric}
+
+    def test_no_orchestrator_does_not_log_error(self):
+        from orchestrator import NoOrchestrator
+
+        self.module.list_daemons.side_effect = NoOrchestrator()
+        Module.set_cephadm_daemon_status_metrics(self.module)
+
+        self.module.log.error.assert_not_called()
+        self.metric.set.assert_not_called()
+
+    def test_daemon_status_is_exported(self):
+        from orchestrator import OrchResult
+
+        daemon = mock.Mock(daemon_type='osd', daemon_name='osd.1', hostname='host1', status=1)
+        daemon.service_name.return_value = 'osd'
+        self.module.list_daemons.return_value = OrchResult([daemon])
+        Module.set_cephadm_daemon_status_metrics(self.module)
+
+        self.metric.set.assert_called_once_with(1, ('osd', 'osd.1', 'host1', 'osd'))
+
+    def test_backend_error_is_logged(self):
+        self.module.list_daemons.side_effect = RuntimeError('backend failure')
+        Module.set_cephadm_daemon_status_metrics(self.module)
+
+        self.module.log.error.assert_called_once_with(
+            'Failed to collect cephadm daemon status: backend failure')
+
+
 class HardwareMetricsTest(TestCase):
     """Tests for hardware metrics processing from node-proxy fullreport data."""
 
