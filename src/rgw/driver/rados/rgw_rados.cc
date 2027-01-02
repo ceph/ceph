@@ -4659,7 +4659,7 @@ int RGWRados::stat_remote_obj(const DoutPrefixProvider *dpp,
                             dest_mtime_weight.zone_short_id, dest_mtime_weight.pg_ver,
                             prepend_meta, get_op, rgwx_stat,
                             sync_manifest, skip_decrypt, nullptr, sync_cloudtiered,
-                            true, &cb, &in_stream_req);
+                            false /* copy_object */, true, &cb, &in_stream_req);
     if (ret < 0) {
       return ret;
     }
@@ -4916,6 +4916,10 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
   obj_time_weight dest_mtime_weight;
   rgw_zone_set_entry dst_zone_trace(svc.zone->get_zone().id, dest_bucket_info.bucket.get_key());
 
+  // only replication has a source trace entry. the source zone has to check
+  // different permissions for a user's CopyObject
+  const bool copy_object = !source_trace_entry;
+
   if (copy_if_newer) {
     /* need to get mtime for destination */
     ret = get_obj_state(rctx.dpp, &dest_obj_ctx, dest_bucket_info, stat_dest_obj, &dest_state, &manifest, stat_follow_olh, rctx.y);
@@ -4941,7 +4945,7 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
     ret = conn->get_obj(rctx.dpp, user_id, perm_check_uid, info, src_obj, pmod, unmod_ptr,
                         dest_mtime_weight.zone_short_id, dest_mtime_weight.pg_ver, prepend_meta, get_op, rgwx_stat,
                         sync_manifest, skip_decrypt, &dst_zone_trace,
-                        sync_cloudtiered, true,
+                        sync_cloudtiered, copy_object, true,
                         &cb, &in_stream_req);
     if (ret < 0) {
       goto set_err_state;

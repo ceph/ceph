@@ -7018,6 +7018,65 @@ def test_copy_obj_perm_check_between_zonegroups(zonegroup):
         except ClientError as e:
             assert e.response['Error']['Code'] == 'AccessDenied'
 
+@run_per_zonegroup
+def test_copy_obj_source_policy_between_zonegroups(zonegroup):
+    if len(realm.current_period.zonegroups) < 2:
+        raise SkipTest('need at least 2 zonegroups to run this test')
+
+    source_zone = ZonegroupConns(zonegroup).non_account_rw_zones[0]
+    source_bucket = source_zone.create_bucket(gen_bucket_name())
+
+    objname = 'dummy'
+    source_zone.s3_client.put_object(Bucket=source_bucket.name, Key=objname, Body='foo')
+
+    def statement(effect, actions):
+        return {
+            'Effect': effect,
+            'Principal': {'AWS': [f'arn:aws:iam:::user/{non_account_alt_user.id}']},
+            'Action': actions,
+            'Resource': f'arn:aws:s3:::{source_bucket.name}/*',
+        }
+
+    # (statements, whether the copy is allowed)
+    policies = [
+        # s3:GetObjectVersionForReplication is allowed here, but only
+        # s3:GetObject counts for a copy
+        ([statement('Allow', 's3:*'), statement('Deny', 's3:GetObject')], False),
+        ([statement('Allow', ['s3:GetObjectVersionForReplication', 's3:GetObjectAcl'])], False),
+        ([statement('Allow', ['s3:GetObject', 's3:GetObjectAcl'])], True),
+        ([statement('Allow', 's3:*')], True),
+    ]
+
+    for zg in realm.current_period.zonegroups:
+        if zg.name == zonegroup.name:
+            continue
+
+        dest_zone = ZonegroupConns(zg).non_account_alt_rw_zones[0]
+        dest_bucket = dest_zone.create_bucket(gen_bucket_name())
+
+        for statements, allowed in policies:
+            source_zone.s3_client.put_bucket_policy(
+                Bucket=source_bucket.name,
+                Policy=json.dumps({'Version': '2012-10-17', 'Statement': statements}))
+            realm_meta_checkpoint(realm)
+
+            def copy():
+                dest_zone.s3_client.copy_object(
+                    Bucket=dest_bucket.name,
+                    CopySource={'Bucket': source_bucket.name, 'Key': objname},
+                    Key=objname)
+
+            if allowed:
+                copy()
+                response = dest_zone.s3_client.get_object(Bucket=dest_bucket.name, Key=objname)
+                assert_equal(response['Body'].read().decode('utf-8'), 'foo')
+            else:
+                try:
+                    copy()
+                    assert False, "Expected AccessDenied error"
+                except ClientError as e:
+                    assert e.response['Error']['Code'] == 'AccessDenied'
+
 
 def test_object_lock_sync():
     lock_config = {
