@@ -389,7 +389,7 @@ FrameAssemblerV2::read_frame_payload(bool allow_aborted)
       return rx_frame_asm.get_num_segments() == rx_segments_data.size();
     },
     [this] {
-      // TODO: create aligned and contiguous buffer from socket
+      // TODO: create aligned buffer from socket
       const size_t seg_idx = rx_segments_data.size();
       if (uint16_t alignment = rx_frame_asm.get_segment_align(seg_idx);
           alignment != segment_t::DEFAULT_ALIGNMENT) {
@@ -397,13 +397,15 @@ FrameAssemblerV2::read_frame_payload(bool allow_aborted)
                        conn, alignment, rx_segments_data.size());
       }
       uint32_t onwire_len = rx_frame_asm.get_segment_onwire_len(seg_idx);
-      // TODO: create aligned and contiguous buffer from socket
-      return read_exactly<may_cross_core>(onwire_len
-      ).then([this](auto bptr) {
+      // Use the scattered read: it hands the socket buffers straight to the
+      // bufferlist instead of gathering them into one contiguous allocation,
+      // which saves a full copy of every data segment.  Frame disassembly
+      // (crc check, decryption) and message decoding all iterate the
+      // bufferlist, so segments do not need to be contiguous.
+      return read<may_cross_core>(onwire_len
+      ).then([this](auto segment) {
         logger().trace("{} RECV({}) frame segment[{}]",
-                       conn, bptr.length(), rx_segments_data.size());
-        bufferlist segment;
-        segment.append(std::move(bptr));
+                       conn, segment.length(), rx_segments_data.size());
         rx_segments_data.emplace_back(std::move(segment));
       });
     }

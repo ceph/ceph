@@ -285,7 +285,11 @@ ObjectDataHandler::write_ret do_zero(
       laddr_hint_t::create_as_fixed(
         (overwrite_range.aligned_end - ctx.tm.get_block_size()).checked_to_laddr()),
       ctx.tm.get_block_size(),
-      std::move(zero_pos)
+      std::move(zero_pos),
+      placement_hint_t::HOT,
+      // data.tailbl was padded to a full block above, the copy below
+      // overwrites the extent in its entirety
+      zero_fill_t::NO
     ).handle_error_interruptible(
       crimson::ct_error::enospc::assert_failure("unexpected enospc"),
       TransactionManager::get_pin_iertr::pass_further{}
@@ -337,7 +341,11 @@ ObjectDataHandler::write_ret do_zero(
 	ctx.t,
 	laddr_hint_t::create_as_fixed(overwrite_range.aligned_begin),
 	ctx.tm.get_block_size(),
-	std::move(zero_pos)
+	std::move(zero_pos),
+	placement_hint_t::HOT,
+	// data.headbl was padded to a full block above, the copy below
+	// overwrites the extent in its entirety
+	zero_fill_t::NO
     ).handle_error_interruptible(
       crimson::ct_error::enospc::assert_failure("unexpected enospc"),
       TransactionManager::get_pin_iertr::pass_further{}
@@ -374,7 +382,11 @@ ObjectDataHandler::clone_ret do_clonerange(
       ctx.t,
       laddr_hint_t::create_as_fixed(overwrite_range.aligned_begin),
       ctx.tm.get_block_size(),
-      std::move(write_pos)
+      std::move(write_pos),
+      placement_hint_t::HOT,
+      // merge_head() padded data.headbl to a full block, the copy below
+      // overwrites the extent in its entirety
+      zero_fill_t::NO
     ).handle_error_interruptible(
       crimson::ct_error::enospc::assert_failure("unexpected enospc"),
       TransactionManager::get_pin_iertr::pass_further{}
@@ -429,7 +441,11 @@ ObjectDataHandler::clone_ret do_clonerange(
 	(overwrite_range.aligned_end - ctx.tm.get_block_size()
 	 ).checked_to_laddr()),
       ctx.tm.get_block_size(),
-      std::move(write_pos)
+      std::move(write_pos),
+      placement_hint_t::HOT,
+      // merge_tail() padded data.tailbl to a full block, the copy below
+      // overwrites the extent in its entirety
+      zero_fill_t::NO
     ).handle_error_interruptible(
       crimson::ct_error::enospc::assert_failure("unexpected enospc"),
       TransactionManager::get_pin_iertr::pass_further{}
@@ -456,7 +472,11 @@ ObjectDataHandler::write_ret do_write(
     laddr_hint_t::create_as_fixed(overwrite_range.aligned_begin),
     overwrite_range.aligned_end.template get_byte_distance<
       extent_len_t>(overwrite_range.aligned_begin),
-    std::move(write_pos)
+    std::move(write_pos),
+    placement_hint_t::HOT,
+    // the loop below copies get_length() bytes into every extent, so each
+    // one is overwritten in its entirety
+    zero_fill_t::NO
   ).si_then([&overwrite_range, &data](auto extents) {
     auto off = overwrite_range.aligned_begin;
     auto left = overwrite_range.aligned_end.template get_byte_distance<
@@ -470,7 +490,8 @@ ObjectDataHandler::write_ret do_write(
       _bl.append(*data.tailbl);
     }
     auto iter = _bl.cbegin();
-    assert(_bl.length() == left);
+    // the extents are not zero-filled, every byte of them must come from _bl
+    ceph_assert(_bl.length() == left);
     for (auto &extent : extents) {
       ceph_assert(left >= extent->get_length());
       if (extent->get_laddr() != off) {
