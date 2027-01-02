@@ -1,6 +1,8 @@
 #ifndef CEPH_CLIENT_DENTRY_H
 #define CEPH_CLIENT_DENTRY_H
 
+#include <atomic>
+
 #include "include/lru.h"
 #include "include/xlist.h"
 
@@ -109,8 +111,11 @@ public:
   uint64_t lease_gen = 0;
   ceph_seq_t lease_seq = 0;
   int cap_shared_gen = -1;
-  std::string alternate_name;
+  // a lookup without client_lock found me: it does not touch the lru,
+  // so Client::trim_cache() gives me another round before expiring me
+  std::atomic<bool> fast_referenced{false};
   bool is_renaming = false;
+  std::string alternate_name;
 
 private:
   // ref and the LRU pin are protected by client_lock. Kept here

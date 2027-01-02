@@ -18,6 +18,8 @@
 #ifndef CEPH_MESSENGER_H
 #define CEPH_MESSENGER_H
 
+#include <algorithm>
+#include <atomic>
 #include <map>
 #include <optional>
 #include <vector>
@@ -29,6 +31,7 @@
 #include "Message.h"
 #include "Dispatcher.h"
 #include "Policy.h"
+#include "common/ceph_mutex.h"
 #include "common/Formatter.h"
 #include "common/Throttle.h"
 #include "include/Context.h"
@@ -108,21 +111,49 @@ private:
       return priority < other.priority;
     }
   };
-  std::vector<PriorityDispatcher> dispatchers;
-  std::vector<PriorityDispatcher> fast_dispatchers;
+  /**
+   * The Dispatchers in the order of their priority.
+   *
+   * A Dispatcher may be added while the Messenger's threads go through the
+   * list (e.g. after MonClient::init() has connected).  So a list never
+   * changes once it is published: add() publishes a longer copy, and the
+   * lists before it stay until the Messenger is destroyed, for the threads
+   * that still use them.  Only a few Dispatchers are ever added.
+   */
+  class DispatcherList {
+    using list_t = std::vector<PriorityDispatcher>;
+
+    ceph::mutex lock = ceph::make_mutex("Messenger::DispatcherList::lock");
+    std::vector<std::unique_ptr<const list_t>> lists; ///< all, under lock
+    std::atomic<const list_t*> current;
+
+  public:
+    DispatcherList() {
+      lists.push_back(std::make_unique<const list_t>());
+      current = lists.back().get();
+    }
+
+    /// the list as it is now, valid as long as the Messenger is
+    const list_t& get() const {
+      return *current.load(std::memory_order_acquire);
+    }
+
+    /// @return true if @p d is the first one
+    bool add(PriorityDispatcher d, bool head) {
+      std::lock_guard l{lock};
+      auto v = std::make_unique<list_t>(*lists.back());
+      const bool first = v->empty();
+      v->insert(head ? std::lower_bound(v->begin(), v->end(), d)
+		     : std::upper_bound(v->begin(), v->end(), d), d);
+      lists.push_back(std::move(v));
+      current.store(lists.back().get(), std::memory_order_release);
+      return first;
+    }
+  };
+  DispatcherList dispatchers;
+  DispatcherList fast_dispatchers;
 
   ZTracer::Endpoint trace_endpoint;
-
-  static void insert_head(std::vector<PriorityDispatcher>& v,
-                          PriorityDispatcher d)
-  {
-    v.insert(std::lower_bound(v.begin(), v.end(), d), d);
-  }
-  static void insert_tail(std::vector<PriorityDispatcher>& v,
-                          PriorityDispatcher d)
-  {
-    v.insert(std::upper_bound(v.begin(), v.end(), d), d);
-  }
 
 protected:
   void set_endpoint_addr(const entity_addr_t& a,
@@ -428,11 +459,10 @@ public:
    * @param d The Dispatcher to insert into the list.
    */
   void add_dispatcher_head(Dispatcher *d, PriorityDispatcher::priority_t priority=Dispatcher::PRIORITY_DEFAULT) {
-    bool first = dispatchers.empty();
     const PriorityDispatcher entry{priority, d};
-    insert_head(dispatchers, entry);
+    const bool first = dispatchers.add(entry, true);
     if (d->ms_can_fast_dispatch_any()) {
-      insert_head(fast_dispatchers, entry);
+      fast_dispatchers.add(entry, true);
     }
     if (first)
       ready();
@@ -445,11 +475,10 @@ public:
    * @param d The Dispatcher to insert into the list.
    */
   void add_dispatcher_tail(Dispatcher *d, PriorityDispatcher::priority_t priority=Dispatcher::PRIORITY_DEFAULT) {
-    bool first = dispatchers.empty();
     const PriorityDispatcher entry{priority, d};
-    insert_tail(dispatchers, entry);
+    const bool first = dispatchers.add(entry, false);
     if (d->ms_can_fast_dispatch_any()) {
-      insert_tail(fast_dispatchers, entry);
+      fast_dispatchers.add(entry, false);
     }
     if (first)
       ready();
@@ -713,7 +742,7 @@ public:
    * @param m The Message we are testing.
    */
   bool ms_can_fast_dispatch(const Message& m) {
-    for ([[maybe_unused]] const auto& [priority, dispatcher] : fast_dispatchers) {
+    for ([[maybe_unused]] const auto& [priority, dispatcher] : fast_dispatchers.get()) {
       if (dispatcher->ms_can_fast_dispatch2(m)) {
         return true;
       }
@@ -729,7 +758,7 @@ public:
    */
   void ms_fast_dispatch(const ceph::ref_t<Message> &m) {
     m->set_dispatch_stamp(ceph_clock_now());
-    for ([[maybe_unused]] const auto& [priority, dispatcher] : fast_dispatchers) {
+    for ([[maybe_unused]] const auto& [priority, dispatcher] : fast_dispatchers.get()) {
       if (dispatcher->ms_can_fast_dispatch2(*m)) {
         dispatcher->ms_fast_dispatch2(m);
         return;
@@ -744,7 +773,7 @@ public:
    *
    */
   void ms_fast_preprocess(const ceph::ref_t<Message> &m) {
-    for ([[maybe_unused]] const auto& [priority, dispatcher] : fast_dispatchers) {
+    for ([[maybe_unused]] const auto& [priority, dispatcher] : fast_dispatchers.get()) {
       dispatcher->ms_fast_preprocess2(m);
     }
   }
@@ -758,7 +787,7 @@ public:
   void ms_deliver_dispatch(const ceph::ref_t<Message> &m) {
     m->set_dispatch_stamp(ceph_clock_now());
     bool acked = false;
-    for ([[maybe_unused]] const auto& [priority, dispatcher] : dispatchers) {
+    for ([[maybe_unused]] const auto& [priority, dispatcher] : dispatchers.get()) {
       auto r = Dispatcher::fold_dispatch_result(dispatcher->ms_dispatch2(m));
       if (std::holds_alternative<Dispatcher::HANDLED>(r)) {
         return;
@@ -780,7 +809,7 @@ public:
    * @param con Pointer to the new Connection.
    */
   void ms_deliver_handle_connect(Connection *con) {
-    for ([[maybe_unused]] const auto& [priority, dispatcher] : dispatchers) {
+    for ([[maybe_unused]] const auto& [priority, dispatcher] : dispatchers.get()) {
       dispatcher->ms_handle_connect(con);
     }
   }
@@ -793,7 +822,7 @@ public:
    * @param con Pointer to the new Connection.
    */
   void ms_deliver_handle_fast_connect(Connection *con) {
-    for ([[maybe_unused]] const auto& [priority, dispatcher] : fast_dispatchers) {
+    for ([[maybe_unused]] const auto& [priority, dispatcher] : fast_dispatchers.get()) {
       dispatcher->ms_handle_fast_connect(con);
     }
   }
@@ -805,7 +834,7 @@ public:
    * @param con Pointer to the new Connection.
    */
   void ms_deliver_handle_accept(Connection *con) {
-    for ([[maybe_unused]] const auto& [priority, dispatcher] : dispatchers) {
+    for ([[maybe_unused]] const auto& [priority, dispatcher] : dispatchers.get()) {
       dispatcher->ms_handle_accept(con);
     }
   }
@@ -817,7 +846,7 @@ public:
    * @param con Pointer to the new Connection.
    */
   void ms_deliver_handle_fast_accept(Connection *con) {
-    for ([[maybe_unused]] const auto& [priority, dispatcher] : fast_dispatchers) {
+    for ([[maybe_unused]] const auto& [priority, dispatcher] : fast_dispatchers.get()) {
       dispatcher->ms_handle_fast_accept(con);
     }
   }
@@ -830,7 +859,7 @@ public:
    * @param con Pointer to the broken Connection.
    */
   void ms_deliver_handle_reset(Connection *con) {
-    for ([[maybe_unused]] const auto& [priority, dispatcher] : dispatchers) {
+    for ([[maybe_unused]] const auto& [priority, dispatcher] : dispatchers.get()) {
       if (dispatcher->ms_handle_reset(con)) {
         return;
       }
@@ -844,7 +873,7 @@ public:
    * @param con Pointer to the broken Connection.
    */
   void ms_deliver_handle_remote_reset(Connection *con) {
-    for ([[maybe_unused]] const auto& [priority, dispatcher] : dispatchers) {
+    for ([[maybe_unused]] const auto& [priority, dispatcher] : dispatchers.get()) {
       dispatcher->ms_handle_remote_reset(con);
     }
   }
@@ -858,7 +887,7 @@ public:
    * @param con Pointer to the broken Connection.
    */
   void ms_deliver_handle_refused(Connection *con) {
-    for ([[maybe_unused]] const auto& [priority, dispatcher] : dispatchers) {
+    for ([[maybe_unused]] const auto& [priority, dispatcher] : dispatchers.get()) {
       if (dispatcher->ms_handle_refused(con)) {
         return;
       }

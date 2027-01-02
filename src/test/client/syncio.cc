@@ -223,3 +223,48 @@ TEST_F(TestClient, SyncIOLlreadvLlwritevSizeOutOfBound) {
   client->ll_release(fh);
   ASSERT_EQ(client->ll_unlink(root, fname, myperm), 0);
 }
+
+/*
+ * A non-blocking read of data that is not in the cache does not wait for
+ * it in the caller, one of cached data may complete at once: both give the
+ * right data, once, through onfinish.
+ */
+TEST_F(TestClient, LlNonblockingReadColdAndCached) {
+  Inode *root = client->get_root(), *in = nullptr;
+  ASSERT_NE(nullptr, root);
+  Fh *fh = nullptr;
+  struct ceph_statx stx;
+  std::string name = "ll_nb_cold." + std::to_string(getpid());
+  ASSERT_EQ(0, client->ll_createx(root, name.c_str(), 0644, O_RDWR | O_CREAT,
+                                  &in, &fh, &stx, 0, 0, myperm));
+  constexpr size_t LEN = 64 << 10;
+  constexpr int N = 32;
+  std::string all;
+  for (int i = 0; i < N; i++)
+    all += std::string(LEN, 'a' + i % 26);
+  ASSERT_EQ((int)all.size(), client->ll_write(fh, 0, all.size(), all.c_str()));
+  for (int round = 0; round < 5; round++) {
+    ASSERT_EQ(0, client->sync_fs());
+    EXPECT_EQ(0, client->drop_caches());
+    for (const char *how : {"cold", "cached"}) {
+      std::vector<std::unique_ptr<C_SaferCond>> done;
+      std::vector<bufferlist> bl(N);
+      std::vector<std::vector<char>> buf(N, std::vector<char>(LEN));
+      std::vector<struct iovec> iov(N);
+      for (int i = 0; i < N; i++) {
+        done.emplace_back(new C_SaferCond("LlNonblockingReadColdAndCached"));
+        iov[i] = {buf[i].data(), LEN};
+        ASSERT_EQ(0, client->ll_preadv_pwritev(fh, &iov[i], 1, i * LEN, false,
+                                               done[i].get(), &bl[i]));
+      }
+      for (int i = 0; i < N; i++) {
+        EXPECT_EQ((int)LEN, done[i]->wait()) << how << " " << i;
+        EXPECT_TRUE(bl[i].to_str() == all.substr(i * LEN, LEN))
+          << how << " " << i;
+      }
+    }
+  }
+  ASSERT_EQ(0, client->ll_release(fh));
+  client->ll_put(in);
+  ASSERT_EQ(0, client->ll_unlink(root, name.c_str(), myperm));
+}

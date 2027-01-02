@@ -4,11 +4,13 @@
 #ifndef CEPH_READAHEAD_H
 #define CEPH_READAHEAD_H
 
+#include <atomic>
 #include <list>
 #include <vector>
 
 #include "include/Context.h"
 #include "include/common_fwd.h"
+#include "include/current_cpu.h"
 #include "common/ceph_mutex.h"
 
 enum {
@@ -32,6 +34,25 @@ enum {
 class Readahead {
 public:
   typedef std::pair<uint64_t, uint64_t> extent_t;
+
+  /**
+     The observes, resets and sequential counts of many Readaheads, per CPU:
+     each read changes two of them, and with the PerfCounters alone the
+     readers of all files would pass their cache lines around.
+   */
+  class Counts {
+  public:
+    /// see PerCpuSlots::resize(); before anyone counts
+    void resize(unsigned want) { slots.resize(want); }
+    /// add what came in since the last call to \c l
+    void fold(PerfCounters *l);
+  private:
+    friend class Readahead;
+    struct alignas(64) Slot {
+      std::atomic<uint64_t> sequential{0}, resets{0};
+    };
+    ceph::PerCpuSlots<Slot> slots{64};
+  };
 
   // equal to UINT64_MAX
   static const uint64_t NO_LIMIT = 18446744073709551615ULL;
@@ -122,8 +143,11 @@ public:
   /**
      Optional shared PerfCounters (e.g. Client's standalone "readahead" section).
      Null means counters are disabled.  Not owned by this object.
+
+     With \c counts, the reads seen are added there and not to \c l, for the
+     owner of both to fold them in now and then.
    */
-  void set_perf_counters(PerfCounters *l);
+  void set_perf_counters(PerfCounters *l, Counts *counts = nullptr);
 
 private:
   /**
@@ -156,6 +180,9 @@ private:
   /// Number of consecutive read requests in the current sequential stream
   int m_nr_consec_read;
 
+  /// Number of pending readahead requests, as determined by inc_pending() and dec_pending()
+  int m_pending;
+
   /// Number of bytes read in the current sequenial stream
   uint64_t m_consec_read_bytes;
 
@@ -171,9 +198,6 @@ private:
   /// Size of the next readahead request (barring changes due to alignment, etc.)
   uint64_t m_readahead_size;
 
-  /// Number of pending readahead requests, as determined by inc_pending() and dec_pending()
-  int m_pending;
-
   /// Lock for m_pending
   ceph::mutex m_pending_lock = ceph::make_mutex("Readahead::m_pending_lock");
 
@@ -182,6 +206,7 @@ private:
 
   /// Shared optional counters; not owned
   PerfCounters *m_logger = nullptr;
+  Counts *m_counts = nullptr;
 };
 
 #endif

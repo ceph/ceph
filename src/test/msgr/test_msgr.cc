@@ -16,6 +16,7 @@
  */
 
 #include <atomic>
+#include <future>
 #include <iostream>
 #include <list>
 #include <memory>
@@ -2811,6 +2812,109 @@ TEST_P(MessengerTest, MarkdownTest) {
   client_msgr->wait();
   server_msgr2->wait();
   delete server_msgr2;
+}
+
+// Handles nothing: every message goes on to the next Dispatcher, but the
+// first one only when it is let through.
+class GateDispatcher : public Dispatcher {
+  const bool fast;
+  mutable std::atomic<bool> closed;
+  mutable std::promise<void> arrived;
+  std::promise<void> opened;
+
+  void pass() const {
+    if (closed.exchange(false)) {
+      arrived.set_value();
+      const_cast<GateDispatcher*>(this)->opened.get_future().wait();
+    }
+  }
+
+ public:
+  GateDispatcher(bool fast, bool closed)
+    : Dispatcher(g_ceph_context), fast(fast), closed(closed) {}
+  void wait_for_arrival() { arrived.get_future().wait(); }
+  void open() { opened.set_value(); }
+
+  bool ms_can_fast_dispatch_any() const override { return fast; }
+  bool ms_can_fast_dispatch(const Message *m) const override {
+    pass();
+    return false;
+  }
+  bool ms_dispatch(Message *m) override {
+    pass();
+    return false;
+  }
+  bool ms_handle_reset(Connection *con) override { return false; }
+  void ms_handle_remote_reset(Connection *con) override {}
+  bool ms_handle_refused(Connection *con) override { return false; }
+};
+
+/**
+ * Scenario: a Dispatcher is added while a message is on its way through the
+ * list of them, as when Client::init() runs after MonClient::init() has
+ * connected.  The message must still get to the Dispatcher that handles it.
+ */
+TEST_P(MessengerTest, AddDispatcherWhileDispatching) {
+  for (bool fast : {false, true}) {
+    if (fast) {
+      delete server_msgr;
+      delete client_msgr;
+      SetUp();
+    }
+    GateDispatcher gate(fast, true);
+    std::vector<std::unique_ptr<GateDispatcher>> added;
+    FakeDispatcher cli_dispatcher(false, fast), srv_dispatcher(true, fast);
+
+    entity_addr_t bind_addr;
+    bind_addr.parse("v2:127.0.0.1");
+    server_msgr->bind(bind_addr);
+    server_msgr->add_dispatcher_head(&gate);
+    server_msgr->add_dispatcher_tail(&srv_dispatcher);
+    server_msgr->start();
+    client_msgr->add_dispatcher_head(&cli_dispatcher);
+    client_msgr->start();
+
+    ConnectionRef conn = client_msgr->connect_to(server_msgr->get_mytype(),
+						 server_msgr->get_myaddrs());
+    ASSERT_EQ(conn->send_message(new MPing()), 0);
+    gate.wait_for_arrival();
+
+    // the list grows, and what it leaves behind is soon used for other data
+    std::vector<std::unique_ptr<std::string>> reused;
+    for (int i = 0; i < 16; i++) {
+      added.push_back(std::make_unique<GateDispatcher>(fast, false));
+      if (i % 2)
+	server_msgr->add_dispatcher_head(added.back().get());
+      else
+	server_msgr->add_dispatcher_tail(added.back().get());
+      for (size_t len = 16; len <= 512; len *= 2) {
+	for (int j = 0; j < 16; j++)
+	  reused.push_back(std::make_unique<std::string>(len - 1, 'x'));
+      }
+    }
+    gate.open();
+
+    {
+      std::unique_lock l{cli_dispatcher.lock};
+      ASSERT_TRUE(cli_dispatcher.cond.wait_for(l, 30s, [&] {
+	return cli_dispatcher.got_new;
+      }));
+      cli_dispatcher.got_new = false;
+    }
+    // and with all of them in the list
+    ASSERT_EQ(conn->send_message(new MPing()), 0);
+    {
+      std::unique_lock l{cli_dispatcher.lock};
+      ASSERT_TRUE(cli_dispatcher.cond.wait_for(l, 30s, [&] {
+	return cli_dispatcher.got_new;
+      }));
+    }
+
+    server_msgr->shutdown();
+    client_msgr->shutdown();
+    server_msgr->wait();
+    client_msgr->wait();
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(
