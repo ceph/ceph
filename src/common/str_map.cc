@@ -51,11 +51,13 @@ int get_json_str_map(
 	 ++i) {
       (*str_map)[i->first] = i->second.get_str();
     }
-  } catch (json_spirit::Error_position &e) {
+  } catch (const json_spirit::Error_position& e) {
     if (fallback_to_plain) {
       // fallback to key=value format
       get_str_map(str, str_map, "\t\n ");
     } else {
+      ss << "JSON parse error at line " << e.line_ << ", column " << e.column_
+         << ": " << e.reason_;
       return -EINVAL;
     }
   }
