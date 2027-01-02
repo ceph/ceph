@@ -1764,6 +1764,9 @@ public:
     return "bluestore";
   }
 
+  // See ObjectStore::supports_ec_overwrites().
+  bool supports_ec_overwrites() const override { return true; }
+
   bool needs_journal() override { return false; };
   bool wants_journal() override { return false; };
   bool allows_journal() override { return false; };

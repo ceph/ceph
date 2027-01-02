@@ -268,6 +268,13 @@ public:
 
   virtual std::string get_type() = 0;
 
+  /// Whether the store supports partial overwrites and verifies its own
+  /// data checksums on every read, so damaged data causes a read error.
+  /// Deep scrub of erasure-coded pools with overwrites relies on those
+  /// errors because it keeps no per-shard hashes. Defaults to false;
+  /// a store declares this only when both properties hold.
+  virtual bool supports_ec_overwrites() const { return false; }
+
   // mgmt
   virtual bool test_mount_in_use() = 0;
   virtual int mount() = 0;

@@ -149,7 +149,9 @@ You may use Erasure Coded pools as CephFS data pools as long as they have overwr
 
     ceph osd pool set my_ec_pool allow_ec_overwrites true
 
-Note that EC overwrites are only supported when using OSDs with the BlueStore backend.
+Note that EC overwrites are supported only with OSDs whose object store
+supports partial overwrites and verifies its own data checksums on read,
+such as BlueStore.
 
 For example, the following commands create a file system whose default data
 pool is a three-way replicated pool, add an erasure-coded pool as a second data
