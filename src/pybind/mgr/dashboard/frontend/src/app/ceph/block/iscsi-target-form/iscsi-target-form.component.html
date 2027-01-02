@@ -341,13 +341,21 @@
                     name="target_password"
                     formControlName="password"
                   />
-                  <button
+                  <cds-icon-button
+                    kind="ghost"
+                    size="md"
                     type="button"
-                    class="btn btn-light"
+                    description="Toggle password visibility"
+                    i18n-description
                     cdPasswordButton="target_password"
-                    aria-label="Toggle visibility"
-                    i18n-aria-label
-                  ></button>
+                    #targetPasswordVisibility="cdPasswordButton"
+                  >
+                    <svg
+                      [cdsIcon]="targetPasswordVisibility.passwordVisible ? 'view--off' : 'view'"
+                      [size]="icons.size16"
+                      class="cds--btn__icon"
+                    ></svg>
+                  </cds-icon-button>
                   <cd-copy-2-clipboard-button source="target_password">
                   </cd-copy-2-clipboard-button>
                 </div>
@@ -420,13 +428,23 @@
                     name="target_mutual_password"
                     formControlName="mutual_password"
                   />
-                  <button
+                  <cds-icon-button
+                    kind="ghost"
+                    size="md"
                     type="button"
-                    class="btn btn-light"
+                    description="Toggle password visibility"
+                    i18n-description
                     cdPasswordButton="target_mutual_password"
-                    aria-label="Toggle visibility"
-                    i18n-aria-label
-                  ></button>
+                    #targetMutualPasswordVisibility="cdPasswordButton"
+                  >
+                    <svg
+                      [cdsIcon]="
+                        targetMutualPasswordVisibility.passwordVisible ? 'view--off' : 'view'
+                      "
+                      [size]="icons.size16"
+                      class="cds--btn__icon"
+                    ></svg>
+                  </cds-icon-button>
                   <cd-copy-2-clipboard-button source="target_mutual_password">
                   </cd-copy-2-clipboard-button>
                 </div>
@@ -570,13 +588,23 @@
                               autocomplete="new-password"
                               type="password"
                             />
-                            <button
+                            <cds-icon-button
+                              kind="ghost"
+                              size="md"
                               type="button"
-                              class="btn btn-light"
+                              description="Toggle password visibility"
+                              i18n-description
                               [cdPasswordButton]="'password' + ii"
-                              aria-label="Toggle visibility"
-                              i18n-aria-label
-                            ></button>
+                              #initiatorPasswordVisibility="cdPasswordButton"
+                            >
+                              <svg
+                                [cdsIcon]="
+                                  initiatorPasswordVisibility.passwordVisible ? 'view--off' : 'view'
+                                "
+                                [size]="icons.size16"
+                                class="cds--btn__icon"
+                              ></svg>
+                            </cds-icon-button>
                             <cd-copy-2-clipboard-button [source]="'password' + ii">
                             </cd-copy-2-clipboard-button>
                           </div>
@@ -647,13 +675,25 @@
                               autocomplete="new-password"
                               type="password"
                             />
-                            <button
+                            <cds-icon-button
+                              kind="ghost"
+                              size="md"
                               type="button"
-                              class="btn btn-light"
+                              description="Toggle password visibility"
+                              i18n-description
                               [cdPasswordButton]="'mutual_password' + ii"
-                              aria-label="Toggle visibility"
-                              i18n-aria-label
-                            ></button>
+                              #initiatorMutualPasswordVisibility="cdPasswordButton"
+                            >
+                              <svg
+                                [cdsIcon]="
+                                  initiatorMutualPasswordVisibility.passwordVisible
+                                    ? 'view--off'
+                                    : 'view'
+                                "
+                                [size]="icons.size16"
+                                class="cds--btn__icon"
+                              ></svg>
+                            </cds-icon-button>
                             <cd-copy-2-clipboard-button [source]="'mutual_password' + ii">
                             </cd-copy-2-clipboard-button>
                           </div>
