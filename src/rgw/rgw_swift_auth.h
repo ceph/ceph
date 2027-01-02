@@ -87,6 +87,10 @@ public:
   result_t authenticate(const DoutPrefixProvider* dpp, const req_state* const s, optional_yield y) const override;
 };
 
+/* Whether the query of a TempURL request carries a parameter that makes the
+ * operation reach objects other than those its signature covers. */
+bool is_tempurl_disallowed_param_present(const RGWHTTPArgs& args);
+
 
 /* AUTH_rgwtk */
 class SignedTokenEngine : public rgw::auth::Engine {
