@@ -9484,7 +9484,14 @@ int BlueStore::_generate_read_result_bl(
             // need offset before padding
             o->bc.did_read(o->c->cache, r.logical_offset, std::move(region_buffer));
           }
-          ready_regions[r.logical_offset].substr_of(req.bl, r.front, r.length);
+          auto& region = ready_regions[r.logical_offset];
+          region.substr_of(req.bl, r.front, r.length);
+          // the reply's msgr crc then needs no second pass over the data
+          if (uint32_t crc; !cct->_conf->bluestore_ignore_data_csum &&
+              region.get_num_buffers() == 1 &&
+              bptr->get_blob().get_crc32c(req.r_off + r.front, r.length, &crc)) {
+            region.front().set_crc32c(-1, crc);
+          }
         }
       }
     }
