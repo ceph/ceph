@@ -53,6 +53,12 @@ central configuration database, for example:
 
    ceph config set osd.1701 crush_location "root=default row=row11 rack=rack451 chassis=chassis1138 host=host1701"
 
+For all OSDs on a host, use a host mask:
+
+.. prompt:: bash #
+
+   ceph config set osd/host:HOSTNAME crush_location "root=default row=row11 rack=rack451 chassis=chassis1138 host=host1701"
+
 OSDs read the central configuration before they work out their location, so the
 option applies at their next start.
 
@@ -70,7 +76,9 @@ itself there if it is not. An OSD that is already in that bucket does not move,
 even if the bucket is in another rack or row. To move the bucket, see
 `Moving a Bucket`_.
 
-To disable this automatic CRUSH map management, run the following command:
+To disable this automatic CRUSH map management, set
+:confval:`osd_crush_update_on_start` to false in the central store or in
+``ceph.conf``:
 
 .. prompt:: bash #
 
@@ -97,11 +105,12 @@ example, the fields ``rack`` or ``datacenter`` when a single configuration is
 deployed across multiple data centers), or when an OSD's host can change, for
 example when its drive moves to another host. Since the hook runs at each
 start, the OSD moves itself at its next restart while
-``osd_crush_update_on_start`` is ``true``.
+:confval:`osd_crush_update_on_start` is enabled.
 
 If a host moves to another rack, move its bucket as described in
 `Moving a Bucket`_. An OSD that is already in its host bucket does not move,
-whatever rack the hook prints.
+whatever rack the hook prints. The hook runs when the daemon starts, not
+periodically.
 
 The hook runs when the daemon starts, and only when ``crush_location`` is not
 set. If ``crush_location`` is set, it is used and the hook does not run.
@@ -118,16 +127,19 @@ file (often a script) in the central configuration database, for example:
    ceph config set osd crush_location_hook /path/to/customized-ceph-crush-location
 
 If the OSDs do not run in containers, you can instead add the option to the
-legacy ``ceph.conf`` file::
+legacy ``ceph.conf`` file in the ``[osd]`` section::
 
    crush_location_hook = /path/to/customized-ceph-crush-location
 
-On a cluster that cephadm deployed, OSDs run in containers, and the root file
-system of the host is mounted at ``/rootfs`` in each OSD container. Before you
-set the option, put the script and any file that it reads on every OSD host,
-readable by every user (the script also executable). Begin their paths with
-``/rootfs``, both in the option and in the script, for example
-``/rootfs/etc/rack``.
+On a cluster that :ref:`cephadm` deployed, OSDs run in containers. Ship the
+hook script with ``custom_configs`` in the OSD service specification (see
+:ref:`cephadm-custom-config-files`), mount it at the path referenced by
+``crush_location_hook``, and ensure the file is executable.
+
+Alternatively, because the host root file system is mounted at ``/rootfs`` in
+each OSD container, you can place the script on every OSD host, readable by
+every user (and executable), and begin its path with ``/rootfs``, both in the
+option and in the script, for example ``/rootfs/etc/rack``.
 
 Ceph runs the hook with arguments that include the following::
 
