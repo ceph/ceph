@@ -6196,6 +6196,63 @@ def test_copy_obj_between_zonegroups(zonegroup):
             response = dest_zone.s3_client.get_object(Bucket=dest_bucket.name, Key=objname)
             assert_equal(response['Body'].read().decode('utf-8'), 'x' * size)
 
+@run_per_zonegroup
+def test_copy_obj_versioned_source_between_zonegroups(zonegroup):
+    if len(realm.current_period.zonegroups) < 2:
+        raise SkipTest('need at least 2 zonegroups to run this test')
+
+    source_zone = ZonegroupConns(zonegroup).rw_zones[0]
+    source_bucket = source_zone.create_bucket(gen_bucket_name())
+
+    # a null version, written before versioning is enabled
+    nullname = 'nullobj'
+    source_zone.s3_client.put_object(
+        Bucket=source_bucket.name, Key=nullname, Body='null')
+    source_zone.s3_client.put_bucket_versioning(
+        Bucket=source_bucket.name,
+        VersioningConfiguration={'Status': 'Enabled'})
+
+    objname = 'dummy'
+    v1 = source_zone.s3_client.put_object(
+        Bucket=source_bucket.name, Key=objname, Body='v1')['VersionId']
+    # big enough for the response headers to go out with a progress update,
+    # before the copy completes
+    v2_body = 'x' * (3 * 1024 * 1024)
+    v2 = source_zone.s3_client.put_object(
+        Bucket=source_bucket.name, Key=objname, Body=v2_body)['VersionId']
+
+    for zg in realm.current_period.zonegroups:
+        if zg.name == zonegroup.name:
+            continue
+
+        dest_zone = ZonegroupConns(zg).rw_zones[0]
+        dest_bucket = dest_zone.create_bucket(gen_bucket_name())
+        realm_meta_checkpoint(realm)
+
+        # no versionId: the source zone serves its current version
+        response = dest_zone.s3_client.copy_object(
+            Bucket=dest_bucket.name, Key='current',
+            CopySource={'Bucket': source_bucket.name, 'Key': objname})
+        assert_equal(response['CopySourceVersionId'], v2)
+        response = dest_zone.s3_client.get_object(Bucket=dest_bucket.name, Key='current')
+        assert_equal(response['Body'].read().decode('utf-8'), v2_body)
+
+        # a named version
+        response = dest_zone.s3_client.copy_object(
+            Bucket=dest_bucket.name, Key='named',
+            CopySource={'Bucket': source_bucket.name, 'Key': objname, 'VersionId': v1})
+        assert_equal(response['CopySourceVersionId'], v1)
+        response = dest_zone.s3_client.get_object(Bucket=dest_bucket.name, Key='named')
+        assert_equal(response['Body'].read().decode('utf-8'), 'v1')
+
+        # the current version is the null version
+        response = dest_zone.s3_client.copy_object(
+            Bucket=dest_bucket.name, Key='null',
+            CopySource={'Bucket': source_bucket.name, 'Key': nullname})
+        assert_equal(response['CopySourceVersionId'], 'null')
+        response = dest_zone.s3_client.get_object(Bucket=dest_bucket.name, Key='null')
+        assert_equal(response['Body'].read().decode('utf-8'), 'null')
+
 @allow_bucket_replication
 def test_bucket_replication_alt_user_delete_forbidden():
     zonegroup = realm.master_zonegroup()
