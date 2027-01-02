@@ -888,7 +888,7 @@ void ECPeeringTestFixture::init_peering(TestPG *test_pg)
 }
 
 void ECPeeringTestFixture::update_osdmap_with_peering(
-  std::shared_ptr<OSDMap> new_osdmap)
+  std::shared_ptr<OSDMap> new_osdmap, bool grant_up_thru)
 {
   OSDMapRef old_osdmap = osdmap;
   osdmap = new_osdmap;
@@ -910,7 +910,12 @@ void ECPeeringTestFixture::update_osdmap_with_peering(
     }
   });
 
-  new_epoch_loop();
+  if (grant_up_thru) {
+    new_epoch_loop();
+  } else {
+    event_advance_map();
+    event_activate_map();
+  }
 }
 
 void ECPeeringTestFixture::new_epoch_loop() {

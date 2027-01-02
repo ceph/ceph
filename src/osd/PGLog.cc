@@ -414,6 +414,14 @@ void PGLog::rewind_divergent_log(eversion_t newhead,
     ec_optimizations_enabled,
     pool.get_relative_shard(shard.shard),
     this);
+  // An entry that could not be rolled back left its object missing at or
+  // below newhead. Keep last_complete below it: this info can reach the
+  // next primary before activate() lowers it, and last_complete ==
+  // last_update there makes GetMissing drop our missing set.
+  auto oldest_need = missing.get_oldest_need();
+  if (oldest_need != eversion_t() && info.last_complete >= oldest_need) {
+    reset_complete_to(&info, ec_optimizations_enabled);
+  }
 
   dirty_info = true;
   dirty_big_info = true;
