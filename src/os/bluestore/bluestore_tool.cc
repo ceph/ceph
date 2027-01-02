@@ -256,6 +256,29 @@ static void bluefs_import(
   const vector<string>& devs)
 {
   int r;
+  std::error_code ec;
+  fs::file_status st = fs::status(input_file, ec);
+  if (ec) {
+    cerr << "stat " << input_file << " failed: " << ec.message() << std::endl;
+    exit(EXIT_FAILURE);
+  }
+  if (!fs::is_regular_file(st)) {
+    cerr << "input file " << input_file << " is not a regular file" << std::endl;
+    exit(EXIT_FAILURE);
+  }
+  uint64_t left = fs::file_size(input_file, ec);
+  if (ec) {
+    cerr << "failed to get file size for " << input_file << ": "
+         << ec.message() << std::endl;
+    exit(EXIT_FAILURE);
+  }
+  fs::path file_path(dest_file);
+  const string dir = file_path.parent_path().native();
+  const string file_name = file_path.filename().native();
+  if (file_name.empty()) {
+    cerr << "invalid dest_file " << dest_file << ": missing filename" << std::endl;
+    exit(EXIT_FAILURE);
+  }
   std::ifstream f(input_file.c_str(), std::ifstream::binary);
   if (!f) {
     r = -errno;
@@ -270,26 +293,46 @@ static void bluefs_import(
     exit(EXIT_FAILURE);
   }
   BlueFS* bs = bluestore.get_bluefs();
+  if (!bs) {
+    cerr << "bluefs is not available for " << path << std::endl;
+    bluestore.close_db_environment();
+    exit(EXIT_FAILURE);
+  }
 
-  BlueFS::FileWriter *h;
-  fs::path file_path(dest_file);
-  const string dir = file_path.parent_path().native();
-  const string file_name = file_path.filename().native();
-  bs->open_for_write(dir, file_name, &h, false);
-  uint64_t max_block = 4096;
+  BlueFS::FileWriter *h = nullptr;
+  r = bs->open_for_write(dir, file_name, &h, false);
+  if (r < 0) {
+    cerr << "open_for_write " << dest_file << " failed: "
+         << cpp_strerror(r) << std::endl;
+    bluestore.close_db_environment();
+    exit(EXIT_FAILURE);
+  }
+  constexpr uint64_t max_block = 4096;
   char buf[max_block];
-  uint64_t left = fs::file_size(input_file.c_str());
   uint64_t size = 0;
   while (left) {
     size = std::min(max_block, left);
-    f.read(buf, size);
+    errno = 0;
+    if (!f.read(buf, size)) {
+      cerr << "read " << input_file << " failed: "
+           << (f.eof() ? "unexpected EOF"
+                       : (errno ? cpp_strerror(-errno) : "read error"))
+           << std::endl;
+      bs->close_writer(h);
+      bluestore.close_db_environment();
+      exit(EXIT_FAILURE);
+    }
     h->append(buf, size);
     left -= size;
   }
   f.close();
-  bs->fsync(h);
+  r = bs->fsync(h);
   bs->close_writer(h);
   bluestore.close_db_environment();
+  if (r < 0) {
+    cerr << "fsync " << dest_file << " failed: " << cpp_strerror(r) << std::endl;
+    exit(EXIT_FAILURE);
+  }
   return;
 }
 
