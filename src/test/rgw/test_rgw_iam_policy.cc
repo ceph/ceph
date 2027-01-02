@@ -1376,6 +1376,141 @@ string IPPolicyTest::ip_address_full_example = R"(
 }
 )";
 
+namespace {
+
+const std::string platform_user_policy = R"({
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": "*",
+    "Action": ["s3:PutBucketRequestPayment", "s3:DeleteObject"],
+    "Resource": ["arn:aws:s3:::example_bucket", "arn:aws:s3:::example_bucket/*"]
+  }]
+})";
+
+const std::string platform_deny_policy = R"({
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": "s3:PutBucketRequestPayment",
+    "Resource": "arn:aws:s3:::example_bucket"
+  }]
+})";
+
+const std::string platform_mixed_policy = R"({
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": "s3:PutBucketRequestPayment",
+    "Resource": "arn:aws:s3:::example_bucket"
+  }, {
+    "Effect": "Allow",
+    "Principal": "*",
+    "Action": "s3:GetObject",
+    "Resource": "arn:aws:s3:::example_bucket/*"
+  }]
+})";
+
+std::map<std::string, bufferlist> make_policy_attrs(const std::string* user,
+                                                    const std::string* platform)
+{
+  std::map<std::string, bufferlist> attrs;
+  if (user) {
+    attrs[RGW_ATTR_IAM_POLICY].append(*user);
+  }
+  if (platform) {
+    attrs[RGW_ATTR_PLATFORM_IAM_POLICY].append(*platform);
+  }
+  return attrs;
+}
+
+} // anonymous namespace
+
+TEST_F(PolicyTest, PlatformPolicyValidate) {
+  std::string err;
+  const Policy deny(cct.get(), &arbitrary_tenant, platform_deny_policy, true);
+  EXPECT_EQ(0, rgw_validate_platform_policy(deny, &err));
+  EXPECT_TRUE(err.empty());
+
+  const Policy mixed(cct.get(), &arbitrary_tenant, platform_mixed_policy, true);
+  EXPECT_EQ(-EINVAL, rgw_validate_platform_policy(mixed, &err));
+  EXPECT_FALSE(err.empty());
+
+  err.clear();
+  const Policy allow(cct.get(), &arbitrary_tenant, platform_user_policy, true);
+  EXPECT_EQ(-EINVAL, rgw_validate_platform_policy(allow, &err));
+  EXPECT_FALSE(err.empty());
+}
+
+TEST_F(PolicyTest, PlatformPolicyAbsent) {
+  const auto attrs = make_policy_attrs(nullptr, nullptr);
+  EXPECT_FALSE(get_iam_policy_from_attr(cct.get(), attrs, arbitrary_tenant));
+  EXPECT_FALSE(get_platform_iam_policy_from_attr(cct.get(), attrs, arbitrary_tenant));
+}
+
+TEST_F(PolicyTest, PlatformPolicySeparateFromUserPolicy) {
+  const auto attrs = make_policy_attrs(&platform_user_policy,
+                                       &platform_deny_policy);
+  const auto user = get_iam_policy_from_attr(cct.get(), attrs, arbitrary_tenant);
+  const auto platform =
+    get_platform_iam_policy_from_attr(cct.get(), attrs, arbitrary_tenant);
+  ASSERT_TRUE(user);
+  ASSERT_TRUE(platform);
+  EXPECT_EQ(user->text, platform_user_policy);
+  EXPECT_EQ(user->statements.size(), 1U);
+  EXPECT_EQ(platform->statements.size(), 1U);
+
+  Environment e;
+  boost::optional<Principal> principal;
+  const ARN bucket(Partition::aws, Service::s3, "", arbitrary_tenant,
+                   "example_bucket");
+  const ARN object(Partition::aws, Service::s3, "", arbitrary_tenant,
+                   "example_bucket/obj");
+  EXPECT_EQ(user->eval(e, none, rgw::IAM::s3PutBucketRequestPayment, bucket,
+                       principal), Effect::Allow);
+  EXPECT_EQ(platform->eval(e, none, rgw::IAM::s3PutBucketRequestPayment, bucket,
+                           principal), Effect::Deny);
+  EXPECT_EQ(platform->eval(e, none, rgw::IAM::s3DeleteObject, object, principal),
+            Effect::Pass);
+}
+
+TEST_F(PolicyTest, PlatformPolicyWithoutUserPolicy) {
+  const auto attrs = make_policy_attrs(nullptr, &platform_deny_policy);
+  EXPECT_FALSE(get_iam_policy_from_attr(cct.get(), attrs, arbitrary_tenant));
+  const auto platform =
+    get_platform_iam_policy_from_attr(cct.get(), attrs, arbitrary_tenant);
+  ASSERT_TRUE(platform);
+
+  Environment e;
+  boost::optional<Principal> principal;
+  const ARN bucket(Partition::aws, Service::s3, "", arbitrary_tenant,
+                   "example_bucket");
+  const ARN object(Partition::aws, Service::s3, "", arbitrary_tenant,
+                   "example_bucket/obj");
+  EXPECT_EQ(platform->eval(e, none, rgw::IAM::s3PutBucketRequestPayment, bucket,
+                           principal), Effect::Deny);
+  EXPECT_EQ(platform->eval(e, none, rgw::IAM::s3DeleteObject, object, principal),
+            Effect::Pass);
+}
+
+TEST_F(PolicyTest, PlatformPolicyIgnoresAllow) {
+  const auto attrs = make_policy_attrs(nullptr, &platform_mixed_policy);
+  const auto platform =
+    get_platform_iam_policy_from_attr(cct.get(), attrs, arbitrary_tenant);
+  ASSERT_TRUE(platform);
+  EXPECT_EQ(platform->statements.size(), 1U);
+
+  Environment e;
+  boost::optional<Principal> principal;
+  const ARN object(Partition::aws, Service::s3, "", arbitrary_tenant,
+                   "example_bucket/obj");
+  EXPECT_EQ(platform->eval(e, none, rgw::IAM::s3GetObject, object, principal),
+            Effect::Pass);
+  EXPECT_FALSE(rgw::IAM::is_public(nullptr, *platform));
+}
+
 TEST(MatchWildcards, Simple)
 {
   EXPECT_TRUE(match_wildcards("", ""));

@@ -77,7 +77,7 @@ class Cluster(multisite.Cluster):
         if self.needs_reset:
             env = os.environ.copy()
             env['CEPH_NUM_MDS'] = '0'
-            cmd += ['-n']
+            cmd += ['-n', '--without-dashboard']
             # cmd += ['-o']
             # cmd += ['rgw_cache_enabled=false']
         bash(cmd, env=env)

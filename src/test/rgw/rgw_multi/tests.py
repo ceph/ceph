@@ -1,7 +1,9 @@
 import json
+import os
 import random
 import re
 import string
+import tempfile
 import time
 import logging
 import errno
@@ -818,6 +820,62 @@ def test_bucket_remove_via_admin():
 
     for zone in zonegroup_conns.zones:
         assert check_all_buckets_dont_exist(zone, [empty_bucket])
+
+def test_bucket_platform_policy_sync():
+    zonegroup = realm.master_zonegroup()
+    zonegroup_conns = ZonegroupConns(zonegroup)
+    primary = zonegroup_conns.rw_zones[0]
+    secondary = zonegroup_conns.rw_zones[1]
+
+    bucket_name = gen_bucket_name()
+    primary.create_bucket(bucket_name)
+    zonegroup_meta_checkpoint(zonegroup)
+
+    policy = {
+        'Version': '2012-10-17',
+        'Statement': [{
+            'Effect': 'Deny',
+            'Principal': '*',
+            'Action': 's3:PutBucketRequestPayment',
+            'Resource': f'arn:aws:s3:::{bucket_name}',
+        }],
+    }
+    # --policy-doc with JSON does not survive test-rgw-call.sh's eval wrapper
+    with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f:
+        json.dump(policy, f)
+        policy_path = f.name
+    try:
+        primary.zone.cluster.admin(
+            ['bucket', 'platform-policy', 'set', '--bucket', bucket_name,
+             '--infile', policy_path] + primary.zone.zone_args())
+    finally:
+        os.unlink(policy_path)
+    zonegroup_meta_checkpoint(zonegroup)
+
+    out, _ = secondary.zone.cluster.admin(
+        ['bucket', 'platform-policy', 'get', '--bucket', bucket_name] +
+        secondary.zone.zone_args(), read_only=True)
+    assert json.loads(out) == policy
+    try:
+        secondary.s3_client.put_bucket_request_payment(
+            Bucket=bucket_name,
+            RequestPaymentConfiguration={'Payer': 'Requester'})
+        assert False, 'expected AccessDenied from the platform policy'
+    except ClientError as e:
+        assert e.response['Error']['Code'] == 'AccessDenied'
+
+    primary.zone.cluster.admin(
+        ['bucket', 'platform-policy', 'rm', '--bucket', bucket_name] +
+        primary.zone.zone_args())
+    zonegroup_meta_checkpoint(zonegroup)
+
+    _, ret = secondary.zone.cluster.admin(
+        ['bucket', 'platform-policy', 'get', '--bucket', bucket_name] +
+        secondary.zone.zone_args(), check_retcode=False, read_only=True)
+    assert ret == errno.ENOENT
+    secondary.s3_client.put_bucket_request_payment(
+        Bucket=bucket_name,
+        RequestPaymentConfiguration={'Payer': 'BucketOwner'})
 
 
 def check_bucket_eq(zone_conn1, zone_conn2, bucket):
