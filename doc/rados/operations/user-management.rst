@@ -770,6 +770,19 @@ Capability syntax follows this form::
 
         mgr 'allow module {module-name} [with {key1} {match-type} {value1} ...] {access-spec} [network {network/prefix}]'
 
+  When the Manager authorizes a command, it does not compare the ``with``
+  arguments of an ``allow module`` grant, or the ``pool`` and ``namespace``
+  arguments of ``profile rbd`` and ``profile rbd-read-only``, with the
+  arguments of the command. These arguments restrict only what the module
+  itself checks against them. Of the modules included with Ceph, only
+  ``rbd_support`` checks them: it limits its ``rbd task``, ``rbd perf image``,
+  ``rbd mirror snapshot schedule`` and ``rbd trash purge schedule`` commands to
+  the pool and namespace of the grant. A schedule for a whole pool requires a
+  grant with no ``namespace`` argument, and a schedule for all pools requires
+  a grant with neither a ``pool`` nor a ``namespace`` argument. For any other
+  module, an ``allow module`` grant with a ``with`` clause allows every
+  command of the module, with any arguments.
+
   The ``{access-spec}`` syntax is as follows: ::
 
         * | all | [r][w][x]

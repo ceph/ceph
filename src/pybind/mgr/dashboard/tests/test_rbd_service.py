@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=dangerous-default-value,too-many-public-methods
 
+import json
 import unittest
 from datetime import datetime
 from unittest.mock import MagicMock
@@ -12,7 +13,6 @@ except ImportError:
 
 from .. import mgr
 from ..exceptions import DashboardException
-from ..services.ceph_service import SendCommandError
 from ..services.rbd import RbdConfiguration, RbdMirroringService, \
     RBDSchedulerInterval, RbdService, get_image_spec, parse_image_spec
 
@@ -182,43 +182,47 @@ class RbdServiceTest(unittest.TestCase):
             self.assertEqual(res, images[i*2:(i*2)+2])
 
 
-@mock.patch('dashboard.services.ceph_service.CephService.send_command')
+@mock.patch('dashboard.mgr.remote')
 class RbdMirroringScheduleTest(unittest.TestCase):
 
-    def test_schedule_add_remove(self, send_command):
+    def test_schedule_add_remove(self, remote):
+        remote.return_value = (0, '', '')
         RbdMirroringService.snapshot_schedule_add('pool/image', '1h')
-        send_command.assert_called_with('mon', 'rbd mirror snapshot schedule add',
-                                        to_json=False, level_spec='pool/image',
-                                        interval='1h')
+        remote.assert_called_with('rbd_support', 'mirror_snapshot_schedule_add',
+                                  level_spec='pool/image', interval='1h')
         RbdMirroringService.snapshot_schedule_remove('')
-        send_command.assert_called_with('mon', 'rbd mirror snapshot schedule remove',
-                                        to_json=False, level_spec='')
+        remote.assert_called_with('rbd_support', 'mirror_snapshot_schedule_remove',
+                                  level_spec='')
 
-    def test_schedule_add_error_is_raised(self, send_command):
-        send_command.side_effect = SendCommandError(
-            'rbd_support module is not ready, try again',
-            'rbd mirror snapshot schedule add', {}, -11)
-        with self.assertRaises(DashboardException):
+    def test_schedule_add_error_is_raised(self, remote):
+        remote.return_value = (-11, '', 'rbd_support module is not ready, try again')
+        with self.assertRaises(DashboardException) as ctx:
             RbdMirroringService.snapshot_schedule_add('pool/image', '1h')
+        self.assertIn('rbd_support module is not ready, try again', str(ctx.exception))
 
-    def test_schedule_info(self, send_command):
-        def command(_, prefix, **kwargs):
+    def test_schedule_info(self, remote):
+        def call(module, method, **kwargs):
+            self.assertEqual(module, 'rbd_support')
             self.assertEqual(kwargs.get('level_spec'), 'pool/image')
-            if prefix == 'rbd mirror snapshot schedule list':
-                return {'1': {'name': 'pool/image',
-                              'schedule': [{'interval': '1h', 'start_time': None}]}}
-            return {'scheduled_images': [{'image': 'pool/image',
-                                          'schedule_time': '2026-11-18 18:00:00'}]}
-        send_command.side_effect = command
+            if method == 'mirror_snapshot_schedule_list':
+                return 0, json.dumps({'1': {'name': 'pool/image', 'schedule': [
+                    {'interval': '1h', 'start_time': None}]}}), ''
+            self.assertEqual(method, 'mirror_snapshot_schedule_status')
+            return 0, json.dumps({'scheduled_images': [
+                {'image': 'pool/image', 'schedule_time': '2026-11-18 18:00:00'}]}), ''
+        remote.side_effect = call
         self.assertEqual(RbdMirroringService.get_snapshot_schedule_info('pool/image'), [{
             'name': 'pool/image',
             'schedule_interval': [{'interval': '1h', 'start_time': None}],
             'schedule_time': '2026-11-18 18:00:00',
         }])
 
-    def test_schedule_info_query_error(self, send_command):
-        send_command.side_effect = SendCommandError(
-            'rbd_support module is not ready, try again',
-            'rbd mirror snapshot schedule list', {}, -11)
+    def test_schedule_info_query_error(self, remote):
+        remote.return_value = (-11, '', 'rbd_support module is not ready, try again')
         self.assertIsNone(RbdMirroringService.get_snapshot_schedule_info('pool/image'))
         self.assertIsNone(RbdMirroringService.get_schedule_interval('pool/'))
+
+    def test_schedule_module_not_loaded(self, remote):
+        remote.side_effect = ImportError('Module not found')
+        with self.assertRaises(DashboardException):
+            RbdMirroringService.snapshot_schedule_remove('pool/image')

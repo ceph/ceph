@@ -28,6 +28,7 @@ recreate_pools() {
 
 delete_users() {
     (ceph auth del client.volumes || true) >/dev/null 2>&1
+    (ceph auth del client.volumes_ns || true) >/dev/null 2>&1
     (ceph auth del client.images || true) >/dev/null 2>&1
 
     (ceph auth del client.snap_none || true) >/dev/null 2>&1
@@ -44,6 +45,10 @@ create_users() {
 	mon 'profile rbd' \
 	osd 'profile rbd pool=volumes, profile rbd-read-only pool=images' \
 	mgr 'profile rbd pool=volumes, profile rbd-read-only pool=images' >> $KEYRING
+    ceph auth get-or-create client.volumes_ns \
+	mon 'profile rbd' \
+	osd 'profile rbd pool=volumes namespace=ns' \
+	mgr 'profile rbd pool=volumes namespace=ns' >> $KEYRING
     ceph auth get-or-create client.images mon 'profile rbd' osd 'profile rbd pool=images' >> $KEYRING
 
     ceph auth get-or-create client.snap_none mon 'allow r' >> $KEYRING
@@ -275,6 +280,40 @@ test_rbd_support() {
     rbd -k $KEYRING --id volumes create --image-format 2 --image-feature $IMAGE_FEATURES -s 1 volumes/foo
     ceph -k $KEYRING --id volumes rbd task add remove volumes/foo
     expect 13 ceph -k $KEYRING --id volumes rbd task add remove images/foo
+
+    # schedules are limited to the pools and namespaces of the caps too
+    rbd -k $KEYRING --id volumes trash purge schedule add -p volumes 1d
+    rbd -k $KEYRING --id volumes trash purge schedule ls -p volumes | grep 'every 1d'
+    expect 13 rbd -k $KEYRING --id volumes trash purge schedule add -p images 1d
+    expect 13 rbd -k $KEYRING --id volumes trash purge schedule add 1d
+    rbd trash purge schedule add -p images 2d
+    rbd trash purge schedule add 3d
+    rbd -k $KEYRING --id volumes trash purge schedule ls -p images | grep 'every 2d'
+    expect 13 rbd -k $KEYRING --id volumes trash purge schedule remove -p images
+    expect 13 rbd -k $KEYRING --id volumes trash purge schedule remove
+    local schedules
+    schedules=$(rbd -k $KEYRING --id volumes trash purge schedule ls -R)
+    echo "$schedules" | grep 'every 1d'
+    echo "$schedules" | grep 'every 2d'
+    test "$(echo "$schedules" | grep -c 'every 3d')" = 0
+    rbd trash purge schedule ls -R | grep 'every 3d'
+
+    rbd -k $KEYRING --id volumes mirror snapshot schedule add -p volumes 1d
+    expect 13 rbd -k $KEYRING --id volumes mirror snapshot schedule add -p images 1d
+    rbd -k $KEYRING --id volumes mirror snapshot schedule remove -p volumes
+
+    rbd namespace create volumes/ns
+    rbd -k $KEYRING --id volumes_ns trash purge schedule add -p volumes --namespace ns 1h
+    expect 13 rbd -k $KEYRING --id volumes_ns trash purge schedule add -p volumes 1h
+    expect 13 rbd -k $KEYRING --id volumes_ns trash purge schedule ls -p volumes
+    schedules=$(rbd -k $KEYRING --id volumes_ns trash purge schedule ls -R)
+    echo "$schedules" | grep 'every 1h'
+    test "$(echo "$schedules" | grep -c 'every 1d')" = 0
+    rbd -k $KEYRING --id volumes_ns trash purge schedule remove -p volumes --namespace ns
+
+    rbd trash purge schedule remove 3d
+    rbd trash purge schedule remove -p images 2d
+    rbd trash purge schedule remove -p volumes 1d
 }
 
 cleanup() {

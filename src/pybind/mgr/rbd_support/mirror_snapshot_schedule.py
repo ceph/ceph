@@ -10,7 +10,7 @@ from threading import Condition, Lock, Thread
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple, Union
 
 from .common import get_rbd_pools
-from .schedule import LevelSpec, Schedules
+from .schedule import AuthorizedFuncT, LevelSpec, Schedules
 
 
 def namespace_validator(ioctx: rados.Ioctx) -> None:
@@ -591,17 +591,21 @@ class MirrorSnapshotScheduleHandler:
             self.rebuild_queue()
         return 0, "", ""
 
-    def list(self, level_spec: LevelSpec) -> Tuple[int, str, str]:
+    def list(self,
+             level_spec: LevelSpec,
+             authorized: Optional[AuthorizedFuncT] = None) -> Tuple[int, str, str]:
         self.log.debug(
             "MirrorSnapshotScheduleHandler: list: level_spec={}".format(
                 level_spec.name))
 
         with self.lock:
-            result = self.schedules.to_list(level_spec)
+            result = self.schedules.to_list(level_spec, authorized)
 
         return 0, json.dumps(result, indent=4, sort_keys=True), ""
 
-    def status(self, level_spec: LevelSpec) -> Tuple[int, str, str]:
+    def status(self,
+               level_spec: LevelSpec,
+               authorized: Optional[AuthorizedFuncT] = None) -> Tuple[int, str, str]:
         self.log.debug(
             "MirrorSnapshotScheduleHandler: status: level_spec={}".format(
                 level_spec.name))
@@ -611,6 +615,8 @@ class MirrorSnapshotScheduleHandler:
             for schedule_time in sorted(self.queue):
                 for pool_id, namespace, image_id in self.queue[schedule_time]:
                     if not level_spec.matches(pool_id, namespace, image_id):
+                        continue
+                    if authorized and not authorized(pool_id, namespace):
                         continue
                     image_name = self.images[pool_id][namespace][image_id]
                     scheduled_images.append({
