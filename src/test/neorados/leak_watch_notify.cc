@@ -14,6 +14,7 @@
 
 #include <iostream>
 #include <optional>
+#include <string_view>
 
 #include <boost/asio.hpp>
 #include <boost/system/error_code.hpp>
@@ -29,23 +30,51 @@ using boost::system::error_code;
 // Intentionally get a watch and don't unwatch it to make sure we call
 // `linger_cancel` and don't leak.
 
+// The watched object must exist: otherwise the watch fails (ENOENT), and
+// there is no linger operation left to clean up.
+
+static bool failed(std::string_view what, error_code ec)
+{
+  if (ec) {
+    std::cerr << what << " failed: " << ec.message() << std::endl;
+  }
+  return !!ec;
+}
+
 int main()
-{    
+{
   asio::io_context c;
   std::string_view oid = "obj";
+  int ret = 1; // cleared only once the watch is established
 
   std::optional<neorados::RADOS> rados;
   neorados::IOContext pool;
   auto b = create_test_builder();
   b.build(c, [&](error_code ec, neorados::RADOS r_) {
+    if (failed("build", ec)) {
+      return;
+    }
     rados = std::move(r_);
     create_pool(*rados, get_temp_pool_name(),
-		[&](error_code ec, int64_t poolid) {
-		  pool.set_pool(poolid);
-		  rados->watch(oid, pool, [&](error_code, std::uint64_t cookie) {
-		    std::cout << "Got watch: " << cookie << std::endl;
-		  });
-		});
+                [&](error_code ec, int64_t poolid) {
+      if (failed("create_pool", ec)) {
+        return;
+      }
+      pool.set_pool(poolid);
+      create_obj(*rados, oid, pool, [&](error_code ec) {
+        if (failed("create_obj", ec)) {
+          return;
+        }
+        rados->watch(oid, pool, [&](error_code ec, std::uint64_t cookie) {
+          if (failed("watch", ec)) {
+            return;
+          }
+          std::cout << "Got watch: " << cookie << std::endl;
+          ret = 0;
+        });
+      });
+    });
   });
   c.run();
+  return ret;
 }
