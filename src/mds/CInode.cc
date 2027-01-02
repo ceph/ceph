@@ -398,7 +398,8 @@ void CInode::add_need_snapflush(CInode *snapin, snapid_t snapid, client_t client
   clients.insert(client);
 }
 
-void CInode::remove_need_snapflush(CInode *snapin, snapid_t snapid, client_t client)
+void CInode::remove_need_snapflush(CInode *snapin, snapid_t snapid, client_t client,
+				  bool unpin_snapin)
 {
   dout(10) << __func__ << " client." << client << " snapid " << snapid << " on " << snapin << dendl;
   auto it = client_need_snapflush.find(snapid);
@@ -413,7 +414,8 @@ void CInode::remove_need_snapflush(CInode *snapin, snapid_t snapid, client_t cli
   }
   if (it->second.empty()) {
     client_need_snapflush.erase(it);
-    snapin->auth_unpin(this);
+    if (unpin_snapin)
+      snapin->auth_unpin(this);
 
     if (client_need_snapflush.empty()) {
       put(CInode::PIN_NEEDSNAPFLUSH);

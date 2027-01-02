@@ -571,6 +571,96 @@ class TestSnapshots(CephFSTestCase):
         """
         self._test_cap_flush_before_snap_update(snap_rank=2, nsnaps=8)
 
+    def test_rmsnap_cap_flush_race(self):
+        """
+        check that the MDS survives a cap flush that a client sent before it
+        learned that a snap was removed
+
+        The MDS expects a snapflush from every client that held write caps on a
+        file when the file was COWed into a snap. If the snap is removed before
+        the client has let go of its caps, its next cap flush still follows the
+        removed snap. Handling that flush must not make the MDS lose track of
+        the snapped inode that the snapflush is pending on.
+
+        The writer gets messages from the MDS late, so that its flush always
+        goes out before it hears about the rmsnap. Both clients live in one
+        process to keep the time between the two well below that delay.
+        """
+        gid = self.fs.get_rank()['gid']
+
+        ino = int(self.mount_a.run_python(dedent("""
+            import json, os, threading, time
+            import cephfs as libcephfs
+
+            def mount(conf=None):
+                c = libcephfs.LibCephFS(conf=conf, conffile='')
+                c.mount()
+                return c
+
+            # The delay queue is set up when a connection is established, so
+            # the type has to be there from the start. Nothing is delayed until
+            # the probability is raised. The long release delay keeps the
+            # writer from flushing its caps before the snap is removed.
+            writer = mount({'ms_inject_delay_type': 'mds',
+                            'ms_inject_delay_max': '10',
+                            'client_caps_release_delay': '60'})
+            other = mount()
+
+            other.mkdir('/d0', 0o755)
+            other.mkdir('/d1', 0o755)
+            fd = writer.open('/d0/f', os.O_CREAT | os.O_WRONLY, 0o644)
+            writer.write(fd, b'a' * 4096, 0)
+            writer.fsync(fd, 0)
+            ino = writer.fstat(fd).st_ino
+
+            # An update by the MDS COWs the file up to the latest snap in the
+            # file system, one by the client only up to the latest snap it
+            # knows of for the file. Take a snap elsewhere and set an xattr, so
+            # that the snapped inode extends past s0. A flush that follows s0
+            # then updates the snapped inode too.
+            other.mksnap('/d0', 's0', 0o755)
+            other.mksnap('/d1', 's1', 0o755)
+            writer.fsetxattr(fd, 'user.foo', b'bar', 0)
+
+            # let the writer get back the caps that the setxattr revoked,
+            # otherwise the MDS does not take the flush below as a release
+            writer.fsync(fd, 0)
+            time.sleep(2)
+
+            # the head inode is auth pinned while a snapflush is pending
+            cmd = json.dumps({'prefix': 'dump inode', 'number': ino,
+                              'format': 'json'})
+            r, out, err = other.mds_command('0', cmd, '')
+            assert r == 0, err
+            assert json.loads(out)['auth_pins'] > 0, 'no snapflush pending'
+
+            # leave the file with dirty metadata but no dirty data, so that the
+            # writer drops all of its write caps with the flush
+            writer.write(fd, b'b' * 4096, 4096)
+            writer.fsync(fd, 1)
+
+            writer.conf_set('ms_inject_delay_probability', '1')
+            other.rmsnap('/d0', 's0')
+            writer.close(fd)
+            # sends the cap flush right away, but waits for the (late) ack
+            t = threading.Thread(target=writer.sync_fs)
+            t.start()
+            time.sleep(1)
+            writer.conf_set('ms_inject_delay_probability', '0')
+            t.join()
+
+            writer.shutdown()
+            other.shutdown()
+            print(ino)
+            """), sudo=True, timeout=300))
+
+        self.assertEqual(self.fs.get_rank()['gid'], gid, "rank 0 was replaced")
+
+        # the snapflush is no longer pending either
+        self.wait_until_true(
+            lambda: self.fs.rank_asok(['dump', 'inode', str(ino)])['auth_pins'] == 0,
+            timeout=30)
+
     def test_multimds_past_parents(self):
         """
         check if past parents are properly recorded during across authority rename
