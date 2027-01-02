@@ -5159,16 +5159,6 @@ options:
   - startup
   see_also:
   with_legacy: true
-- name: rgw_d4n_backend_address
-  type: str
-  level: advanced
-  desc: The backend address used by D4N cache
-  default: 127.0.0.1:6379
-  services:
-  - rgw
-  flags:
-  - startup
-  with_legacy: true
 - name: rgw_bucket_eexist_override
   type: bool
   level: advanced
