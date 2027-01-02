@@ -2,6 +2,8 @@ from typing import Dict
 from unittest import TestCase, mock
 import errno
 
+import pytest
+
 from prometheus.module import Metric, LabelValues, Number, HealthHistory, ThreadSafeLRUCacheDict, Module
 import json
 import threading
@@ -1067,3 +1069,20 @@ class TestRgwZoneIds(TestCase):
         self.assertEqual(
             Module.get_rgw_zone_ids(self.module),
             {'1': 'z1', 'a': 'z1', '2': 'z2', 'b': 'z2'})
+
+
+@pytest.mark.parametrize(
+    'daemon_id, expected',
+    [
+        ('host1.rgw.0', '0'),
+        # One dot used to raise IndexError: the guard only checked for a
+        # dot, then indexed split()[2], which needs two dots.
+        ('host1.rgw0', 'host1.rgw0'),
+        ('rgw0', 'rgw0'),
+        ('', ''),
+        (None, ''),
+        ('host1.rgw.foo.bar', 'foo'),
+    ],
+)
+def test_parse_rgw_instance_id(daemon_id, expected):
+    assert Module._parse_rgw_instance_id(daemon_id) == expected
