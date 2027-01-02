@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The unused `rgw_put_obj_max_window_size` option has been removed.
+          RGW writes objects with a fixed window of `rgw_put_obj_min_window_size`
+          and has not read the maximum since Nautilus.
