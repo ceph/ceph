@@ -1427,6 +1427,11 @@ Allocator* BlueStore::clone_allocator_without_bluefs(Allocator *src_allocator)
     return nullptr;
   }
 
+  // Space that BlueFS has freed returns to the shared allocator only when its
+  // async discard completes. Missing from both the copy and BlueFS, it would
+  // be lost, and BlueFS could then allocate it and fail the next mount.
+  bluefs->discard_drain();
+
   uint64_t num_entries = 0;
   copy_allocator(src_allocator, allocator, &num_entries);
 

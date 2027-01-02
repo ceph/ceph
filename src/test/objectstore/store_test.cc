@@ -13283,6 +13283,52 @@ TEST_P(StoreTestSpecificAUSize, BluefsWriteInNoWalDiskEnvTest) {
   dump_bluefs_stats();
 }
 
+// BlueFS frees space through its own async discard queue. The allocation
+// file that umount writes must still count that space as free: otherwise
+// the space is lost, and if BlueFS writes into it, the next mount aborts.
+TEST_P(StoreTestSpecificAUSize, AllocationFileWithBluefsAsyncDiscard) {
+  if (string(GetParam()) != "bluestore")
+    return;
+
+  // the allocation file is only used when the DB is on an SSD
+  SetVal(g_conf(), "bluestore_debug_enforce_settings", "ssd");
+  SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
+  SetVal(g_conf(), "bdev_debug_force_discard_support", "true");
+  SetVal(g_conf(), "bdev_enable_discard", "true");
+  SetVal(g_conf(), "bdev_async_discard_threads", "1");
+  // the discards of what umount frees in BlueFS then complete only after
+  // the allocation file is written, unless umount waits for them
+  SetVal(g_conf(), "bdev_debug_discard_sleep", "500");
+  g_conf().apply_changes(nullptr);
+
+  StartDeferred(0x1000);
+
+  coll_t cid;
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+  bufferlist bl;
+  bl.append(std::string(0x10000, 'a'));
+  for (int i = 0; i < 100; i++) {
+    ObjectStore::Transaction t;
+    ghobject_t hoid(hobject_t(sobject_t("obj" + stringify(i), CEPH_NOSNAP)));
+    t.write(cid, hoid, 0, bl.length(), bl);
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+  ch.reset();
+
+  ASSERT_EQ(0, store->umount());
+  BlueStore* bstore = dynamic_cast<BlueStore*> (store.get());
+  ceph_assert(bstore);
+  // compares the allocation file with the allocations rebuilt from onodes
+  int r = bstore->read_allocation_from_drive_for_bluestore_tool();
+  ASSERT_EQ(0, store->mount());
+  ASSERT_EQ(0, r);
+}
+
 TEST_P(StoreTestOmapUpgrade, NoOmapHeader) {
   if (string(GetParam()) != "bluestore")
     return;

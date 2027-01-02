@@ -296,6 +296,9 @@ int KernelDevice::open(const string& p)
       this->devname = devname;
     }
   }
+  if (cct->_conf.get_val<bool>("bdev_debug_force_discard_support")) {
+    support_discard = true;
+  }
 
   r = _post_open();
   if (r < 0) {

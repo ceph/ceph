@@ -601,6 +601,15 @@ void BlueFS::handle_discard(unsigned id, interval_set<uint64_t>& to_release)
   }
 }
 
+void BlueFS::discard_drain()
+{
+  for (auto p : bdev) {
+    if (p) {
+      p->discard_drain();
+    }
+  }
+}
+
 uint64_t BlueFS::get_used()
 {
   uint64_t used = 0;
@@ -917,10 +926,7 @@ void BlueFS::_init_alloc()
 void BlueFS::_stop_alloc()
 {
   dout(20) << __func__ << dendl;
-  for (auto p : bdev) {
-    if (p)
-      p->discard_drain();
-  }
+  discard_drain();
 
   for (size_t i = 0; i < alloc.size(); ++i) {
     if (alloc[i] && !is_shared_alloc(i)) {

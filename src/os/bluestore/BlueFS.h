@@ -966,6 +966,9 @@ public:
 
   // handler for discard event
   void handle_discard(unsigned dev, interval_set<uint64_t>& to_release);
+  // Waits until the async discards queued so far have completed and the
+  // space they cover is back in the allocators.
+  void discard_drain();
 
   void flush(FileWriter *h, bool force = false);
 

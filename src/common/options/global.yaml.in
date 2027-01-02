@@ -7642,6 +7642,19 @@ options:
     `bdev_debug_discard_sleep` milliseconds
   default: 0
   with_legacy: true
+- name: bdev_debug_force_discard_support
+  type: bool
+  level: dev
+  desc: For testing only. Treat the device as supporting discard, so that the
+    discard code paths, the async discard queue included, also run on
+    file-backed devices. The device rejects the discards, and the rejection
+    is ignored.
+  default: false
+  with_legacy: false
+  see_also:
+  - bdev_enable_discard
+  - bdev_async_discard_threads
+  - bdev_debug_discard_sleep
 - name: bluestore_cleaner_sleep_interval
   type: float
   level: advanced
