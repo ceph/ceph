@@ -2153,6 +2153,23 @@ __u32 buffer::list::crc32c(__u32 crc) const
   return crc;
 }
 
+bool buffer::list::verify_cached_crc() const
+{
+  for (const auto& node : _buffers) {
+    if (!node.length()) {
+      continue;
+    }
+    pair<uint32_t, uint32_t> ccrc;
+    if (node._raw->get_crc({node.offset(), node.offset() + node.length()},
+			   &ccrc) &&
+	ceph_crc32c(ccrc.first, (unsigned char*)node.c_str(), node.length()) !=
+	  ccrc.second) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void buffer::list::invalidate_crc()
 {
   for (const auto& node : _buffers) {
