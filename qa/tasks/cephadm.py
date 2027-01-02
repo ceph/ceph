@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
 import yaml
 
@@ -35,23 +36,52 @@ CEPH_ROLE_TYPES = ['mon', 'mgr', 'osd', 'mds', 'rgw', 'prometheus']
 
 log = logging.getLogger(__name__)
 
+# runc 1.2 and later fail to start a container if a file it bind-mounts is
+# renamed over while the container starts. cephadm updates the /etc/ceph files
+# that the shell mounts by renaming a new copy over them, so a shell started at
+# that moment fails before its command runs, and can be run again.
+SHELL_MOUNT_MOVED = 'was moved while re-opening'
+SHELL_TRIES = 3
+
 
 def _shell(ctx, cluster_name, remote, args, extra_cephadm_args=[], **kwargs):
     teuthology.get_testdir(ctx)
-    return remote.run(
-        args=[
-            'sudo',
-            ctx.cephadm,
-            '--image', ctx.ceph[cluster_name].image,
-            'shell',
-            '-c', '/etc/ceph/{}.conf'.format(cluster_name),
-            '-k', '/etc/ceph/{}.client.admin.keyring'.format(cluster_name),
-            '--fsid', ctx.ceph[cluster_name].fsid,
-            ] + extra_cephadm_args + [
-            '--',
-            ] + args,
-        **kwargs
-    )
+    cmd = [
+        'sudo',
+        ctx.cephadm,
+        '--image', ctx.ceph[cluster_name].image,
+        'shell',
+        '-c', '/etc/ceph/{}.conf'.format(cluster_name),
+        '-k', '/etc/ceph/{}.client.admin.keyring'.format(cluster_name),
+        '--fsid', ctx.ceph[cluster_name].fsid,
+        ] + extra_cephadm_args + [
+        '--',
+        ] + args
+    stdin = kwargs.get('stdin')
+    stderr = kwargs.get('stderr')
+    if (not kwargs.get('wait', True)
+            or not (stdin is None or isinstance(stdin, (str, bytes)))
+            or not (stderr is None or isinstance(stderr, StringIO))):
+        return remote.run(args=cmd, **kwargs)
+    if stderr is None:
+        kwargs['stderr'] = stderr = StringIO()
+    for attempt in range(1, SHELL_TRIES + 1):
+        try:
+            proc = remote.run(args=cmd, **kwargs)
+        except CommandFailedError:
+            if attempt == SHELL_TRIES or SHELL_MOUNT_MOVED not in stderr.getvalue():
+                raise
+        else:
+            if (proc.exitstatus == 0 or attempt == SHELL_TRIES
+                    or SHELL_MOUNT_MOVED not in stderr.getvalue()):
+                return proc
+        log.info(f'cephadm shell container did not start, attempt {attempt} '
+                 f'of {SHELL_TRIES}: a mounted file was replaced; retrying')
+        for f in (kwargs.get('stdout'), stderr):
+            if isinstance(f, (StringIO, BytesIO)):
+                f.seek(0)
+                f.truncate()
+        time.sleep(1)
 
 
 def _cephadm_remotes(ctx, log_excluded=False):
