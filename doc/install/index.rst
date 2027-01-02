@@ -24,7 +24,8 @@ up the cluster.
 
 .. _recommended-methods:
 
-.. rubric:: Choose a Deployment Method
+Choose a Deployment Method
+==========================
 
 .. list-table::
    :header-rows: 1
@@ -35,29 +36,29 @@ up the cluster.
      - Where to go
    * - :term:`cephadm` (recommended)
      - Installing and managing a cluster on Linux :term:`hosts <Host>` that
-       have systemd, Python 3, and Podman or Docker. Cephadm supports only
-       Octopus and newer :term:`releases <Ceph Release>`.
+       have systemd, Python 3.9 or later, and Podman or Docker. Cephadm
+       supports only Octopus and newer :term:`releases <Ceph Release>`.
      - :ref:`cephadm_deploying_new_cluster`
    * - Rook (recommended for Kubernetes)
      - Running Ceph in Kubernetes, with storage resources and provisioning
        managed through Kubernetes APIs, or connecting a Kubernetes cluster
        to an existing (external) Ceph cluster
-     - `rook.io <https://rook.io/>`__
+     - `Rook project <https://rook.io/>`__
    * - ceph-salt
      - Installing Ceph with Salt and cephadm
-     - `github.com/ceph/ceph-salt <https://github.com/ceph/ceph-salt>`__
+     - `ceph-salt repository <https://github.com/ceph/ceph-salt>`__
    * - Juju
      - Installing Ceph with Juju
-     - `charmhub.io/ceph-mon <https://charmhub.io/ceph-mon>`__
+     - `Ceph Juju charm <https://charmhub.io/ceph-mon>`__
    * - Puppet
      - Installing Ceph with Puppet
-     - `github.com/openstack/puppet-ceph
+     - `puppet-ceph module
        <https://github.com/openstack/puppet-ceph>`__
    * - OpenNebula HCI clusters
      - Deploying Ceph as the storage of OpenNebula 6.10 HCI clusters, on
        bare-metal servers in AWS or on premises (a legacy component that
        OpenNebula 7 no longer includes)
-     - `docs.opennebula.io (6.10)
+     - `OpenNebula 6.10 HCI documentation
        <https://docs.opennebula.io/6.10/provision_clusters/hci_clusters/overview.html>`__
    * - Manual installation
      - Developing your own deployment scripts, or installing on hosts that
@@ -70,7 +71,8 @@ fully supported. Rook supports the orchestrator API but implements only some
 of its commands: for example, ``ceph orch`` cannot create or remove OSDs in
 a Rook cluster. Use the Rook operator for that.
 
-.. rubric:: Plan
+Plan
+========
 
 - :ref:`hardware-recommendations`: how to choose CPUs, memory, storage
   devices, and networks for a cluster.
@@ -79,7 +81,8 @@ a Rook cluster. Use the Rook operator for that.
 - :doc:`/cephadm/compatibility`: the Podman versions that work with each Ceph
   release, and the cephadm features that are still under development.
 
-.. rubric:: Set Up
+Set Up
+========
 
 - :ref:`packages`: add the Ceph package repository for APT or DNF, use
   development builds, or download packages for hosts without internet
@@ -92,7 +95,8 @@ a Rook cluster. Use the Rook operator for that.
   :term:`keyring <Keyring>` that the Windows client needs to connect to a
   cluster.
 
-.. rubric:: Look Up
+Look Up
+========
 
 - :ref:`containers`: where Ceph publishes its container images, and what
   each tag points to.
@@ -101,14 +105,19 @@ a Rook cluster. Use the Rook operator for that.
 - `Ceph Releases (index)`_: the releases that are maintained now, and the
   release notes of every release.
 
-.. rubric:: Next Steps
+Next Steps
+==========
 
 - :doc:`/cephadm/upgrade`: upgrade a cluster that cephadm manages to a new
   release.
+- For clusters deployed with Rook or another deployment tool, follow that
+  tool's upgrade instructions. For a manual installation, see
+  :ref:`Upgrade <upgrade-software>`.
 - :ref:`rados-operations`: check the cluster's health, monitor it, manage
   :term:`pools <Pools>` and data placement, and add or replace hardware.
 
-.. rubric:: Additional Resources
+Additional Resources
+====================
 
 - :ref:`Cephadm <cephadm>`: managing hosts and services, and the other tasks
   that cephadm performs after deployment.

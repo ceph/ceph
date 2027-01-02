@@ -36,7 +36,8 @@ tools.
 
 .. _get-software:
 
-.. rubric:: Get the Software
+Get the Software
+================
 
 - :ref:`packages`: add the Ceph repository for APT or DNF, the easiest and
   most common way to get Ceph, or download the pre-compiled packages from it.
@@ -52,7 +53,8 @@ tools.
 
 .. _install-software:
 
-.. rubric:: Install the Software
+Install the Software
+====================
 
 - :ref:`install_storage_cluster`: install the packages on each node with APT
   or DNF, or install a build.
@@ -62,7 +64,8 @@ tools.
 
 .. _deploy-a-cluster-manually:
 
-.. rubric:: Deploy a Cluster by Hand
+Deploy a Cluster by Hand
+========================
 
 - :ref:`manual-deployment`: create the first :term:`Monitor <Ceph Monitor>`,
   then add a :term:`Manager <Ceph Manager>`, :term:`OSDs <Ceph OSD>`, a
@@ -73,7 +76,8 @@ tools.
 
 .. _upgrade-software:
 
-.. rubric:: Upgrade
+Upgrade
+========
 
 Read the release notes of the new version before you upgrade: they give the
 required upgrade sequence and any release-specific steps.
@@ -93,12 +97,14 @@ that changes the SELinux file contexts also stops ``ceph.target`` while it
 relabels the files, and then starts it again, which restarts every Ceph
 daemon on the host.
 
-.. rubric:: Next Steps
+Next Steps
+==========
 
 - :ref:`rados-operations`: check the cluster's health, monitor it, manage
   :term:`pools <Pools>` and data placement, and add or replace hardware.
 
-.. rubric:: Additional Resources
+Additional Resources
+====================
 
 - :ref:`install-overview`: every installation method, including cephadm and
   Rook.
