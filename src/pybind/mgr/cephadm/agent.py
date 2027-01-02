@@ -105,6 +105,11 @@ cherrypy.tools.cephadm_agent_stats_end = cherrypy.Tool(
     'on_end_request', _agent_stats_request_end
 )
 
+# consecutive failed mgr -> agent messenger deliveries after which a host's
+# agent is considered unreachable (e.g. its listener port is firewalled),
+# even though the agent may still be successfully reporting to the mgr
+AGENT_MESSENGER_FAILURE_THRESHOLD = 3
+
 
 class AgentEndpoint:
 
@@ -1103,10 +1108,21 @@ class HostData:
 
             error_daemons_new = error_daemons_old
             if 'ls' in data and data['ls']:
-                self.mgr._process_ls_output(host, data['ls'])
-                error_daemons_new = host_error_daemons()
-                if error_daemons_new != error_daemons_old:
-                    self.mgr.update_failed_daemon_health_check()
+                if not up_to_date:
+                    # This report's ack doesn't match our latest request, so
+                    # it may predate a daemon we deployed here over SSH while
+                    # waiting out this (or another) host's stale metadata.
+                    # Applying it would hide that daemon and cause a
+                    # redeploy, so skip it and just note why. A fresh report
+                    # will come once this host's ack catches up.
+                    self.mgr.log.debug(
+                        f'Ignoring daemon list from agent on {host}: report is not up to '
+                        'date, so it may predate a recent deploy.')
+                else:
+                    self.mgr._process_ls_output(host, data['ls'])
+                    error_daemons_new = host_error_daemons()
+                    if error_daemons_new != error_daemons_old:
+                        self.mgr.update_failed_daemon_health_check()
             if 'networks' in data and data['networks']:
                 self.mgr.cache.update_host_networks(host, data['networks'])
             if 'facts' in data and data['facts']:
@@ -1196,6 +1212,18 @@ class AgentMessageThread(threading.Thread):
                         secure_agent_socket.sendall(msg.encode('utf-8'))
                         self.agent_response = secure_agent_socket.recv(1024).decode()
                 self.mgr.log.debug(f'Received "{self.agent_response}" from agent on host {self.host}')
+                if self.agent_response != 'ACK':
+                    # the agent's listener sends back an error string instead
+                    # of ACK when it couldn't process the message. The
+                    # connection itself worked, but the push didn't, so this
+                    # must still count as a failed delivery.
+                    self.mgr.log.error(
+                        f'Agent on {self.host} did not acknowledge the message: '
+                        f'{self.agent_response}. Agent config deps left unchanged for retry')
+                    self.mgr.agent_cache.record_message_failure(self.host)
+                    self.mgr.agent_cache.sending_agent_message[self.host] = False
+                    return
+                self.mgr.agent_cache.record_message_success(self.host)
                 if self.daemon_spec:
                     self.mgr.agent_cache.agent_config_successfully_delivered(self.daemon_spec)
                     self.mgr.log.info(
@@ -1215,6 +1243,7 @@ class AgentMessageThread(threading.Thread):
                 self.mgr.log.error(
                     f'Could not connect to agent on host {self.host}: {e}. '
                     f'Agent config deps left unchanged for retry')
+                self.mgr.agent_cache.record_message_failure(self.host)
                 self.mgr.agent_cache.sending_agent_message[self.host] = False
                 return
             except Exception as e:
@@ -1223,6 +1252,7 @@ class AgentMessageThread(threading.Thread):
                 self.mgr.log.error(
                     f'Failed to contact agent on host {self.host}: {e}. '
                     f'Agent config deps left unchanged for retry')
+                self.mgr.agent_cache.record_message_failure(self.host)
                 self.mgr.agent_cache.sending_agent_message[self.host] = False
                 return
 
@@ -1306,6 +1336,53 @@ class CephadmAgentHelpers:
                 count=len(down_agent_hosts),
                 detail=detail,
             )
+
+    def agent_push_unreachable(self, host: str) -> bool:
+        # an agent can keep polling the mgr successfully (so _agent_down()
+        # never trips) while the mgr is unable to push anything to its
+        # listener, e.g. because that port is firewalled. Track that
+        # separately via consecutive messenger delivery failures.
+        failures = self.mgr.agent_cache.mgr_to_agent_messenger_failures.get(host, 0)
+        return failures >= AGENT_MESSENGER_FAILURE_THRESHOLD
+
+    def _metadata_wait_cap(self) -> float:
+        down_mult: float = max(self.mgr.agent_down_multiplier, 1.5)
+        return max(300.0, 5 * down_mult * float(self.mgr.agent_refresh_rate))
+
+    def ok_to_apply_despite_stale_metadata(self) -> bool:
+        # _apply_all_services() calls this once metadata isn't fresh, to
+        # decide whether it's still OK to go ahead and apply anyway. What
+        # disqualifies the apply is worked out in this order:
+        #   1. Excuse offline or in maintenance hosts from blocking the apply.
+        #   2. Rest of the hosts whose agents have failed enough consecutively
+        #      are excused too from blocking. Maybe their push channel is
+        #      broken, but SSH still works for apply and the host responses
+        #      are not stale.
+        #   3. If every remaining stale host is explained this way, apply.
+        #   4. If some host's staleness is still unexplained, keep waiting
+        #      up to a hard cap, past which apply anyway as a last resort.
+        cache = self.mgr.cache
+        unreachable = {h.hostname for h in cache.get_unreachable_hosts()}
+        stale = sorted(h for h in cache.get_hosts() if not cache.host_metadata_up_to_date(h)
+                       and h not in unreachable)
+        if not stale:
+            return True
+        unreachable_agents = [h for h in stale if self.agent_push_unreachable(h)]
+        if len(unreachable_agents) == len(stale):
+            self.mgr.log.warning(
+                f'Applying other specs even though the agent on {unreachable_agents} has not '
+                'acknowledged recent metadata requests and appears unreachable')
+            return True
+        wait_since = self.mgr.agent_cache.apply_services_wait_since
+        if wait_since is not None:
+            cap = self._metadata_wait_cap()
+            elapsed = (datetime_now() - wait_since).total_seconds()
+            if elapsed > cap:
+                self.mgr.log.warning(
+                    f'Metadata has not been up to date on {stale} for over {int(cap)} '
+                    'seconds. Applying other specs anyway.')
+                return True
+        return False
 
     # this function probably seems very unnecessary, but it makes it considerably easier
     # to get the unit tests working. All unit tests that check which daemons were deployed
