@@ -88,11 +88,7 @@ class ECBackend : public ECCommon {
     pg_shard_t from,
     ECSubRead &op,
     const ZTracer::Trace &trace
-#ifdef WITH_CRIMSON
     ) override;
-#else
-    );
-#endif
   void handle_sub_write_reply(
       pg_shard_t from,
       const ECSubWriteReply &op,
@@ -116,6 +112,15 @@ class ECBackend : public ECCommon {
   void call_write_ordered(std::function<void(void)> &&cb) {
     rmw_pipeline.call_write_ordered(std::move(cb));
   }
+
+  /// @see PGBackend
+  bool rmw_reads_must_be_checked() const {
+    return rmw_pipeline.reads_must_be_checked();
+  }
+  bool check_rmw_reads(
+      PGTransaction &t,
+      const object_info_t &new_oi,
+      std::function<void(int)> &&on_checked);
 
   void submit_transaction(
       const hobject_t &hoid,

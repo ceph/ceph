@@ -16,6 +16,7 @@
 #include "ECCommon.h"
 #include "osd_perf_counters.h"
 
+#include <algorithm>
 #include <iostream>
 #include <sstream>
 #include <ranges>
@@ -26,6 +27,7 @@
 #include "messages/MOSDECSubOpWrite.h"
 #include "messages/MOSDECSubOpRead.h"
 #include "common/debug.h"
+#include "common/errno.h"
 #include "crush/CrushWrapper.h"
 #include "ECMsgTypes.h"
 #include "PGLog.h"
@@ -221,7 +223,9 @@ void ECCommon::ReadPipeline::get_all_avail_shards(
       }
     }
 
-    if (!for_recovery) {
+    // After an error, backfill targets that have the object can be read too:
+    // they get all its writes, as acting shards do.
+    if (!for_recovery && !error_shards) {
       continue;
     }
 
@@ -258,6 +262,12 @@ void ECCommon::ReadPipeline::get_all_avail_shards(
                  << " last_backfill=" << info.last_backfill
                  << " is_missing=" << get_parent()->get_shard_missing(pg_shard).is_missing(hoid) << dendl;
       }
+    }
+
+    // Only recovery can use the other OSDs: one of them can go down without
+    // a new interval, and then filter_read_op() drops the read.
+    if (!for_recovery) {
+      continue;
     }
 
     auto miter = get_parent()->get_missing_loc_shards().find(hoid);
@@ -459,8 +469,7 @@ int ECCommon::ReadPipeline::get_remaining_shards(
     error_shards.insert(shard);
   }
 
-  /* fast-reads should already have scheduled reads to everything, so
-   * this function is irrelevant. */
+  /* Fast reads have not asked for the copies of a shard on other OSDs. */
   const int r = get_min_avail_to_read_shards(
     hoid,
     for_recovery,
@@ -680,6 +689,14 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
   }
   ceph_assert(reads_sent);
 
+#ifdef WITH_CRIMSON
+  const bool read_own_shard_now = true;
+#else
+  // All shards must read before later writes. The primary writes at once, see
+  // cache_ready(), so a message to itself would be too late.
+  const bool read_own_shard_now = std::ranges::any_of(
+    rop.to_read, [](const auto &r) { return r.second.overlaps_writes; });
+#endif
   std::optional<ECSubRead> local_read_op;
   std::vector<std::pair<int, Message*>> m;
   m.reserve(messages.size());
@@ -689,12 +706,10 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
     rop.in_progress.insert(pg_shard);
     shard_to_read_map[pg_shard].insert(rop.tid);
     read.tid = tid;
-#ifdef WITH_CRIMSON // crimson only
-    if (pg_shard == get_parent()->whoami_shard()) {
+    if (read_own_shard_now && pg_shard == get_parent()->whoami_shard()) {
       local_read_op = std::move(read);
       continue;
     }
-#endif
     auto *msg = new MOSDECSubOpRead;
     msg->set_priority(priority);
     msg->pgid = spg_t(get_info().pgid.pgid, pg_shard.shard);
@@ -731,7 +746,6 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
 
   dout(10) << __func__ << ": started " << rop << dendl;
 
-#if WITH_CRIMSON
   if (local_read_op) {
     dout(10) << __func__ << ": doing local read for " << rop << dendl;
     handle_sub_read_n_reply(
@@ -739,7 +753,6 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
       *local_read_op,
       rop.trace);
   }
-#endif
 }
 
 void ECCommon::ReadPipeline::get_want_to_read_shards(
@@ -950,6 +963,7 @@ void ECCommon::ReadPipeline::objects_read_and_reconstruct_for_rmw(
 
   map<hobject_t, read_request_t> for_read_op;
   for (auto &&[hoid, read_request]: to_read) {
+    read_request.overlaps_writes = true;
     const int r =
         get_min_avail_to_read_shards(hoid, false, false, read_request);
     ceph_assert(r == 0);
@@ -997,7 +1011,18 @@ int ECCommon::ReadPipeline::send_all_remaining_reads(
   read_request_t &read_request = rop.to_read.at(hoid);
   // reset the old shard reads, we are going to read them again.
   read_request.shard_reads.clear();
-  return get_remaining_shards(hoid, rop.complete.at(hoid), read_request,
+  read_result_t &read_result = rop.complete.at(hoid);
+  if (read_request.overlaps_writes &&
+      read_result.errors.size() > read_request.started_over_for) {
+    // Earlier writes may have reached the shards since they answered. They do
+    // not change the extents of this read, but may change others that are read
+    // to decode a missing shard, and old data does not decode with new parity.
+    // So ask all shards again except those that failed.
+    read_request.started_over_for = read_result.errors.size();
+    read_result.buffers_read.clear();
+    read_result.processed_read_requests.clear();
+  }
+  return get_remaining_shards(hoid, read_result, read_request,
                               rop.for_recovery, want_attrs, want_omap_header,
                               want_omap_keys);
 }
@@ -1055,6 +1080,66 @@ void ECCommon::RMWPipeline::start_rmw(OpRef op) {
     op->cache_ops.emplace_back(std::move(cache_op));
   }
   extent_cache.execute(op->cache_ops);
+}
+
+/* Do not complete the read: writing without the data would corrupt the object.
+ * The ops that wait for it, and all later writes, stay until on_change() drops
+ * them. See "Read errors" in the header. */
+void ECCommon::RMWPipeline::read_failed(const hobject_t &oid, int err) {
+  get_parent()->clog_error() << get_info().pgid
+    << " needs a new interval: error " << cpp_strerror(err)
+    << " reading " << oid << " to update its parity";
+  derr << __func__ << " needs a new interval: error " << cpp_strerror(err)
+       << " reading " << oid << " to update its parity" << dendl;
+  start_checking_reads();
+  if (!new_interval_requested) {
+    new_interval_requested = true;
+    get_parent()->request_new_interval();
+  }
+}
+
+void ECCommon::RMWPipeline::start_checking_reads() {
+  check_reads_until = ceph::coarse_mono_clock::now() +
+    cct->_conf.get_val<std::chrono::seconds>("osd_ec_rmw_read_check_period");
+}
+
+bool ECCommon::RMWPipeline::check_reads(
+    const ECTransaction::WritePlan &plan,
+    std::function<void(int)> &&on_checked) {
+  if (check_reads_until == ceph::coarse_mono_time::max()) {
+    start_checking_reads();
+  }
+  map<hobject_t, read_request_t> reads;
+  for (auto &&obj_plan: plan.plans) {
+    if (obj_plan.to_read && !obj_plan.to_read->empty()) {
+      reads.emplace(
+        obj_plan.hoid,
+        read_request_t(
+          *obj_plan.to_read, WantAttrs::No, WantOmapHeader::No,
+          WantOmapKeys::No, "", 0, obj_plan.orig_size));
+    }
+  }
+  if (reads.empty()) {
+    return false;
+  }
+  dout(10) << __func__ << " " << reads << dendl;
+  objects_read_async_no_cache(
+    std::move(reads),
+    [this, on_checked = std::move(on_checked)](ec_extents_t &&results) {
+      int r = 0;
+      for (auto &&[oid, result]: results) {
+        if (result.err) {
+          dout(5) << "check_reads: error " << cpp_strerror(result.err)
+                  << " reading " << oid << dendl;
+          r = result.err;
+        }
+      }
+      if (r) {
+        start_checking_reads();
+      }
+      on_checked(r);
+    });
+  return true;
 }
 
 void ECCommon::RMWPipeline::cache_ready(Op &op) {
@@ -1349,6 +1434,11 @@ void ECCommon::RMWPipeline::on_change() {
   waiting_commit.clear();
   next_write_all_shards = false;
   first_write_in_interval = true;
+  if (new_interval_requested) {
+    new_interval_requested = false;
+    // The next write starts the time, or a slow peering would lead here again.
+    check_reads_until = ceph::coarse_mono_time::max();
+  }
 }
 
 void ECCommon::RMWPipeline::on_change2() {
@@ -2100,14 +2190,23 @@ ECTransaction::WritePlan ECCommon::get_write_plan(
   PGTransaction &t,
   ECCommon::ReadPipeline &read_pipeline,
   ECCommon::RMWPipeline &rmw_pipeline,
-  DoutPrefixProvider *dpp) {
+  DoutPrefixProvider *dpp,
+  const object_info_t *new_oi) {
   ECTransaction::WritePlan plans;
   auto obc_map = t.obc_map;
   t.safe_create_traverse(
     [&](std::pair<const hobject_t, PGTransaction::ObjectOperation> &i) {
       const auto &[oid, inner_op] = i;
-      auto &obc = obc_map.at(oid);
-      object_info_t oi = obc->obs.oi;
+      ObjectContextRef obc;
+      object_info_t oi(oid);
+      if (auto obc_iter = obc_map.find(oid); obc_iter != obc_map.end()) {
+        obc = obc_iter->second;
+        oi = new_oi && new_oi->soid == oid ? *new_oi : obc->obs.oi;
+      } else {
+        // PGTransaction::remove() of an object that a temp object was renamed
+        // to removes the temp object, which has no obc here.
+        ceph_assert(oid.is_temp() && inner_op.is_delete());
+      }
       std::optional<object_info_t> soi;
 
       hobject_t source;
@@ -2127,10 +2226,17 @@ ECTransaction::WritePlan ECCommon::get_write_plan(
         old_object_size = rmw_pipeline.extent_cache.get_projected_size(oid);
         object_in_cache = true;
       } else {
-        std::optional<object_info_t> old_oi = get_object_info_from_obc(obc);
+        std::optional<object_info_t> old_oi;
+        if (obc) {
+          old_oi = get_object_info_from_obc(obc);
+        }
         if (old_oi && !inner_op.delete_first) {
           old_object_size = old_oi->size;
         }
+      }
+      if (inner_op.delete_first && !inner_op.has_source()) {
+        // The rest of the transaction starts with an empty object.
+        old_object_size = 0;
       }
 
       auto [readable_shards, writable_shards] =

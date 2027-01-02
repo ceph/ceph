@@ -1575,6 +1575,17 @@ options:
   level: advanced
   default: false
   with_legacy: true
+- name: osd_ec_rmw_read_check_period
+  type: secs
+  level: dev
+  desc: For how long a PG checks its partial EC writes after a read error
+  long_desc: A partial write to an EC pool with allow_ec_optimizations has to
+    read first. If it cannot, the PG needs a new interval. For this time after
+    that, the primary first checks that each partial write can read what it
+    needs, and returns the error to the client if not. Each error that it finds
+    starts the time again.
+  default: 10_min
+  min: 1
 - name: osd_ec_partial_reads
   type: bool
   level: advanced

@@ -816,6 +816,11 @@ public:
     // not needed yet: replace with not a stub (needs to be wired up to monc)
     return OstreamTemp(CLOG_ERROR, nullptr);
   }
+  OstreamTemp clog_error() final {
+    return get_clog_error();
+  }
+  // Not yet: the writes wait for the next interval.
+  void request_new_interval() final {}
 
   ceph::signedspan get_mnow() const final;
   HeartbeatStampsRef get_hb_stamps(int peer) final;

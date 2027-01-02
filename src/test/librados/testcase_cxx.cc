@@ -3,6 +3,7 @@
 
 #include "testcase_cxx.h"
 
+#include <algorithm>
 #include <chrono>
 #include <thread>
 #include <string_view>
@@ -863,4 +864,36 @@ void RadosTestPPBase::ensure_log_committed(const char* oid, uint64_t offset, uin
   bufferlist bl;
   int rc = ioctx.operate(oid, &read, &bl);
   ASSERT_EQ(0, rc);
+}
+
+::testing::AssertionResult object_has_data(
+  librados::IoCtx& ioctx, const std::string& oid, const std::string& expected)
+{
+  bufferlist bl;
+  // ask for more, to see if the object is too large
+  const int r = ioctx.read(oid, bl, expected.size() + 100000, 0);
+  if (r < 0) {
+    return ::testing::AssertionFailure() << "cannot read " << oid << ": " << r;
+  }
+  const std::string got = bl.to_str();
+  const size_t both = std::min(got.size(), expected.size());
+  size_t first = both, wrong = 0;
+  for (size_t i = 0; i < both; ++i) {
+    if (got[i] != expected[i]) {
+      first = std::min(first, i);
+      ++wrong;
+    }
+  }
+  if (wrong == 0 && got.size() == expected.size()) {
+    return ::testing::AssertionSuccess();
+  }
+  auto failure = ::testing::AssertionFailure();
+  failure << "WRONG DATA in " << oid << ": size " << got.size()
+          << ", expected " << expected.size() << ", " << wrong
+          << " wrong bytes";
+  if (wrong) {
+    failure << ", the first at " << first << " is " << int(got[first])
+            << ", expected " << int(expected[first]);
+  }
+  return failure;
 }

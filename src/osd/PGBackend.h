@@ -575,6 +575,18 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      const hobject_t &hoid,
      ObjectStore::Transaction *t);
 
+   /// Must a write be checked with check_rmw_reads() before it gets a version?
+   /// @see ECCommon::RMWPipeline
+   virtual bool rmw_reads_must_be_checked() const { return false; }
+
+   /// Check what t has to read first. For on_checked and the result, see
+   /// ECCommon::RMWPipeline::check_reads(). t has the obcs of all its objects,
+   /// new_oi is the object_info of the written one after t.
+   virtual bool check_rmw_reads(
+     PGTransaction &t,
+     const object_info_t &new_oi,
+     std::function<void(int)> &&on_checked) { return false; }
+
  protected:
 
    void handle_recovery_delete(OpRequestRef op);

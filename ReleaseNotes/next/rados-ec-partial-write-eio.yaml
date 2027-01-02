@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rados:
+      notes:
+        - |
+          A partial write to an erasure coded pool with `allow_ec_optimizations`
+          that cannot read what it needs for the parity now fails with `EIO`.
+          It was acknowledged before, and could damage the object.

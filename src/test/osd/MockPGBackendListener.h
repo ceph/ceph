@@ -69,6 +69,10 @@ public:
   PerfCounters *perf_logger = nullptr;
   PGBackendTestFixture *osd = nullptr;
 
+  int new_intervals_requested = 0;
+  // Set by the MockPeeringListener that owns this
+  std::function<void()> on_request_new_interval;
+
   // Recovery callback tracking
   struct RecoveryCallbackTracker {
     int on_local_recover_calls = 0;
@@ -727,6 +731,13 @@ std::optional<hobject_t> consider_updating_migration_watermark(
 
   OstreamTemp clog_warn() override {
     return OstreamTemp(CLOG_WARN, nullptr);
+  }
+
+  void request_new_interval() override {
+    ++new_intervals_requested;
+    if (on_request_new_interval) {
+      on_request_new_interval();
+    }
   }
 
   bool check_failsafe_full() override {

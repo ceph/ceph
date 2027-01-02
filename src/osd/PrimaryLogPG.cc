@@ -1873,7 +1873,10 @@ bool PrimaryLogPG::get_rw_locks(bool write_ordered, OpContext *ctx)
    * this (read or write) if we get the first we will be guaranteed
    * to get the second.
    */
-  if (write_ordered && ctx->op->may_read()) {
+  if (write_ordered && pgbackend->rmw_reads_must_be_checked()) {
+    // check_rmw_reads() must not run while the object has writes in flight
+    ctx->lock_type = RWState::RWEXCL;
+  } else if (write_ordered && ctx->op->may_read()) {
     // In EC, reads can overtake writes unless the RWEXCL lock is held
     if (ctx->op->may_read_data() ||
         (pool.info.is_erasure() && ctx->op->may_read_data_for_ec())) {
@@ -2849,6 +2852,7 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
 
   dout(25) << __func__ << " oi " << obc->obs.oi << dendl;
 
+  m->begin_execution();
   OpContext *ctx = new OpContext(op, m->get_reqid(), &m->ops, obc, this);
 
   if (coro_op_in_flight && op == active_coro_op) {
@@ -4678,11 +4682,34 @@ void PrimaryLogPG::promote_object(ObjectContextRef obc,
     });
 }
 
+SnapContext PrimaryLogPG::get_write_snapc(const MOSDOp &m)
+{
+  if (!(m.has_flag(CEPH_OSD_FLAG_ENFORCE_SNAPC)) &&
+      // MAP_SNAP_CLONE is a snapset-mirroring copy (which can only be pool migration
+      // on this path) that must keep the source object's snapset.seq. Using pool.snapc
+      // lets make_writeable fast-forward it to the pool's seq and lose intervening snaps.
+      // E.g. object seq 3, pool seq 10: seq would jump to 10 and snaps 4-9 then have no clone,
+      // so they're lost.
+      !(m.has_flag(CEPH_OSD_FLAG_MAP_SNAP_CLONE)) &&
+      pool.pool_snaps_mode) {
+    // use pool's snapc
+    return pool.snapc;
+  }
+  // client specified snapc
+  SnapContext snapc(m.get_snap_seq(), m.get_snaps());
+  filter_snapc(snapc.snaps);
+  return snapc;
+}
+
 void PrimaryLogPG::execute_ctx(OpContext *ctx)
 {
   FUNCTRACE(cct);
   dout(10) << __func__ << " " << ctx << dendl;
-  ctx->reset_obs(ctx->obc);
+  // the op has waited for check_rmw_reads() and goes on after its ops
+  const bool ops_done = ctx->rmw_check.has_value();
+  if (!ops_done) {
+    ctx->reset_obs(ctx->obc);
+  }
   ctx->update_log_only = false; // reset in case finish_copyfrom() is re-running execute_ctx
   OpRequestRef op = ctx->op;
   auto m = op->get_req<MOSDOp>();
@@ -4691,26 +4718,53 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
 
   // this method must be idempotent since we may call it several times
   // before we finally apply the resulting transaction.
-  ctx->op_t.reset(new PGTransaction);
+  if (!ops_done) {
+    ctx->op_t.reset(new PGTransaction);
+    ctx->begin_execution(*static_cast<MOSDOp*>(op->get_nonconst_req()));
+  }
 
-  if (op->may_write() || op->may_cache()) {
-    // snap
-    if (!(m->has_flag(CEPH_OSD_FLAG_ENFORCE_SNAPC)) &&
-	// MAP_SNAP_CLONE is a snapset-mirroring copy (which can only be pool migration
-	// on this path) that must keep the source object's snapset.seq. Using pool.snapc
-	// lets make_writeable fast-forward it to the pool's seq and lose intervening snaps.
-	// E.g. object seq 3, pool seq 10: seq would jump to 10 and snaps 4-9 then have no clone,
-	// so they're lost.
-	!(m->has_flag(CEPH_OSD_FLAG_MAP_SNAP_CLONE)) &&
-	pool.pool_snaps_mode) {
-      // use pool's snapc
-      ctx->snapc = pool.snapc;
-    } else {
-      // client specified snapc
-      ctx->snapc.seq = m->get_snap_seq();
-      ctx->snapc.snaps = m->get_snaps();
-      filter_snapc(ctx->snapc.snaps);
+  if (ops_done) {
+    const hobject_t head = soid.get_head();
+    if (is_unreadable_object(head) || is_degraded_or_backfilling_object(head)) {
+      // A repair has found a bad copy while the op waited. Recovery expects no
+      // new writes: start again, ahead of the ops that wait for it already.
+      dout(10) << __func__ << ": " << soid << " is missing on a shard now"
+	       << dendl;
+      for (auto waiting : {&waiting_for_degraded_object,
+			   &waiting_for_unreadable_object}) {
+	if (auto p = waiting->find(head); p != waiting->end()) {
+	  requeue_ops(p->second, OpWaitingList::DEGRADED_OBJECT);
+	  waiting->erase(p);
+	}
+      }
+      close_op_ctx(ctx);
+      requeue_op(op, OpWaitingList::IN_PROGRESS);
+      return;
     }
+    if (m_scrubber->write_blocked_by_scrub(head)) {
+      // start again after the scrub, before the ops that waited for this one
+      dout(20) << __func__ << ": waiting for scrub" << dendl;
+      close_op_ctx(ctx);
+      waiting_for_scrub.push_front(op);
+      op->mark_delayed("waiting for scrub");
+      return;
+    }
+    const SnapContext snapc = get_write_snapc(*m);
+    if (obc->obs.oi.version != ctx->rmw_check->obj_version ||
+	snapc.seq != ctx->snapc.seq || snapc.snaps != ctx->snapc.snaps) {
+      // What the ops have prepared is out of date, so start again, before the
+      // ops that waited for this one. This ends: only watch timeouts get past
+      // the lock of the object, and new watchers do not.
+      dout(10) << __func__ << ": " << soid << " or its snaps have changed: "
+	       << ctx->rmw_check->obj_version << " " << ctx->snapc << " -> "
+	       << obc->obs.oi.version << " " << snapc << dendl;
+      close_op_ctx(ctx);
+      requeue_op(op, OpWaitingList::IN_PROGRESS);
+      return;
+    }
+  } else if (op->may_write() || op->may_cache()) {
+    // snap
+    ctx->snapc = get_write_snapc(*m);
     if ((m->has_flag(CEPH_OSD_FLAG_ORDERSNAP)) &&
 	ctx->snapc.seq < obc->ssc->snapset.seq) {
       dout(10) << " ORDERSNAP flag set and snapc seq " << ctx->snapc.seq
@@ -4778,17 +4832,7 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
       op->may_write() &&
       result >= 0) {
     // successful update
-    if (ctx->op->allows_returnvec()) {
-      // enforce reasonable bound on the return buffer sizes
-      for (auto& i : *ctx->ops) {
-	if (i.outdata.length() > cct->_conf->osd_max_write_op_reply_len) {
-	  dout(10) << __func__ << " op " << i << " outdata overflow" << dendl;
-	  result = -EOVERFLOW;  // overall result is overflow
-	  i.rval = -EOVERFLOW;
-	  i.outdata.clear();
-	}
-      }
-    } else {
+    if (!ctx->op->allows_returnvec()) {
       // legacy behavior -- zero result and return data etc.
       ignore_out_data = true;
       result = 0;
@@ -5922,6 +5966,29 @@ static int check_offset_and_length(uint64_t offset, uint64_t length,
   return 0;
 }
 
+/// The part of an extent that is in the store, or -ENOENT. The ops of a
+/// request change new_obs at once, but the store only on submission.
+static int64_t stored_length(const PrimaryLogPG::OpContext *ctx,
+			     uint64_t offset, uint64_t length)
+{
+  if (!ctx->obs->exists) {
+    return -ENOENT;
+  }
+  const uint64_t size = ctx->obs->oi.size;
+  return offset < size ? std::min(length, size - offset) : 0;
+}
+
+/// The digest to check what a read has got, if it is the whole object
+static std::optional<uint32_t> stored_digest(
+  const PrimaryLogPG::OpContext *ctx, uint64_t offset, uint64_t length)
+{
+  const object_info_t& oi = ctx->obs->oi;
+  if (oi.is_data_digest() && offset == 0 && length >= oi.size) {
+    return oi.data_digest;
+  }
+  return std::nullopt;
+}
+
 struct FillInVerifyExtent : public Context {
   ceph_le64 *r;
   int32_t *rval;
@@ -6024,6 +6091,35 @@ void PrimaryLogPG::maybe_create_new_object(
     ctx->new_obs.oi.clear_flag(object_info_t::FLAG_WHITEOUT);
     --ctx->delta_stats.num_whiteouts;
   }
+}
+
+bool PrimaryLogPG::ec_change_needs_source(
+  const ceph_osd_op& op,
+  const PGTransaction& t,
+  const hobject_t& soid) const
+{
+  if (!pool.info.is_erasure()) {
+    return false;
+  }
+  // APPEND, WRITESAME and TMAP* come here again as one of these
+  switch (op.op) {
+  case CEPH_OSD_OP_WRITE:
+    if (pool.info.requires_aligned_append() &&
+	!pool.info.allows_ecoptimizations()) {
+      // It adds whole stripes, for which nothing has to be read.
+      return false;
+    }
+    break;
+  case CEPH_OSD_OP_WRITEFULL:
+  case CEPH_OSD_OP_ZERO:
+  case CEPH_OSD_OP_TRUNCATE:
+  case CEPH_OSD_OP_TRIMTRUNC:
+    break;
+  default:
+    return false;
+  }
+  auto i = t.op_map.find(soid);
+  return i != t.op_map.end() && i->second.has_source();
 }
 
 struct ReadFinisher : public PrimaryLogPG::OpFinisher {
@@ -6140,19 +6236,22 @@ int PrimaryLogPG::do_checksum(OpContext *ctx, OSDOp& osd_op,
   *bl_it += csum_init_value_size;
 
   if (pool.info.is_erasure() && op.checksum.length > 0) {
-    // If there is a data digest and it is possible we are reading
-    // entire object, pass the digest.
-    std::optional<uint32_t> maybe_crc;
-    if (oi.is_data_digest() && op.checksum.offset == 0 &&
-        op.checksum.length >= oi.size) {
-      maybe_crc = oi.data_digest;
+    const int64_t length =
+      stored_length(ctx, op.checksum.offset, op.checksum.length);
+    if (length < 0) {
+      return length;
+    } else if (static_cast<uint64_t>(length) != op.checksum.length) {
+      dout(10) << __func__ << ": only " << length << " bytes are stored"
+	       << dendl;
+      return -EINVAL;
     }
 
     // async read
     auto& soid = oi.soid;
-    auto checksum_ctx = new C_ChecksumRead(this, osd_op, csum_type,
-					   std::move(init_value_bl), maybe_crc,
-					   oi.size, osd, soid, op.flags);
+    auto checksum_ctx = new C_ChecksumRead(
+      this, osd_op, csum_type, std::move(init_value_bl),
+      stored_digest(ctx, op.checksum.offset, op.checksum.length),
+      ctx->obs->oi.size, osd, soid, op.flags);
 
     ctx->pending_async_reads.push_back({
       {op.checksum.offset, op.checksum.length, op.flags},
@@ -6312,20 +6411,20 @@ int PrimaryLogPG::do_extent_cmp(OpContext *ctx, OSDOp& osd_op)
     dout(20) << __func__ << " object DNE" << dendl;
     return finish_extent_cmp(osd_op, {});
   } else if (pool.info.is_erasure()) {
-    // If there is a data digest and it is possible we are reading
-    // entire object, pass the digest.
-    std::optional<uint32_t> maybe_crc;
-    if (oi.is_data_digest() && op.checksum.offset == 0 &&
-        op.checksum.length >= oi.size) {
-      maybe_crc = oi.data_digest;
+    // what is not stored is compared as zeros
+    const uint64_t length =
+      stored_length(ctx, op.extent.offset, op.extent.length);
+    if (length == 0) {
+      return finish_extent_cmp(osd_op, {});
     }
 
     // async read
     auto& soid = oi.soid;
-    auto extent_cmp_ctx = new C_ExtentCmpRead(this, osd_op, maybe_crc, oi.size,
-					      osd, soid, op.flags);
+    auto extent_cmp_ctx = new C_ExtentCmpRead(
+      this, osd_op, stored_digest(ctx, op.extent.offset, length),
+      ctx->obs->oi.size, osd, soid, op.flags);
     ctx->pending_async_reads.push_back({
-      {op.extent.offset, op.extent.length, op.flags},
+      {op.extent.offset, length, op.flags},
       {&extent_cmp_ctx->read_bl, extent_cmp_ctx}});
 
     dout(10) << __func__ << ": async_read noted for " << soid << dendl;
@@ -6415,17 +6514,14 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
     // read size was trimmed to zero and it is expected to do nothing
     // a read operation of 0 bytes does *not* do nothing, this is why
     // the trimmed_read boolean is needed
+  } else if (const int64_t length =
+	       stored_length(ctx, op.extent.offset, op.extent.length);
+	     pool.info.is_erasure() && length <= 0) {
+    // the store has nothing of it, and the shards must not be asked for it
+    op.extent.length = 0;
+    result = length;
   } else if (pool.info.is_erasure()) {
-    // The initialisation below is required to silence a false positive
-    // -Wmaybe-uninitialized warning
-    std::optional<uint32_t> maybe_crc;
-    // If there is a data digest and it is possible we are reading
-    // entire object, pass the digest.  FillInVerifyExtent will
-    // will check the oi.size again.
-    if (oi.is_data_digest() && op.extent.offset == 0 &&
-        op.extent.length >= oi.size)
-      maybe_crc = oi.data_digest;
-
+    op.extent.length = length;
     if (ctx->op->ec_direct_read()) {
       int r = pgbackend->objects_read_local(
         soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata);
@@ -6445,16 +6541,17 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
     } else if (ctx->op->ec_sync_read()) {
       result = pgbackend->objects_read_sync(
         soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata,
-        oi.size, ctx->op->coro_handles);
+        ctx->obs->oi.size, ctx->op->coro_handles);
       dout(20) << " EC sync read for " << soid << " result=" << result << dendl;
     } else {
       ctx->pending_async_reads.push_back(
         make_pair(
           boost::make_tuple(op.extent.offset, op.extent.length, op.flags),
           make_pair(&osd_op.outdata,
-		    new FillInVerifyExtent(&op.extent.length, &osd_op.rval,
-					   &osd_op.outdata, maybe_crc, oi.size,
-					   osd, soid, op.flags))));
+		    new FillInVerifyExtent(
+		      &op.extent.length, &osd_op.rval, &osd_op.outdata,
+		      stored_digest(ctx, op.extent.offset, op.extent.length),
+		      ctx->obs->oi.size, osd, soid, op.flags))));
       dout(10) << " async_read noted for " << soid << dendl;
 
       ctx->op_finishers[ctx->current_osd_subop_num].reset(
@@ -6467,13 +6564,13 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
       soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata,
       oi.size, ctx->op->coro_handles);
     // whole object?  can we verify the checksum?
-    if (r >= 0 && op.extent.offset == 0 &&
-        (uint64_t)r == oi.size && oi.is_data_digest()) {
+    if (const auto digest = stored_digest(ctx, op.extent.offset, std::max(r, 0));
+        r >= 0 && digest) {
       uint32_t crc = osd_op.outdata.crc32c(-1);
-      if (oi.data_digest != crc) {
+      if (*digest != crc) {
         osd->clog->error() << info.pgid << std::hex
                            << " full-object read crc 0x" << crc
-                           << " != expected 0x" << oi.data_digest
+                           << " != expected 0x" << *digest
                            << std::dec << " on " << soid;
         r = -EIO; // try repair later
       }
@@ -6528,6 +6625,13 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
     // translate sparse read to a normal one if not supported
 
     if (length > 0) {
+      const int64_t r = stored_length(ctx, offset, length);
+      if (r < 0) {
+	return r;
+      }
+      length = r;
+    }
+    if (length > 0) {
       ctx->pending_async_reads.push_back(
         make_pair(
           boost::make_tuple(offset, length, op.flags),
@@ -6573,12 +6677,12 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
     // Maybe at first, there is no much whole objects. With continued use, more
     // and more whole object exist. So from this point, for spare-read add
     // checksum make sense.
-    if ((uint64_t)r == oi.size && oi.is_data_digest()) {
+    if (const auto digest = stored_digest(ctx, 0, r); digest) {
       uint32_t crc = data_bl.crc32c(-1);
-      if (oi.data_digest != crc) {
+      if (*digest != crc) {
         osd->clog->error() << info.pgid << std::hex
           << " full-object read crc 0x" << crc
-          << " != expected 0x" << oi.data_digest
+          << " != expected 0x" << *digest
           << std::dec << " on " << soid;
         r = rep_repair_primary_object(soid, ctx);
         if (r < 0) {
@@ -6606,6 +6710,17 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
   return 0;
 }
 
+int PrimaryLogPG::finish_async_read(
+  OpContext *ctx, const OSDOp& osd_op, OpFinisher& finisher)
+{
+  const int result = finisher.execute();
+  if (result >= 0) {
+    ctx->delta_stats.num_rd_kb += shift_round_up(osd_op.op.extent.length, 10);
+    ctx->delta_stats.num_rd++;
+  }
+  return result;
+}
+
 int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 {
   int result = 0;
@@ -6620,13 +6735,19 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 
   dout(10) << "do_osd_op " << soid << " " << ops << dendl;
 
-  ctx->current_osd_subop_num = 0;
-  for (auto p = ops.begin(); p != ops.end(); ++p, ctx->current_osd_subop_num++, ctx->processed_subop_count++) {
+  // A class method, for example, comes back here with ops of its own, which
+  // have no number and no finishers.
+  const bool nested = &ops != ctx->ops;
+  if (!nested) {
+    ctx->current_osd_subop_num = 0;
+  }
+  for (auto p = ops.begin(); p != ops.end();
+       ++p, ctx->current_osd_subop_num += !nested, ctx->processed_subop_count++) {
     OSDOp& osd_op = *p;
     ceph_osd_op& op = osd_op.op;
 
     OpFinisher* op_finisher = nullptr;
-    {
+    if (!nested) {
       auto op_finisher_it = ctx->op_finishers.find(ctx->current_osd_subop_num);
       if (op_finisher_it != ctx->op_finishers.end()) {
         op_finisher = op_finisher_it->second.get();
@@ -6690,6 +6811,16 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       op.op = CEPH_OSD_OP_TRUNCATE;
     }
 
+    // EC needs the rest of a stripe. After a rollback or a large copy_from in
+    // this request that is only in another object, where EC does not read it.
+    if (ec_change_needs_source(op, *t, soid)) {
+      dout(10) << __func__ << " " << ceph_osd_op_name(op.op) << " of " << soid
+	       << " after a rollback or a large copy_from in one request"
+	       << dendl;
+      result = -EOPNOTSUPP;
+      goto fail;
+    }
+
     switch (op.op) {
 
       // --- READS ---
@@ -6728,7 +6859,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	}
 	result = do_read(ctx, osd_op);
       } else {
-	result = op_finisher->execute();
+	result = finish_async_read(ctx, osd_op, *op_finisher);
       }
       break;
 
@@ -6782,7 +6913,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       if (op_finisher == nullptr) {
 	result = do_sparse_read(ctx, osd_op);
       } else {
-	result = op_finisher->execute();
+	result = finish_async_read(ctx, osd_op, *op_finisher);
       }
       break;
 
@@ -6839,7 +6970,8 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 
 	dout(10) << "method called response length=" << outdata.length() << dendl;
 	op.extent.length = outdata.length();
-	osd_op.outdata.claim_append(outdata);
+	// replaces that of the first call if the method has gathered data
+	osd_op.outdata = std::move(outdata);
 	dout(30) << "out dump: ";
 	osd_op.outdata.hexdump(*_dout);
 	*_dout << dendl;
@@ -7370,15 +7502,18 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  break;
 	}
 
+	// not in the op, which may be executed again: see the check above
+	uint64_t length = op.extent.length;
+	bufferlist shortened;
+	bufferlist *data = &osd_op.indata;
         if (seq && (seq > op.extent.truncate_seq) &&
             (op.extent.offset + op.extent.length > oi.size)) {
 	  // old write, arrived after trimtrunc
-	  op.extent.length = (op.extent.offset > oi.size ? 0 : oi.size - op.extent.offset);
+	  length = (op.extent.offset > oi.size ? 0 : oi.size - op.extent.offset);
 	  dout(10) << " old truncate_seq " << op.extent.truncate_seq << " < current " << seq
-		   << ", adjusting write length to " << op.extent.length << dendl;
-	  bufferlist t;
-	  t.substr_of(osd_op.indata, 0, op.extent.length);
-	  osd_op.indata.swap(t);
+		   << ", adjusting write length to " << length << dendl;
+	  shortened.substr_of(osd_op.indata, 0, length);
+	  data = &shortened;
         }
 	if (op.extent.truncate_seq > seq) {
 	  // write arrives before trimtrunc
@@ -7411,14 +7546,14 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  }
 	}
 	result = check_offset_and_length(
-	  op.extent.offset, op.extent.length,
+	  op.extent.offset, length,
 	  *osd->osd_max_object_size, get_dpp());
 	if (result < 0)
 	  break;
 
 	maybe_create_new_object(ctx);
 
-	if (op.extent.length == 0) {
+	if (length == 0) {
 	  if (op.extent.offset > oi.size) {
 	    if (seq && (seq > op.extent.truncate_seq)) {
 	      //do nothing
@@ -7435,24 +7570,24 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  }
 	} else {
 	  t->write(
-	    soid, op.extent.offset, op.extent.length, osd_op.indata, op.flags);
+	    soid, op.extent.offset, length, *data, op.flags);
 	}
 
-	if (op.extent.offset == 0 && op.extent.length >= oi.size
+	if (op.extent.offset == 0 && length >= oi.size
             && !skip_data_digest) {
-	  obs.oi.set_data_digest(osd_op.indata.crc32c(-1));
+	  obs.oi.set_data_digest(data->crc32c(-1));
 	} else if (op.extent.offset == oi.size && obs.oi.is_data_digest()) {
           if (skip_data_digest) {
             obs.oi.clear_data_digest();
           } else {
-	    obs.oi.set_data_digest(osd_op.indata.crc32c(obs.oi.data_digest));
+	    obs.oi.set_data_digest(data->crc32c(obs.oi.data_digest));
           }
 	} else {
 	  obs.oi.clear_data_digest();
         }
 	write_update_size_and_usage(ctx->delta_stats, oi, ctx->modified_ranges,
-				    op.extent.offset, op.extent.length);
-	ctx->clean_regions.mark_data_region_dirty(op.extent.offset, op.extent.length);
+				    op.extent.offset, length);
+	ctx->clean_regions.mark_data_region_dirty(op.extent.offset, length);
 	dout(10) << "clean_regions modified" << ctx->clean_regions << dendl;
       }
       break;
@@ -9639,7 +9774,19 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
   }
 
   // prepare the actual mutation
-  int result = do_osd_ops(ctx, *ctx->ops);
+  int result;
+  if (ctx->rmw_check) {
+    result = ctx->rmw_check->ops_result;
+    if (const int r = ctx->rmw_check->result.value(); r < 0) {
+      result = r;
+      // the ops have worked, but the client must not take that for an answer
+      for (auto &osd_op : *ctx->ops) {
+	osd_op.outdata.clear();
+      }
+    }
+  } else {
+    result = do_osd_ops(ctx, *ctx->ops);
+  }
   if (ctx->op->may_write() || ctx->op->may_cache()) {
     // an EC CALL can yield in do_osd_ops, so take the version after it
     ctx->at_version = get_next_version();
@@ -9654,11 +9801,14 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
     }
     return result;
   }
+  if (!ctx->pending_async_reads.empty()) {
+    // The ops are executed again after the reads: no clone or log entry now.
+    return result;
+  }
 
   // read-op?  write-op noop? done?
   if (ctx->op_t->empty() && !ctx->modify) {
-    if (ctx->pending_async_reads.empty())
-      unstable_stats.add(ctx->delta_stats);
+    unstable_stats.add(ctx->delta_stats);
     if (ctx->op->may_write() &&
 	get_osdmap()->require_osd_release >= ceph_release_t::kraken) {
       ctx->update_log_only = true;
@@ -9686,6 +9836,27 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
     }
   }
 
+  if (ctx->op->may_write() && ctx->op->allows_returnvec()) {
+    // Enforce a reasonable bound on the return buffer sizes, before
+    // finish_ctx() gives the object its new state.
+    bool overflow = false;
+    for (auto& i : *ctx->ops) {
+      if (i.outdata.length() > cct->_conf->osd_max_write_op_reply_len) {
+	dout(10) << __func__ << " op " << i << " outdata overflow" << dendl;
+	i.rval = -EOVERFLOW;
+	i.outdata.clear();
+	overflow = true;
+      }
+    }
+    if (overflow) {
+      return -EOVERFLOW;  // overall result is overflow
+    }
+  }
+
+  if (!ctx->rmw_check && check_rmw_reads(ctx, result)) {
+    return -EINPROGRESS;
+  }
+
   const hobject_t& soid = ctx->obs->oi.soid;
   // clone, if necessary
   if (soid.snap == CEPH_NOSNAP)
@@ -9707,6 +9878,39 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
   finish_ctx(ctx, log_op_type, result);
 
   return result;
+}
+
+bool PrimaryLogPG::check_rmw_reads(OpContext *ctx, int ops_result)
+{
+  // An op that got its lock before the error is not checked.
+  if (ctx->lock_type != RWState::RWEXCL ||
+      !pgbackend->rmw_reads_must_be_checked()) {
+    return false;
+  }
+  ctx->op_t->add_obc(ctx->obc);
+  if (!pgbackend->check_rmw_reads(
+        *ctx->op_t, ctx->new_obs.oi,
+        [this, ctx](int r) {
+          ctx->rmw_check->result = r;
+          ctx->finish_read(this);
+        })) {
+    return false;
+  }
+  dout(10) << __func__ << " " << ctx << " waits" << dendl;
+  ctx->rmw_check = OpContext::RMWCheck{
+    ops_result, ctx->obc->obs.oi.version, std::nullopt};
+  ctx->inflightreads = 1;
+  in_progress_async_reads.emplace_back(ctx->op, ctx);
+  return true;
+}
+
+void PrimaryLogPG::request_new_interval()
+{
+  const auto want = recovery_state.get_acting_for_new_interval();
+  dout(10) << __func__ << ": pg_temp " << want << dendl;
+  osd->queue_want_pg_temp(info.pgid.pgid, want);
+  // OSD::dequeue_peering_evt() sends it
+  queue_null(get_osdmap_epoch(), get_osdmap_epoch());
 }
 
 void PrimaryLogPG::finish_ctx(OpContext *ctx, int log_op_type, int result)

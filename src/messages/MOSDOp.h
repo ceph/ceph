@@ -22,6 +22,8 @@
 #include <ostream>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
+
 #include "MOSDFastDispatchOp.h"
 #include "include/buffer.h"
 #include "include/ceph_features.h"
@@ -68,6 +70,8 @@ private:
 public:
   V ops;
 private:
+  // the parameters of the ops as received, see begin_execution()
+  boost::container::small_vector<ceph_osd_op, 2> received_ops;
   snapid_t snap_seq;
   std::vector<snapid_t> snaps;
 
@@ -161,6 +165,29 @@ public:
   const std::vector<snapid_t> &get_snaps() const {
     ceph_assert(!final_decode_needed);
     return snaps;
+  }
+
+  /// Call this before each execution of the ops: an earlier one has changed the
+  /// lengths in some of them, and their output. keep(i) tells if op i has its
+  /// result already, for example from an asynchronous read.
+  template <typename Keep>
+  void begin_execution(Keep &&keep) {
+    if (received_ops.empty()) {
+      for (const auto &osd_op : ops) {
+	received_ops.push_back(osd_op.op);
+      }
+    }
+    ceph_assert(received_ops.size() == ops.size());
+    for (size_t i = 0; i < ops.size(); ++i) {
+      if (!keep(i)) {
+	ops[i].op = received_ops[i];
+	ops[i].outdata.clear();
+	ops[i].rval = 0;
+      }
+    }
+  }
+  void begin_execution() {
+    begin_execution([](size_t) { return false; });
   }
 
   /**

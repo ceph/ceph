@@ -605,6 +605,7 @@ ClientRequest::do_process(
     co_return;
   }
 
+  m->begin_execution();
   OpsExecuter ox(pg, obc, op_info, *m, get_remote_connection(), snapc);
   auto ret = co_await pg->run_executer(
     ox, obc, op_info, m->ops

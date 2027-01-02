@@ -23,6 +23,7 @@
 #include <fmt/ostream.h>
 #endif
 
+#include "common/ceph_time.h"
 #include "common/sharedptr_registry.hpp"
 #include "erasure-code/ErasureCodeInterface.h"
 #include "ECUtil.h"
@@ -144,13 +145,12 @@ struct ECCommon {
       const ZTracer::Trace &trace,
       ECListener &eclistener) = 0;
 
-#ifdef WITH_CRIMSON
+  // Reads the own shard in order with its sub-writes. Must not reply at once.
   virtual void handle_sub_read_n_reply(
     pg_shard_t from,
     ECSubRead &op,
     const ZTracer::Trace &trace
     ) = 0;
-#endif
 
   virtual void objects_read_and_reconstruct(
       const std::map<hobject_t, std::list<ec_align_t>> &reads,
@@ -188,6 +188,10 @@ struct ECCommon {
     std::string omap_read_from;
     uint64_t omap_max_bytes = 0;
     uint64_t object_size;
+    // Only for the read of a partial write: every other read has a lock.
+    bool overlaps_writes = false;
+    // The number of failed shards when it was started over because of that
+    size_t started_over_for = 0;
 
     read_request_t(
         const std::list<ec_align_t> &to_read,
@@ -232,6 +236,7 @@ struct ECCommon {
           << ", want_omap_keys=" << want_omap_keys
           << ", omap_read_from=" << omap_read_from
           << ", omap_max_bytes=" << omap_max_bytes
+          << ", overlaps_writes=" << overlaps_writes
           << ")";
     }
   };
@@ -474,9 +479,8 @@ struct ECCommon {
     const ECUtil::stripe_info_t &sinfo;
     // TODO: lay an interface down here
     ECListener *parent;
-#ifdef WITH_CRIMSON
-    ECCommon &ec_backend;
-#endif
+    // Does the reads of the own shard. Only a unit test can do without.
+    ECCommon *ec_backend;
 
     ECListener *get_parent() const { return parent; }
 
@@ -493,21 +497,13 @@ struct ECCommon {
     ReadPipeline(CephContext *cct,
                  ceph::ErasureCodeInterfaceRef ec_impl,
                  const ECUtil::stripe_info_t &sinfo,
-#ifdef WITH_CRIMSON
                  ECListener *parent,
-                 ECCommon &ec_backend)
-#else
-                 ECListener *parent)
-#endif
+                 ECCommon *ec_backend = nullptr)
       : cct(cct),
         ec_impl(std::move(ec_impl)),
         sinfo(sinfo),
-#ifdef WITH_CRIMSON
         parent(parent),
         ec_backend(ec_backend) {}
-#else
-        parent(parent) {}
-#endif
 
     /**
      * While get_want_to_read_shards creates a want_to_read based on the EC
@@ -588,14 +584,13 @@ struct ECCommon {
         //< [in] Shards where reads have failed (optional)
       ); ///< @return error code, 0 on success
 
-#ifdef WITH_CRIMSON
     void handle_sub_read_n_reply(
       pg_shard_t from,
       ECSubRead &op,
       const ZTracer::Trace &trace) {
-      ec_backend.handle_sub_read_n_reply(from, op, trace);
+      ceph_assert(ec_backend);
+      ec_backend->handle_sub_read_n_reply(from, op, trace);
     }
-#endif
   };
 
   /**
@@ -745,7 +740,11 @@ struct ECCommon {
         std::move(to_read),
         [this](ec_extents_t &&results) {
           for (auto &&[oid, result]: results) {
-            extent_cache.read_done(oid, std::move(result.shard_extent_map));
+            if (result.err) {
+              read_failed(oid, result.err);
+            } else {
+              extent_cache.read_done(oid, std::move(result.shard_extent_map));
+            }
           }
         });
     }
@@ -758,6 +757,7 @@ struct ECCommon {
     eversion_t completed_to;
     eversion_t committed_to;
     void start_rmw(OpRef op);
+    void read_failed(const hobject_t &oid, int err);
     void cache_ready(Op &op);
     void try_finish_rmw();
     void finish_rmw(OpRef const &op);
@@ -821,6 +821,36 @@ struct ECCommon {
     // a full write to avoid PWLC spanning intervals. Fixes
     // https://tracker.ceph.com/issues/73891
     bool first_write_in_interval = false;
+
+    /* Read errors
+     *
+     * A write that has to read first already has its version when it reads, and
+     * later writes build on it. So if it fails, read_failed() asks for a new
+     * interval, in which the clients' ops are executed again. After that, for
+     * osd_ec_rmw_read_check_period, the primary reads what a write needs before
+     * it gets a version (check_reads()), so that an error fails only the op.
+     * This is for all objects of the PG, as bad ones seldom come alone. It ends
+     * because such a write reads twice and needs an exclusive lock.
+     */
+    /// max() until the first write after a new interval that this asked for
+    ceph::coarse_mono_time check_reads_until;
+    // Set by read_failed(): the writes of this interval are lost anyway.
+    bool new_interval_requested = false;
+
+    void start_checking_reads();
+
+    /// Whether a write needs check_reads(), with an exclusive lock
+    bool reads_must_be_checked() const {
+      return !new_interval_requested &&
+        ceph::coarse_mono_clock::now() < check_reads_until;
+    }
+
+    /// Read what the writes of the plan have to read first, and drop the data.
+    /// on_checked gets 0 or a negative error, in the order of the calls and
+    /// after this returned, or is never called if the interval changes before.
+    /// @return false if they do not read; on_checked is then not called
+    bool check_reads(const ECTransaction::WritePlan &plan,
+                     std::function<void(int)> &&on_checked);
 
     RMWPipeline(CephContext *cct,
                 ceph::ErasureCodeInterfaceRef ec_impl,
@@ -1016,12 +1046,14 @@ struct ECCommon {
       ObjectContextRef &obc_map
     );
 
+  /// new_oi: the object_info after t, if the object's context does not have it
   static ECTransaction::WritePlan get_write_plan(
     const ECUtil::stripe_info_t &sinfo,
     PGTransaction &t,
     ECCommon::ReadPipeline &read_pipeline,
     ECCommon::RMWPipeline &rmw_pipeline,
-    DoutPrefixProvider *dpp);
+    DoutPrefixProvider *dpp,
+    const object_info_t *new_oi = nullptr);
 };
 
 struct RecoveryMessages {
@@ -1123,9 +1155,9 @@ void ECCommon::ReadPipeline::filter_read_op(
   if (op.in_progress.empty()) {
     /* This case is odd.  filter_read_op gets called while processing
      * an OSDMap.  Normal, non-recovery reads only happen from acting
-     * set osds.  For this op to have had a read source go down and
-     * there not be an interval change, it must be part of a pull during
-     * log-based recovery.
+     * set osds and backfill targets.  For this op to have had a read source
+     * go down and there not be an interval change, it must be part of a pull
+     * during log-based recovery.
      *
      * This callback delays calling complete_read_op until later to avoid
      * dealing with recovery while handling an OSDMap.  We assign a

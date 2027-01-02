@@ -77,11 +77,7 @@ ECBackend::ECBackend(
   ECExtentCache::LRU &ec_extent_cache_lru)
   : ECCommon(*pg->get_dpp()),
     parent(pg), cct(cct), switcher(s),
-#ifdef WITH_CRIMSON
-    read_pipeline(cct, ec_impl, this->sinfo, get_parent()->get_eclistener(), *this),
-#else
-    read_pipeline(cct, ec_impl, this->sinfo, get_parent()->get_eclistener()),
-#endif
+    read_pipeline(cct, ec_impl, this->sinfo, get_parent()->get_eclistener(), this),
     rmw_pipeline(cct, ec_impl, this->sinfo, get_parent()->get_eclistener(),
                  *this, ec_extent_cache_lru),
     recovery_backend(cct, switcher->coll, ec_impl, this->sinfo, read_pipeline,
@@ -729,9 +725,16 @@ void ECBackend::handle_sub_read_n_reply(
   ECSubRead &op,
   const ZTracer::Trace &trace)
 {
-  ECSubReadReply reply;
-  handle_sub_read(from, op, &reply, trace);
-  handle_sub_read_reply(from, reply, trace);
+  MOSDECSubOpReadReply *reply = new MOSDECSubOpReadReply;
+  reply->pgid = get_parent()->primary_spg_t();
+  reply->map_epoch = switcher->get_osdmap_epoch();
+  reply->min_epoch = get_parent()->get_interval_start_epoch();
+  handle_sub_read(from, op, &(reply->op), trace);
+  reply->trace = trace;
+  // A message to itself: the caller may be in the middle of starting the read,
+  // or the extent cache in a loop over its ops.
+  get_parent()->send_message_osd_cluster(
+    from.osd, reply, switcher->get_osdmap_epoch());
 }
 
 void ECBackend::handle_sub_write_reply(
@@ -881,7 +884,7 @@ void ECBackend::handle_sub_read_reply(
 
           rop.debug_log.emplace_back(ECUtil::REQUEST_MISSING, op.from);
           int r = read_pipeline.send_all_remaining_reads(oid, rop);
-          if (r == 0 && !rop.do_redundant_reads) {
+          if (r == 0) {
             // We found that new reads are required to do a decode.
             need_resend = true;
             continue;
@@ -1142,6 +1145,17 @@ void ECBackend::submit_transaction(
              << " plans=" << plans
              << dendl;
   rmw_pipeline.start_rmw(std::move(op));
+}
+
+bool ECBackend::check_rmw_reads(
+  PGTransaction &t,
+  const object_info_t &new_oi,
+  std::function<void(int)> &&on_checked)
+{
+  return rmw_pipeline.check_reads(
+    get_write_plan(sinfo, t, read_pipeline, rmw_pipeline,
+                   get_parent()->get_dpp(), &new_oi),
+    std::move(on_checked));
 }
 
 int ECBackend::objects_read_sync(

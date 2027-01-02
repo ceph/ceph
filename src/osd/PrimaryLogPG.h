@@ -660,6 +660,8 @@ public:
   OstreamTemp clog_error() override { return osd->clog->error(); }
   OstreamTemp clog_warn() override { return osd->clog->warn(); }
 
+  void request_new_interval() override;
+
   /**
    * a scrub-map arrived from a replica
    */
@@ -787,6 +789,13 @@ public:
     std::list<std::pair<boost::tuple<uint64_t, uint64_t, unsigned>,
 	      std::pair<ceph::buffer::list*, Context*> > > pending_async_reads;
     int inflightreads;
+    /// Set once the op waits for check_rmw_reads()
+    struct RMWCheck {
+      int ops_result;            ///< what do_osd_ops() returned before that
+      eversion_t obj_version;    ///< the version of the object then
+      std::optional<int> result; ///< of the check, once it is done
+    };
+    std::optional<RMWCheck> rmw_check;
     friend struct OnReadComplete;
     void start_async_reads(PrimaryLogPG *pg);
     void finish_read(PrimaryLogPG *pg);
@@ -839,6 +848,16 @@ public:
       num_write(0),
       inflightreads(0),
       lock_type(RWState::RWNONE) {}
+    /// Reset what the ops have changed. Keeps the results of reads and copies.
+    template <typename Message>
+    void begin_execution(Message &m) {
+      m.begin_execution([this](size_t i) { return op_finishers.contains(i); });
+      delta_stats = {};
+      watch_connects.clear();
+      watch_disconnects.clear();
+      notifies.clear();
+      notify_acks.clear();
+    }
     void reset_obs(ObjectContextRef obc) {
       new_obs = ObjectState(obc->obs.oi, obc->obs.exists);
       if (obc->ssc) {
@@ -963,6 +982,12 @@ protected:
    * @return true on success, false if we are queued
    */
   bool get_rw_locks(bool write_ordered, OpContext *ctx);
+
+  /// After a read error on an EC pool: check that the op can read what it has
+  /// to read before it writes, while it can still fail. True if the op waits;
+  /// its ops are not executed again then. @see ECCommon::RMWPipeline
+  bool check_rmw_reads(OpContext *ctx, int ops_result);
+  SnapContext get_write_snapc(const MOSDOp &m);
 
   /**
    * Cleans up OpContext
@@ -1598,6 +1623,8 @@ protected:
 
   int do_read(OpContext *ctx, OSDOp& osd_op);
   int do_sparse_read(OpContext *ctx, OSDOp& osd_op);
+  int finish_async_read(
+    OpContext *ctx, const OSDOp& osd_op, OpFinisher& finisher);
   int do_writesame(OpContext *ctx, OSDOp& osd_op);
 
   bool pgls_filter(const PGLSFilter& filter, const hobject_t& sobj);
@@ -2051,6 +2078,10 @@ private:
   // return true if we're creating a local object, false for a
   // whiteout or no change.
   void maybe_create_new_object(OpContext *ctx, bool ignore_transaction=false);
+  /// true if op changes data that EC cannot find, because the same request has
+  /// made the object from another one before
+  bool ec_change_needs_source(const ceph_osd_op& op, const PGTransaction& t,
+			      const hobject_t& soid) const;
   int _delete_oid(OpContext *ctx, bool no_whiteout, bool try_no_whiteout, bool pool_migration=false);
   int _rollback_to(OpContext *ctx, OSDOp& op);
   void _do_rollback_to(OpContext *ctx, ObjectContextRef rollback_to,

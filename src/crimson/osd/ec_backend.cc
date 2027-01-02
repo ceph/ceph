@@ -49,7 +49,7 @@ ECBackend::ECBackend(pg_shard_t whoami,
     sinfo(ec_impl, &(eclistener.get_pool()), stripe_width),
     fast_read{fast_read},
     allows_ecoverwrites{allows_ecoverwrites},
-    read_pipeline{shard_services.get_cct(), ec_impl, sinfo, &eclistener, *this},
+    read_pipeline{shard_services.get_cct(), ec_impl, sinfo, &eclistener, this},
     rmw_pipeline{shard_services.get_cct(), ec_impl, sinfo, &eclistener, *this, shard_services.lookup_ec_extent_cache_lru()}
 {
 }
@@ -1073,7 +1073,7 @@ ECBackend::handle_rep_read_reply(ECSubReadReply& mop)
           // During recovery there may be multiple osds with copies of the same shard,
           // so getting EIO from one may result in multiple passes through this code path.
           int r = read_pipeline.send_all_remaining_reads(oid, rop);
-          if (r == 0 && !rop.do_redundant_reads) {
+          if (r == 0) {
             // We found that new reads are required to do a decode.
             need_resend = true;
             continue;
