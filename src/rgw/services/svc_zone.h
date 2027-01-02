@@ -4,7 +4,15 @@
 #pragma once
 
 #include "driver/rados/rgw_service.h"
+#include "common/config_obs.h"
+#include <future>
 #include <memory>
+#include <optional>
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
 
 
 class RGWSI_SysObj;
@@ -25,7 +33,7 @@ class RGWRESTConn;
 struct rgw_sync_policy_info;
 class RGWSI_Zone_ASocketHook;
 
-class RGWSI_Zone : public RGWServiceInstance
+class RGWSI_Zone : public RGWServiceInstance, private md_config_obs_t
 {
   friend struct RGWServices_Def;
 
@@ -61,6 +69,15 @@ class RGWSI_Zone : public RGWServiceInstance
   const rgw::SiteConfig* site{nullptr};
   std::unique_ptr<RGWSI_Zone_ASocketHook> asocket_hook;
 
+  std::optional<boost::asio::strand<boost::asio::io_context::executor_type>> refresh_strand;
+  std::shared_ptr<boost::asio::steady_timer> refresh_timer;
+  boost::asio::cancellation_signal refresh_signal;
+  std::future<void> refresh_future;
+  boost::asio::awaitable<void> refresh_endpoints();
+  std::vector<std::string> get_tracked_keys() const noexcept override;
+  void handle_conf_change(const ConfigProxy& conf,
+                          const std::set<std::string>& changed) override;
+
   void init(RGWSI_SysObj *_sysobj_svc,
 	    librados::Rados* rados_,
 	    RGWSI_SyncModules *_sync_modules_svc,
@@ -74,6 +91,10 @@ class RGWSI_Zone : public RGWServiceInstance
 public:
   RGWSI_Zone(CephContext *cct, rgw::sal::ConfigStore* cfgstore, const rgw::SiteConfig* _site);
   ~RGWSI_Zone();
+
+  // Periodically re-resolve the endpoints of the zone and zonegroup connections.
+  void start_endpoint_refresh(boost::asio::io_context& io_ctx);
+  void stop_endpoint_refresh();
 
   const RGWZoneParams& get_zone_params() const;
   const RGWPeriod& get_current_period() const;

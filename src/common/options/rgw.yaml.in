@@ -2253,6 +2253,7 @@ options:
   - rgw
   see_also:
   - rgw_rest_conn_ip_fail_timeout_secs
+  - rgw_rest_conn_dns_refresh_interval_secs
   with_legacy: true
 - name: rgw_rest_conn_ip_fail_timeout_secs
   desc: IP failure tracking timeout (requires rgw_rest_conn_connect_to_resolved_ips=true)
@@ -2271,6 +2272,30 @@ options:
   - rgw
   see_also:
   - rgw_rest_conn_connect_to_resolved_ips
+  - rgw_rest_conn_dns_refresh_interval_secs
+  with_legacy: true
+- name: rgw_rest_conn_dns_refresh_interval_secs
+  desc: Endpoint hostname re-resolution interval (requires rgw_rest_conn_connect_to_resolved_ips=true)
+  type: uint
+  level: advanced
+  long_desc: When rgw_rest_conn_connect_to_resolved_ips is enabled, the
+    endpoint hostnames of the connections RGW keeps to other zones and
+    zonegroups are resolved when the connection is created. With this option
+    RGW also re-resolves them in the background, waiting this many seconds
+    between passes, so that peers added to or removed from DNS are picked up
+    without a restart. Endpoints are resolved one at a time; a lookup that
+    fails or takes longer than 30 seconds keeps the current addresses. Set
+    to 0 to resolve only once. Changes apply at runtime; the next pass is due
+    this many seconds after the previous one ended, at once if that time has
+    passed.
+  default: 300
+  min: 0
+  max: 86400
+  services:
+  - rgw
+  see_also:
+  - rgw_rest_conn_connect_to_resolved_ips
+  - rgw_rest_conn_ip_fail_timeout_secs
   with_legacy: true
 - name: rgw_obj_stripe_size
   type: size
