@@ -4035,6 +4035,11 @@ void Monitor::handle_command(MonOpRequestRef op)
   } else if (prefix == "osd last-stat-seq") {
     int64_t osd = 0;
     cmd_getval(cmdmap, "id", osd);
+    if (osd < 0 || osd > INT_MAX) {
+      r = -EINVAL;
+      rs = "invalid osd id " + stringify(osd);
+      goto out;
+    }
     uint64_t seq = mgrstatmon()->get_last_osd_stat_seq(osd);
     if (f) {
       f->dump_unsigned("seq", seq);
