@@ -22,6 +22,7 @@ namespace ceph {
   {
     GENERIC_ERROR("{}:{} : In function '{}', ceph_assert({})\n",
                   file, line, func, assertion);
+    std::cerr << std::flush;
     abort();
   }
   [[gnu::cold]] void __ceph_assertf_fail(const char *assertion,
@@ -37,6 +38,7 @@ namespace ceph {
 
     GENERIC_ERROR("{}:{} : In function '{}', ceph_assert({})\n {}\n",
                  file, line, func, assertion, buf);
+    std::cerr << std::flush;
     abort();
   }
 
@@ -44,6 +46,7 @@ namespace ceph {
                                   const char* func, const std::string& msg)
   {
     GENERIC_ERROR("{}:{} : In function '{}', abort({})\n", file, line, func, msg);
+    std::cerr << std::flush;
     abort();
   }
 
