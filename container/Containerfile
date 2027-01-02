@@ -16,6 +16,10 @@ ARG CEPH_GIT_REPO
 # (optional) Define the baseurl= for the ganesha.repo
 ARG GANESHA_REPO_BASEURL="https://buildlogs.centos.org/centos/\$releasever-stream/storage/\$basearch/nfsganesha-15/"
 
+# (optional) Fetch the tcmu-runner and ceph-iscsi .repo files from these URLs
+ARG TCMU_RUNNER_REPO_URL
+ARG CEPH_ISCSI_REPO_URL
+
 # (optional) Set to "crimson" to install crimson packages.
 ARG OSD_FLAVOR="default"
 
@@ -106,7 +110,11 @@ RUN set -eux; \
 # ISCSI repo
 RUN set -eux && \
     source /etc/ceph-distro.env && \
-    curl -s -L https://shaman.ceph.com/api/repos/tcmu-runner/main/latest/${DIST_PATH}/repo?arch=$(arch) -o /etc/yum.repos.d/tcmu-runner.repo && \
+    curl -s -L "${TCMU_RUNNER_REPO_URL:-https://shaman.ceph.com/api/repos/tcmu-runner/main/latest/${DIST_PATH}/repo?arch=$(arch)}" -o /etc/yum.repos.d/tcmu-runner.repo && \
+    if [ "${CEPH_ISCSI_REPO_URL:-}" ]; then \
+        curl -fs -L "${CEPH_ISCSI_REPO_URL}" -o /etc/yum.repos.d/ceph-iscsi.repo ; \
+        exit 0 ; \
+    fi && \
     case "${CEPH_REF}" in \
         quincy|reef) \
             curl -fs -L https://download.ceph.com/ceph-iscsi/3/rpm/${EL_VER}/ceph-iscsi.repo -o /etc/yum.repos.d/ceph-iscsi.repo ;\

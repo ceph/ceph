@@ -24,6 +24,9 @@ ARG CEPH_BASE_BRANCH=main
 ARG CUSTOM_IMAGE_COMMANDS=
 ARG SCCACHE_VERSION=v0.15.0
 ARG SCCACHE_REPO=https://github.com/mozilla/sccache
+# sha256 of the SCCACHE_VERSION tarballs; update them with the version
+ARG SCCACHE_SHA256_x86_64=782d2b5dd7ae0a55ebe368ab258114d0928d019ac2d949ab85d5d02f3926709e
+ARG SCCACHE_SHA256_aarch64=3a6a3712b49da3d263bf2d30d702de4302793016019e800bfb81c0c69401d8f8
 ARG WITH_CRIMSON=true
 ARG WITH_RADOSGW_FDB=OFF
 ARG FOR_MAKE_CHECK=1
@@ -53,5 +56,11 @@ RUN \
     if [ "$SCCACHE_ARCH" = riscv64 ]; then SCCACHE_ARCH=riscv64gc; fi; \
     SCCACHE_URL="${SCCACHE_REPO}/releases/download/${SCCACHE_VERSION}/sccache-${SCCACHE_VERSION}-${SCCACHE_ARCH}-unknown-linux-musl.tar.gz"; \
     echo "${SCCACHE_URL}"; \
-    curl -sS -L $SCCACHE_URL | tar --no-anchored --strip-components=1 -C /usr/local/bin/ -xzf - sccache; \
+    curl -sS -L -o /tmp/sccache.tar.gz $SCCACHE_URL || exit 1; \
+    eval "SCCACHE_SHA256=\${SCCACHE_SHA256_${SCCACHE_ARCH}:-}"; \
+    if [ -n "$SCCACHE_SHA256" ]; then \
+    echo "$SCCACHE_SHA256  /tmp/sccache.tar.gz" | sha256sum -c - || exit 1; \
+    fi; \
+    tar --no-anchored --strip-components=1 -C /usr/local/bin/ -xzf /tmp/sccache.tar.gz sccache || exit 1; \
+    rm /tmp/sccache.tar.gz; \
     fi
