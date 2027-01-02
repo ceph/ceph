@@ -5345,11 +5345,14 @@ void PeeringState::append_log(
    * write without remembering that it happened in an interval which went
    * active in epoch history.last_epoch_started.
    */
+  bool info_changed = !logv.empty();
   if (info.last_epoch_started != info.history.last_epoch_started) {
     info.history.last_epoch_started = info.last_epoch_started;
+    info_changed = true;
   }
   if (info.last_interval_started != info.history.last_interval_started) {
     info.history.last_interval_started = info.last_interval_started;
+    info_changed = true;
   }
   psdout(10) << "append_log " << pg_log.get_log() << " " << logv << dendl;
 
@@ -5368,6 +5371,7 @@ void PeeringState::append_log(
       */
     pg_log.skip_rollforward(&info, handler.get());
     invalidate_pwlc = true;
+    info_changed = true;
   }
 
   for (auto p = logv.begin(); p != logv.end(); ++p) {
@@ -5385,11 +5389,18 @@ void PeeringState::append_log(
     }
   }
   if (transaction_applied && roll_forward_to > pg_log.get_can_rollback_to()) {
+    const bool had_pwlc = !info.partial_writes_last_complete.empty();
     pg_log.roll_forward_to(
       roll_forward_to,
       &info,
       handler.get());
     last_rollback_info_trimmed_to_applied = roll_forward_to;
+    if (!info_changed &&
+        (had_pwlc || !info.partial_writes_last_complete.empty()) &&
+        info.partial_writes_last_complete !=
+          last_written_info.partial_writes_last_complete) {
+      info_changed = true;
+    }
   }
 
   if (invalidate_pwlc) {
@@ -5404,6 +5415,7 @@ void PeeringState::append_log(
       toversion = fromversion;
     }
     info.partial_writes_last_complete_epoch = 0;
+    info_changed = true;
   }
 
   psdout(10) << "approx pg log length =  "
@@ -5421,10 +5433,37 @@ void PeeringState::append_log(
     // write can result in trim_to being ahead of crt
     trim_to = pg_log.get_can_rollback_to();
   }
+  const eversion_t pre_trim_log_tail = info.log_tail;
   pg_log.trim(trim_to, info, transaction_applied, async, pool.info.is_migration_src());
+  if (info.log_tail != pre_trim_log_tail) {
+    info_changed = true;
+  }
 
-  // update the local pg, pg log
-  dirty_info = true;
+  // Only mark info dirty if info actually changed (e.g. skip on
+  // rollforward-only ECDummyOps that only advance pg_log rollback watermarks).
+  // Ignore info.stats when logv is empty so published stats bookkeeping
+  // (e.g. reported_seq bumped between a write and its dummy op) does not
+  // force a full _info rewrite and _fastinfo removal.
+  auto info_equal_ignoring_stats = [](const pg_info_t &l, const pg_info_t &r) {
+    return
+      l.pgid == r.pgid &&
+      l.last_update == r.last_update &&
+      l.last_complete == r.last_complete &&
+      l.last_epoch_started == r.last_epoch_started &&
+      l.last_interval_started == r.last_interval_started &&
+      l.last_user_version == r.last_user_version &&
+      l.log_tail == r.log_tail &&
+      l.last_backfill == r.last_backfill &&
+      l.purged_snaps == r.purged_snaps &&
+      l.partial_writes_last_complete == r.partial_writes_last_complete &&
+      l.partial_writes_last_complete_epoch == r.partial_writes_last_complete_epoch &&
+      l.history == r.history &&
+      l.hit_set == r.hit_set;
+  };
+  if (!dirty_info &&
+      (info_changed || !info_equal_ignoring_stats(info, last_written_info))) {
+    dirty_info = true;
+  }
   write_if_dirty(t);
 
   if (!is_primary())
@@ -5818,7 +5857,10 @@ void PeeringState::prepare_backfill_for_missing(
 
 void PeeringState::update_hset(const pg_hit_set_history_t &hset_history)
 {
-  info.hit_set = hset_history;
+  if (!(info.hit_set == hset_history)) {
+    info.hit_set = hset_history;
+    dirty_info = true;
+  }
 }
 
 /*------------ Peering State Machine----------------*/

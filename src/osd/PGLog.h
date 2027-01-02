@@ -29,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <list>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -754,10 +755,20 @@ protected:
   bool dirty_log;
   bool clear_divergent_priors;
   bool may_include_deletes_in_missing_dirty = false;
+  std::optional<eversion_t> last_written_can_rollback_to;
+  std::optional<eversion_t> last_written_rollback_info_trimmed_to;
+
+  void reset_rollback_watermark_cache() {
+    last_written_can_rollback_to.reset();
+    last_written_rollback_info_trimmed_to.reset();
+  }
 
   void mark_dirty_to(eversion_t to) {
     if (to > dirty_to)
       dirty_to = to;
+    if (to == eversion_t::max()) {
+      reset_rollback_watermark_cache();
+    }
   }
   void mark_dirty_from(eversion_t from) {
     if (from < dirty_from)
@@ -1591,7 +1602,9 @@ public:
     eversion_t write_from_dups,
     bool *may_include_deletes_in_missing_dirty,
     std::set<std::string> *log_keys_debug,
-    const DoutPrefixProvider *dpp = nullptr
+    const DoutPrefixProvider *dpp = nullptr,
+    std::optional<eversion_t> *last_written_can_rollback_to = nullptr,
+    std::optional<eversion_t> *last_written_rollback_info_trimmed_to = nullptr
     );
 
   void read_log_and_missing(
@@ -1605,6 +1618,7 @@ public:
     bool debug_verify_stored_missing = false,
     const pg_pool_t *pool = nullptr
     ) {
+    reset_rollback_watermark_cache();
     return read_log_and_missing(
       cct, store, ch, pgmeta_oid, info,
       log, missing, oss,
@@ -1922,6 +1936,7 @@ public:
     const pg_info_t &info,
     ghobject_t pgmeta_oid
     ) {
+    reset_rollback_watermark_cache();
     return read_log_and_missing_crimson(
       store, ch, info,
       log, (pg_log_debug ? &log_keys_debug : nullptr),

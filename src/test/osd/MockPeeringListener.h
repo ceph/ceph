@@ -129,6 +129,8 @@ class MockPeeringListener : public PeeringState::PeeringListener {
     bool need_write_epoch,
     ObjectStore::Transaction &t) override {
     prepare_write_called = true;
+    last_prepare_write_dirty_info = dirty_info;
+    last_prepare_write_dirty_big_info = dirty_big_info;
     
     // If a callback is set, queue the transaction
     if (queue_transaction_callback && !t.empty()) {
@@ -555,6 +557,8 @@ class MockPeeringListener : public PeeringState::PeeringListener {
   epoch_t current_epoch = 1;
   uint64_t snap_trimq_size = 0;
   bool prepare_write_called = false;
+  bool last_prepare_write_dirty_info = false;
+  bool last_prepare_write_dirty_big_info = false;
   bool scrub_requested_called = false;
   bool pg_created_sent = false;
   bool flush_started = false;

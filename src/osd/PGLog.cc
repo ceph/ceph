@@ -201,12 +201,14 @@ ostream& PGLog::IndexedLog::print(ostream& out) const
 void PGLog::reset_backfill()
 {
   missing.clear();
+  reset_rollback_watermark_cache();
 }
 
 void PGLog::clear() {
   missing.clear();
   log.clear();
   log_keys_debug.clear();
+  reset_rollback_watermark_cache();
   undirty();
 }
 
@@ -727,7 +729,9 @@ void PGLog::write_log_and_missing(
       write_from_dups,
       &may_include_deletes_in_missing_dirty,
       (pg_log_debug ? &log_keys_debug : nullptr),
-      this);
+      this,
+      &last_written_can_rollback_to,
+      &last_written_rollback_info_trimmed_to);
     undirty();
   } else {
     dout(10) << "log is not dirty" << dendl;
@@ -777,6 +781,31 @@ void PGLog::write_log_and_missing(
     eversion_t(),
     eversion_t(),
     may_include_deletes_in_missing_dirty, nullptr, dpp);
+}
+
+static void encode_rollback_watermarks(
+  const pg_log_t &log,
+  map<string, bufferlist> *km,
+  bool full_rewrite,
+  std::optional<eversion_t> *last_written_can_rollback_to,
+  std::optional<eversion_t> *last_written_rollback_info_trimmed_to)
+{
+  auto maybe_write = [&](
+    const char *key,
+    eversion_t val,
+    std::optional<eversion_t> *cached)
+  {
+    if (full_rewrite || !cached || !*cached || **cached != val) {
+      encode(val, (*km)[key]);
+      if (cached) {
+        *cached = val;
+      }
+    }
+  };
+  maybe_write("can_rollback_to", log.get_can_rollback_to(),
+              last_written_can_rollback_to);
+  maybe_write("rollback_info_trimmed_to", log.get_rollback_info_trimmed_to(),
+              last_written_rollback_info_trimmed_to);
 }
 
 // static
@@ -900,12 +929,8 @@ void PGLog::_write_log_and_missing_wo_missing(
     encode(divergent_priors, (*km)["divergent_priors"]);
   }
   if (require_rollback) {
-    encode(
-      log.get_can_rollback_to(),
-      (*km)["can_rollback_to"]);
-    encode(
-      log.get_rollback_info_trimmed_to(),
-      (*km)["rollback_info_trimmed_to"]);
+    encode_rollback_watermarks(
+      log, km, dirty_to == eversion_t::max(), nullptr, nullptr);
   }
   ldpp_dout(dpp, 10) << "end of " << __func__ << dendl;
 }
@@ -930,7 +955,9 @@ void PGLog::_write_log_and_missing(
   eversion_t write_from_dups,
   bool *may_include_deletes_in_missing_dirty, // in/out param
   set<string> *log_keys_debug,
-  const DoutPrefixProvider *dpp
+  const DoutPrefixProvider *dpp,
+  std::optional<eversion_t> *last_written_can_rollback_to,
+  std::optional<eversion_t> *last_written_rollback_info_trimmed_to
   ) {
   ldpp_dout(dpp, 10) << __func__ << " clearing up to " << dirty_to
 		     << " dirty_to_dups=" << dirty_to_dups
@@ -1065,12 +1092,10 @@ void PGLog::_write_log_and_missing(
       }
     });
   if (require_rollback) {
-    encode(
-      log.get_can_rollback_to(),
-      (*km)["can_rollback_to"]);
-    encode(
-      log.get_rollback_info_trimmed_to(),
-      (*km)["rollback_info_trimmed_to"]);
+    encode_rollback_watermarks(
+      log, km, dirty_to == eversion_t::max(),
+      last_written_can_rollback_to,
+      last_written_rollback_info_trimmed_to);
   }
 
   if (!to_remove.empty())

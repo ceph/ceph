@@ -62,6 +62,13 @@ ECRepRequest::with_pg_interruptible(
   ShardServices &shard_services, Ref<PG> pg,
   ECBackend *ec_backend)
 {
+  if (std::visit([&pg](const auto& m) {
+        return pg->can_discard_replica_op(*m);
+      }, req)) {
+    logger().debug("{}: discarding stale EC op", __func__);
+    co_return;
+  }
+
   // only throttle write/read ops -- replies must never be throttled
   // to avoid deadlock with the ops waiting for those replies
   int cost = 1; // irrelevant for immediate class
