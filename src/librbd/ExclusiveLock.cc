@@ -321,13 +321,17 @@ void ExclusiveLock<I>::handle_post_acquired_lock(int r) {
   Context *on_finish = nullptr;
   {
     std::lock_guard locker{ML<I>::m_lock};
-    ceph_assert(ML<I>::is_state_acquiring() ||
-                ML<I>::is_state_post_acquiring());
+    bool acquiring = ML<I>::is_state_acquiring();
+    ceph_assert(acquiring || ML<I>::is_state_post_acquiring());
+    if (r < 0 && !acquiring) {
+      ML<I>::set_state_releasing();
+    }
 
     assert (m_pre_post_callback != nullptr);
     std::swap(m_pre_post_callback, on_finish);
   }
 
+  m_image_ctx.state->handle_prepare_lock_complete();
   if (r < 0) {
     on_finish->complete(r);
     return;
@@ -371,6 +375,7 @@ void ExclusiveLock<I>::post_release_lock_handler(bool shutting_down, int r,
       m_image_ctx.image_watcher->notify_released_lock();
     }
 
+    m_image_ctx.state->handle_prepare_lock_complete();
     on_finish->complete(r);
   } else {
     {
