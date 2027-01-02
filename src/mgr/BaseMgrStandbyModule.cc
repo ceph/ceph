@@ -17,6 +17,7 @@
 
 #include "StandbyPyModules.h"
 #include "PyFormatter.h"
+#include "common/TlsPolicy.h"
 #include "common/debug.h"
 
 
@@ -123,6 +124,35 @@ ceph_option_get(BaseMgrStandbyModule *self, PyObject *args)
 }
 
 static PyObject*
+ceph_get_tls_policy(BaseMgrStandbyModule *self, PyObject *args)
+{
+  const auto p = ceph::tls::resolve_policy(g_conf(), g_ceph_context);
+  PyObject* d = PyDict_New();
+  if (!d) {
+    return nullptr;
+  }
+  auto put = [&](const char* k, const std::string& v) -> bool {
+    PyObject* val = PyUnicode_FromString(v.c_str());
+    if (!val) {
+      return false;
+    }
+    int r = PyDict_SetItemString(d, k, val);
+    Py_DECREF(val);
+    return r == 0;
+  };
+  if (!put("profile", p.profile) ||
+      !put("min_version", p.min_version) ||
+      !put("groups", p.groups) ||
+      !put("ciphersuites", p.ciphersuites) ||
+      !put("ciphers", p.ciphers) ||
+      !put("sigalgs", p.sigalgs)) {
+    Py_DECREF(d);
+    return nullptr;
+  }
+  return d;
+}
+
+static PyObject*
 ceph_store_get(BaseMgrStandbyModule *self, PyObject *args)
 {
   char *what = nullptr;
@@ -219,6 +249,9 @@ PyMethodDef BaseMgrStandbyModule_methods[] = {
 
   {"_ceph_get_option", (PyCFunction)ceph_option_get, METH_VARARGS,
    "Get a native configuration option value"},
+
+  {"_ceph_get_tls_policy", (PyCFunction)ceph_get_tls_policy, METH_NOARGS,
+   "Get the resolved cluster TLS policy dictionary"},
 
   {"_ceph_get_store", (PyCFunction)ceph_store_get, METH_VARARGS,
    "Get a KV store value"},
