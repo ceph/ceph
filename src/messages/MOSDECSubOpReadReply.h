@@ -65,6 +65,8 @@ public:
     using ceph::encode;
     encode(pgid, payload);
     encode(map_epoch, payload);
+    // not empty if the messenger has to send this message again
+    data.clear();
     op.encode(payload, data, features);
     encode(min_epoch, payload);
     encode_trace(payload, features);
