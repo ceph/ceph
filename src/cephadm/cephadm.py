@@ -2113,7 +2113,7 @@ class CephadmAgent(DaemonForm):
         # optional agent.json settings, overridden by pull_conf_settings()
         self.initial_startup_delay_max = 0
         self.jitter_seconds = 0
-        self.metadata_compresion_enabled = False
+        self.metadata_compression_enabled = False
         self.report_timeout = 10
         self.recent_iteration_run_times: List[float] = [0.0, 0.0, 0.0]
         self.recent_iteration_index: int = 0
@@ -2233,7 +2233,7 @@ class CephadmAgent(DaemonForm):
                 self.target_port = config['target_port']
                 self.loop_interval = int(config['refresh_period'])
                 self.starting_port = int(config['listener_port'])
-                self.metadata_compresion_enabled = bool(config.get('metadata_compresion_enabled', False))
+                self.metadata_compression_enabled = bool(config.get('metadata_compression_enabled', False))
                 self.initial_startup_delay_max = int(config.get('initial_startup_delay_max', 0))
                 self.jitter_seconds = int(config.get('jitter_seconds', 0))
                 self.report_timeout = int(config['report_timeout'])
@@ -2349,7 +2349,7 @@ class CephadmAgent(DaemonForm):
                                               data=data,
                                               endpoint='/data',
                                               ssl_ctx=self.ssl_ctx,
-                                              compress=self.metadata_compresion_enabled,
+                                              compress=self.metadata_compression_enabled,
                                               # wait up to the report period set by the mgr
                                               timeout=self.report_timeout,
                                               headers={
