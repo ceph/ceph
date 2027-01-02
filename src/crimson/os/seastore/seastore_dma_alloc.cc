@@ -27,6 +27,15 @@ bool spdk_transport_active()
 }
 #endif
 
+bool is_spdk_dma_active()
+{
+#ifdef HAVE_CRIMSON_SPDK
+  return spdk_transport_active();
+#else
+  return false;
+#endif
+}
+
 ceph::unique_leakable_ptr<ceph::buffer::raw> alloc_dma_or_page_aligned(
   size_t len)
 {

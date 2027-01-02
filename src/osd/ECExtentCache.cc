@@ -143,7 +143,7 @@ void ECExtentCache::Object::insert(shard_extent_map_t const &buffers) const {
     if (!slice.empty()) {
       LineRef l = lines.at(slice_start).lock();
       /* The line should have been created already! */
-      l->cache->insert(slice);
+      l->cache->insert(std::move(slice));
       uint64_t old_size = l->size;
       l->size = l->cache->size();
       ceph_assert(l->size >= old_size);
@@ -503,7 +503,7 @@ shard_extent_map_t ECExtentCache::Object::get_cache(
             offset, length);
           if (!m.empty()) {
             if (!res.contains(shard)) res.emplace(shard, std::move(m));
-            else res.at(shard).insert(m);
+            else res.at(shard).insert(std::move(m));
           }
         }
       }

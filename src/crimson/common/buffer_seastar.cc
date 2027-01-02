@@ -42,6 +42,11 @@ class raw_seastar_foreign_ptr : public raw {
       });
     }
   }
+
+  bool is_adoptable_local() const noexcept override {
+    return seastar::engine_is_ready() &&
+           ptr.get_owner_shard() == seastar::this_shard_id();
+  }
 };
 
 class raw_seastar_local_ptr : public raw {
@@ -102,6 +107,7 @@ class raw_seastar_local_shared_ptr : public raw {
 public:
   raw_seastar_local_shared_ptr(temporary_buffer& buf)
     : raw(buf.get_write(), buf.size()), buf(buf.share()) {}
+  bool is_adoptable_local() const noexcept override { return false; }
 };
 }
 

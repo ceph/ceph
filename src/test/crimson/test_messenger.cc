@@ -8,6 +8,8 @@
 #include "messages/MCommandReply.h"
 #include "messages/MOSDOp.h"
 #include "messages/MOSDOpReply.h"
+#include "messages/MOSDRepOp.h"
+#include "messages/MOSDECSubOpWrite.h"
 #include "crimson/auth/DummyAuth.h"
 #include "crimson/common/log.h"
 #include "crimson/net/Connection.h"
@@ -417,6 +419,202 @@ static seastar::future<> test_echo(unsigned rounds,
     }).finally([gates, server1, server2] {
       return gates->close();
     });
+  });
+}
+
+// Verify FrameAssemblerV2's page-aligned contiguous RX + power-of-two/sub-page
+// tail split for large OSD write messages (CEPH_MSG_OSD_OP, MSG_OSD_REPOP,
+// MSG_OSD_EC_WRITE) as well as byte-for-byte integrity for non-write large
+// messages (CEPH_MSG_OSD_OPREPLY) across all boundary sizes.
+static seastar::future<> test_large_osd_write_framing()
+{
+  struct case_t {
+    uint16_t msg_type;
+    uint32_t data_len;
+    uint32_t expect_aligned_len; // 0 if not using aligned contiguous path
+    uint8_t seed;
+  };
+  static const std::vector<case_t> cases = {
+    {CEPH_MSG_OSD_OP,      4096,                 0,           1},
+    {CEPH_MSG_OSD_OP,      16384,                0,           2},
+    {CEPH_MSG_OSD_OP,      16385,                0,           3},
+    {CEPH_MSG_OSD_OP,      20480,                20480,       4},
+    {CEPH_MSG_OSD_OP,      65536,                65536,       5},
+    {CEPH_MSG_OSD_OP,      65536 + 500,          65536,       6},
+    {CEPH_MSG_OSD_OP,      65536 + 4096,         65536,       7},
+    {CEPH_MSG_OSD_OP,      65536 + 5000,         65536,       8},
+    {CEPH_MSG_OSD_OP,      262144 + 1234,        262144,      9},
+    {CEPH_MSG_OSD_OP,      (1u << 20) + 500,     (1u << 20),  10},
+    {CEPH_MSG_OSD_OP,      (4u << 20),           (4u << 20),  11},
+    {CEPH_MSG_OSD_OP,      (4u << 20) + 500,     (4u << 20),  12},
+    {CEPH_MSG_OSD_OP,      (4u << 20) + 8192,    (4u << 20),  13},
+    {MSG_OSD_REPOP,        65536 + 500,          65536,       14},
+    {MSG_OSD_REPOP,        (1u << 20) + 500,     (1u << 20),  15},
+    {MSG_OSD_EC_WRITE,     65536 + 500,          65536,       16},
+    {MSG_OSD_EC_WRITE,     (256u << 10) + 500,   (256u << 10),17},
+    {CEPH_MSG_OSD_OPREPLY, (1u << 20) + 500,     0,           18},
+  };
+
+  auto make_pattern = [](uint32_t len, uint8_t seed) {
+    ceph::bufferptr bp(ceph::buffer::create(len));
+    char* p = bp.c_str();
+    for (uint32_t i = 0; i < len; ++i) {
+      p[i] = static_cast<char>((i * 31u + seed * 17u + (i >> 10)) & 0xffu);
+    }
+    ceph::bufferlist bl;
+    bl.append(std::move(bp));
+    return bl;
+  };
+
+  struct Server final : public crimson::net::Dispatcher {
+    crimson::net::MessengerRef msgr;
+    crimson::auth::DummyAuthClientServer dummy_auth;
+    size_t received = 0;
+    seastar::promise<> done;
+
+    std::optional<seastar::future<>> ms_dispatch(
+        crimson::net::ConnectionRef c, MessageRef m) override {
+      ceph_assert_always(received < cases.size());
+      const auto& tc = cases[received++];
+      ceph_assert_always(m->get_type() == tc.msg_type);
+      const ceph::bufferlist& data =
+        (tc.msg_type == CEPH_MSG_OSD_OPREPLY)
+          ? static_cast<const MOSDOpReply*>(m.get())->get_ops().at(0).outdata
+          : m->get_data();
+      ceph_assert_always(data.length() == tc.data_len);
+
+      // Verify exact byte-for-byte payload integrity
+      std::string got = data.to_str();
+      for (uint32_t i = 0; i < tc.data_len; ++i) {
+        const char expected =
+          static_cast<char>((i * 31u + tc.seed * 17u + (i >> 10)) & 0xffu);
+        ceph_assert_always(got[i] == expected);
+      }
+
+      if (tc.expect_aligned_len > 0) {
+        ceph_assert_always(data.get_num_buffers() >= 1);
+        const auto& front = data.front();
+        ceph_assert_always(front.length() == tc.expect_aligned_len);
+        // Seastar's posix_data_source_impl grows its recv buffer up to 128 KiB,
+        // so read_exactly(n) for n <= 128 KiB may return a zero-copy share of
+        // the socket buffer; for n > 128 KiB it must allocate a fresh
+        // page-aligned temporary_buffer via read_exactly_part().
+        constexpr uint32_t SEASTAR_SOCKET_MAX_BUF = 128u << 10;
+        if (tc.expect_aligned_len > SEASTAR_SOCKET_MAX_BUF) {
+          ceph_assert_always(front.is_page_aligned());
+        }
+        if (tc.data_len > tc.expect_aligned_len) {
+          ceph_assert_always(data.get_num_buffers() >= 2);
+          if (tc.expect_aligned_len > SEASTAR_SOCKET_MAX_BUF) {
+            // Tail buffer must live in a distinct buffer::raw so it cannot pin
+            // the multi-page bulk write buffer.
+            ceph_assert_always(data.back().raw_c_str() != front.raw_c_str());
+          }
+        } else {
+          ceph_assert_always(data.get_num_buffers() == 1);
+        }
+      }
+
+      if (received == cases.size()) {
+        done.set_value();
+      }
+      return {seastar::now()};
+    }
+
+    seastar::future<> init(const entity_addr_t& addr) {
+      msgr = crimson::net::Messenger::create(
+          entity_name_t::OSD(10), "framing_server", 101, true);
+      msgr->set_default_policy(crimson::net::SocketPolicy::stateless_server(0));
+      msgr->set_auth_client(&dummy_auth);
+      msgr->set_auth_server(&dummy_auth);
+      return msgr->bind(entity_addrvec_t{addr}).safe_then([this] {
+        return msgr->start({this});
+      }, crimson::net::Messenger::bind_ertr::assert_all(
+          "test_large_osd_write_framing bind"));
+    }
+
+    seastar::future<> shutdown() {
+      msgr->stop();
+      return msgr->shutdown();
+    }
+  };
+
+  struct Client final : public crimson::net::Dispatcher {
+    crimson::net::MessengerRef msgr;
+    crimson::auth::DummyAuthClientServer dummy_auth;
+
+    std::optional<seastar::future<>> ms_dispatch(
+        crimson::net::ConnectionRef, MessageRef) override {
+      return {seastar::now()};
+    }
+
+    seastar::future<> init() {
+      msgr = crimson::net::Messenger::create(
+          entity_name_t::OSD(11), "framing_client", 102, true);
+      msgr->set_default_policy(crimson::net::SocketPolicy::lossy_client(0));
+      msgr->set_auth_client(&dummy_auth);
+      msgr->set_auth_server(&dummy_auth);
+      return msgr->start({this});
+    }
+
+    seastar::future<> shutdown() {
+      msgr->stop();
+      return msgr->shutdown();
+    }
+  };
+
+  logger().info("test_large_osd_write_framing()...");
+  auto server = seastar::make_shared<Server>();
+  auto client = seastar::make_shared<Client>();
+  auto addr = get_server_addr();
+  addr.set_type(entity_addr_t::TYPE_MSGR2);
+
+  return seastar::when_all_succeed(
+    server->init(addr),
+    client->init()
+  ).then_unpack([server, client, make_pattern] {
+    auto conn = client->msgr->connect(server->msgr->get_myaddr(),
+                                      entity_name_t::TYPE_OSD);
+    return seastar::do_for_each(cases, [conn, make_pattern](const case_t& tc) {
+      ceph::bufferlist payload = make_pattern(tc.data_len, tc.seed);
+      MessageURef msg;
+      pg_t pgid;
+      spg_t spgid(pgid);
+      hobject_t hobj(object_t{"obj"}, "", CEPH_NOSNAP, pgid.ps(), pgid.pool(), "");
+      if (tc.msg_type == CEPH_MSG_OSD_OP) {
+        auto op = crimson::make_message<MOSDOp>(0, 0, hobj, spgid, 0, 0, 0);
+        op->add_simple_op(CEPH_OSD_OP_WRITEFULL, 0, tc.data_len);
+        op->ops[0].indata = std::move(payload);
+        msg = std::move(op);
+      } else if (tc.msg_type == MSG_OSD_REPOP) {
+        auto repop = crimson::make_message<MOSDRepOp>(
+          osd_reqid_t{}, pg_shard_t{}, spgid, hobj, 0, 1, 1, 0, eversion_t{});
+        repop->set_data(payload);
+        msg = std::move(repop);
+      } else if (tc.msg_type == MSG_OSD_EC_WRITE) {
+        auto ecw = crimson::make_message<MOSDECSubOpWrite>();
+        ecw->pgid = spgid;
+        ecw->map_epoch = 1;
+        ecw->min_epoch = 1;
+        ecw->set_data(payload);
+        msg = std::move(ecw);
+      } else {
+        auto req = crimson::make_message<MOSDOp>(0, 0, hobj, spgid, 0, 0, 0);
+        req->add_simple_op(CEPH_OSD_OP_READ, 0, tc.data_len);
+        req->ops[0].outdata = std::move(payload);
+        auto reply = crimson::make_message<MOSDOpReply>(req.get(), 0, 1, 0, false);
+        msg = std::move(reply);
+      }
+      return conn->send(std::move(msg));
+    }).then([server] {
+      return server->done.get_future();
+    });
+  }).then([client] {
+    return client->shutdown().finally([client] {});
+  }).then([server] {
+    return server->shutdown().finally([server] {});
+  }).then([] {
+    logger().info("test_large_osd_write_framing() done!\n");
   });
 }
 
@@ -3933,6 +4131,8 @@ seastar::future<int> do_test(seastar::app_template& app)
                   seastar::this_smp_shard_count());
     return test_echo(rounds, keepalive_ratio
     ).then([] {
+      return test_large_osd_write_framing();
+    }).then([] {
       return test_preemptive_shutdown();
     }).then([test_addr, cmd_peer_addr, test_peer_addr, testpeer_islocal, peer_wins] {
       return test_v2_protocol(

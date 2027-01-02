@@ -50,6 +50,7 @@ public:
       auto iter = p.bl.cbegin();
       iter.copy(p.bl.length(), b.c_str() + p.offset);
     }
+    b.invalidate_crc();
     changes.clear();
   }
   const bufferptr &get_cached_bptr(const bufferptr &_ptr) const {
@@ -263,6 +264,14 @@ struct ObjectDataBlock : crimson::os::seastore::LogicalChildNode {
     return TYPE;
   }
 
+  uint32_t calc_crc32c() const final {
+    const auto &bp = get_bptr();
+    if (likely(bp.length() == get_length())) {
+      return bp.crc32c(1u);
+    }
+    return CachedExtent::calc_crc32c();
+  }
+
   void overwrite(extent_len_t offset, bufferlist bl) {
     assert(is_mutation_pending() || is_exist_mutation_pending());
     block_delta_t b {offset, bl.length(), bl};
@@ -296,8 +305,28 @@ struct ObjectDataBlock : crimson::os::seastore::LogicalChildNode {
       if (cached_overwrites.has_cached_bptr()) {
         set_bptr(cached_overwrites.move_cached_bptr());
       } else {
-        // The optimized path to minimize data copy
-        cached_overwrites.apply_changes_to(CachedExtent::get_bptr());
+        auto &bp = CachedExtent::get_bptr();
+        // A MUTATION_PENDING extent usually shares its raw with prior_instance
+        // (which is atomically replaced at commit), so expected_nref is 2 when
+        // prior_instance shares the same raw; any higher refcount means an
+        // external holder (e.g. zero-copy adopted write buffer still referenced
+        // by an in-flight replica op or read reply) shares the raw, so
+        // copy-on-write instead of mutating in place.
+        const bool shares_prior_raw =
+          is_mutation_pending() &&
+          get_prior_instance() &&
+          get_prior_instance()->is_fully_loaded() &&
+          get_prior_instance()->CachedExtent::get_bptr().raw_c_str() == bp.raw_c_str();
+        const int expected_nref = shares_prior_raw ? 2 : 1;
+        if (bp.raw_nref() > expected_nref) {
+          auto nbp = create_extent_ptr_rand(bp.length());
+          bp.copy_out(0, bp.length(), nbp.c_str());
+          cached_overwrites.apply_changes_to(nbp);
+          set_bptr(std::move(nbp));
+        } else {
+          // The optimized path to minimize data copy
+          cached_overwrites.apply_changes_to(bp);
+        }
       }
     } else {
       assert(cached_overwrites.is_empty());
@@ -306,6 +335,25 @@ struct ObjectDataBlock : crimson::os::seastore::LogicalChildNode {
 
   void logical_on_delta_write() final {
     delta.clear();
+  }
+
+  // Copy-on-write before mutating an initial_pending extent in place if an
+  // external holder shares the adopted buffer::raw (e.g. an in-flight
+  // MOSDOp / MOSDRepOp), and invalidate any cached buffer::raw CRC.
+  void overwrite_initial_pending(extent_len_t offset, const bufferlist &bl) {
+    assert(is_initial_pending());
+    assert(cached_overwrites.is_empty());
+    auto &bp = CachedExtent::get_bptr();
+    assert(offset + bl.length() <= bp.length());
+    if (bp.raw_nref() > 1) {
+      auto nbp = create_extent_ptr_rand(bp.length());
+      bp.copy_out(0, bp.length(), nbp.c_str());
+      set_bptr(std::move(nbp));
+    }
+    auto iter = bl.cbegin();
+    auto &dst = CachedExtent::get_bptr();
+    iter.copy(bl.length(), dst.c_str() + offset);
+    dst.invalidate_crc();
   }
 
   bufferptr &get_bptr() override {
