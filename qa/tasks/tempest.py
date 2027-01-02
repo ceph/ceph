@@ -186,6 +186,7 @@ def task(ctx, config):
               rgw swift enforce content length: true
               rgw swift account in url: true
               rgw swift versioning enabled: true
+              rgw enable apis: s3, s3control, s3website, swift, swift_auth, admin, sts, iam, notifications, s3vectors
               rgw keystone admin domain: Default
               rgw keystone admin user: admin
               rgw keystone admin password: ADMIN

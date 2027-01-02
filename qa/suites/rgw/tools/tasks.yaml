@@ -28,3 +28,5 @@ overrides:
         debug rgw: 20
         debug ms: 1
         rgw enable static website: false
+        # rgw/test_rgw_orphan_list.sh uses the Swift API and TempAuth
+        rgw enable apis: s3, s3control, s3website, swift, swift_auth, admin, sts, iam, notifications, s3vectors
