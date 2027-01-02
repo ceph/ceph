@@ -3448,6 +3448,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
 
   RGWObjState *state;
   RGWObjManifest *manifest = nullptr;
+  int datalog_ret = 0;
   int r = target->get_state(rctx.dpp, &state, &manifest, false, rctx.y, assume_noent);
   if (r < 0)
     return r;
@@ -3706,8 +3707,24 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
 			 meta.user_data, meta.appendable, log_op,
 			 idx_restore_status, idx_restore_expiry_date);
   tracepoint(rgw_rados, complete_exit, req_id.c_str());
-  if (r < 0)
-    goto done_cancel;
+  if (r < 0) {
+    if (!index_op->is_committed()) {
+      goto done_cancel;
+    }
+    // the bucket index entry is committed and only the data log write failed.
+    // finish the write so that the head, its index entry and the tail stay
+    // consistent
+    ldpp_dout(rctx.dpp, 0) << "ERROR: failed writing data log for " << obj
+        << " after committing its bucket index entry, r=" << r << dendl;
+    if (!meta.completeMultipart) {
+      // report the failure to the caller afterwards
+      datalog_ret = -EIO;
+      meta.failed_after_commit = true;
+    }
+    // for a multipart completion the error is only logged: no objects are
+    // removed on this path, and failing the request would make the client
+    // complete the same upload again over a head that is already committed
+  }
 
   if (meta.mtime) {
     *meta.mtime = meta.set_mtime;
@@ -3721,6 +3738,14 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     bool add_log = log_op && store->svc.zone->need_to_log_data();
     r = store->set_olh(rctx.dpp, target->get_ctx(), target->get_bucket_info(), obj, false, NULL, *meta.olh_epoch, real_time(), false, rctx.y, meta.zones_trace, add_log);
     if (r < 0) {
+      if (!meta.completeMultipart) {
+        // the index entry is committed, keep the head's tail and report a
+        // retryable error instead of the olh update's errno
+        ldpp_dout(rctx.dpp, 0) << "ERROR: set_olh() failed for " << obj
+            << " after committing its bucket index entry, r=" << r << dendl;
+        meta.failed_after_commit = true;
+        r = -EIO;
+      }
       return r;
     }
   }
@@ -3747,7 +3772,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     store->quota_handler->update_stats(meta.bucket_owner, obj.bucket, (orig_exists ? 0 : 1),
                                      accounted_size, orig_size);
   }
-  return 0;
+  return datalog_ret;
 
 done_cancel:
   // if r == -ETIMEDOUT, rgw can't determine whether or not the rados op succeeded
@@ -8944,6 +8969,11 @@ int RGWRados::Bucket::UpdateIndex::complete(const DoutPrefixProvider *dpp, int64
                                     poolid, epoch, ent, category,
                                     remove_objs, bilog_flags, y, zones_trace,
                                     log_op);
+  if (ret < 0) {
+    // the index entry was not committed, so there is nothing to log
+    return ret;
+  }
+  committed = true;
   if (add_log) {
     ret = add_datalog_entry(dpp, store->svc.datalog_rados,
 			    target->bucket_info, obj.get_hash_object(),
