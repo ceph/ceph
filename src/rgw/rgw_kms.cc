@@ -1216,8 +1216,7 @@ int reconstitute_actual_key_from_kms(
   ldpp_dout(dpp, 20) << "SSE-KMS backend is " << kms_backend << dendl;
 
   std::string cache_key_id = key_id;
-  if (RGW_SSE_KMS_BACKEND_VAULT == kms_backend &&
-      kctx.secret_engine() == RGW_SSE_KMS_VAULT_SE_TRANSIT) {
+  if (RGW_SSE_KMS_BACKEND_VAULT == kms_backend) {
     const std::string wrapped_key =
         get_str_attribute(attrs, RGW_ATTR_CRYPT_DATAKEY);
     // Vault Transit in "old" compat mode behaves like the other K/V

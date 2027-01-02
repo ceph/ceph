@@ -405,6 +405,30 @@ TEST_F(TestSSEKMSWithTestingKMS, KeyselCollisionAfterClearCache) {
   EXPECT_NE(out_A2, out_B1);
 }
 
+TEST_F(TestSSEKMSWithTestingKMS, VaultTransitCompatCachesPerDatakey) {
+  cct->_conf.set_val("rgw_crypt_s3_kms_cache_enabled", "true");
+  cct->_conf->rgw_crypt_s3_kms_backend = RGW_SSE_KMS_BACKEND_VAULT;
+  cct->_conf->rgw_crypt_vault_secret_engine = "transit compat=1";
+  auto attrs_A = attrs;
+  auto attrs_B = attrs;
+  set_attr(attrs_A, RGW_ATTR_CRYPT_DATAKEY, "vault:v1:A");
+  set_attr(attrs_B, RGW_ATTR_CRYPT_DATAKEY, "vault:v1:B");
+
+  // no vault token file is configured, so both fetches fail and are cached
+  std::string out;
+  EXPECT_EQ(reconstitute_actual_key_from_kms(
+                &no_dpp, attrs_A, uut, null_yield, out),
+      -EINVAL);
+  EXPECT_EQ(reconstitute_actual_key_from_kms(
+                &no_dpp, attrs_B, uut, null_yield, out),
+      -EINVAL);
+  EXPECT_EQ(cache_perf->get(static_cast<int>(webcache::Metric::hit)), 0);
+  EXPECT_EQ(cache_perf->get(static_cast<int>(webcache::Metric::miss)), 2);
+
+  cct->_conf->rgw_crypt_s3_kms_backend = RGW_SSE_KMS_BACKEND_TESTING;
+  cct->_conf->rgw_crypt_vault_secret_engine = RGW_SSE_KMS_VAULT_SE_TRANSIT;
+}
+
 int main(int argc, char** argv) {
   auto args = argv_to_vec(argc, argv);
   std::map<std::string, std::string> defaults{
