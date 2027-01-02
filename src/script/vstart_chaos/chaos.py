@@ -13,6 +13,9 @@ Random OSD faults run while verifying workloads:
   rados-local[-z]   ceph_test_rados with localized reads (one per zone)
   rados-balanced    ceph_test_rados with balanced reads
   ioseq             ceph_test_rados_io_sequence
+  ioseqrec          ceph_test_rados_io_sequence --testrecovery: a read error
+                    injected on one shard, so it needs an EC pool with m >= 2
+                    and takes one shard from the failure budget
   rbd               random rbd writes with data in the pool, read back and compared
   probe-*           io_probe.py clients, watched for stuck ops
 
@@ -70,6 +73,31 @@ CONF = f"{BUILD}/ceph.conf"
 # snapshot of a fixed build (its lib/ must be first in LD_LIBRARY_PATH).
 BIN = os.environ.get("CHAOS_BIN_DIR", f"{BUILD}/bin")
 CRUSH_ITEM_NONE = 2147483647
+WORKLOADS = {"rados", "ioseq", "ioseqrec", "rbd", "probe"}
+# these inject a read error on one shard of their object
+INJECTING = {"ioseqrec"}
+
+
+def parse_workloads(arg):
+    names = set(arg.split(",")) - {""}
+    unknown = names - WORKLOADS
+    if unknown:
+        sys.exit(f"unknown workloads {','.join(sorted(unknown))}; "
+                 f"known: {','.join(sorted(WORKLOADS))}")
+    return names
+
+
+def injection_budget(erasure, m, budget, workloads):
+    """The failure budget left for chaos when an injecting workload runs:
+    its read error takes one shard, so chaos may take one fewer."""
+    inj = sorted(INJECTING & workloads)
+    if not inj:
+        return budget
+    if not erasure or m < 2:
+        sys.exit(f"workloads {','.join(inj)} need an EC pool with m >= 2: "
+                 "the injected read error and chaos's own failures would "
+                 "leave too few shards to read")
+    return min(budget, m - 1)
 
 
 def log(msg):
@@ -352,7 +380,7 @@ class Workloads:
         self.cluster = cluster
         self.args = args
         self.rundir = rundir
-        self.workloads = {w.strip() for w in args.workloads.split(",") if w.strip()}
+        self.workloads = set(args.workloads)
         if self.args.crimson and "ioseqrec" in self.workloads:
             log("  skipping ioseqrec workload on Crimson (requires BlueStore read-error injection)")
         self.procs = {}
@@ -744,6 +772,12 @@ class Chaos:
         if not self.args.crimson and detect_crimson():
             self.args.crimson = True
         self.cluster = Cluster(args.pool, crimson=self.args.crimson)
+        budget = injection_budget(self.cluster.erasure, getattr(self.cluster, "m", 0),
+                                  self.cluster.budget, args.workloads)
+        if budget != self.cluster.budget:
+            log(f"budget/zone {self.cluster.budget} -> {budget}: one shard is "
+                f"kept for {','.join(sorted(INJECTING & args.workloads))}")
+            self.cluster.budget = budget
         self.daemons = Daemons(crimson=self.args.crimson)
         self.cycle = 0
         self.rundir = args.rundir
@@ -1328,6 +1362,7 @@ def main():
                          "match the BlueStore::umount() assert of a slow OSD "
                          "shutdown, https://tracker.ceph.com/issues/82196")
     args = ap.parse_args()
+    args.workloads = parse_workloads(args.workloads)
     if args.seed is None:
         args.seed = random.randint(1, 1 << 30)
     random.seed(args.seed)

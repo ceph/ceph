@@ -25,6 +25,9 @@
 #   LOG_LEVELS    daemon log levels: low, default or high (run_chaos.sh -l)
 #   DEBUG_LEVELS  more levels, comma separated [osd:|mon:|mgr:]SUBSYS=LEVEL
 #                 (run_chaos.sh -D)
+#   CHAOS_BLOCK_SIZE  bytes of each OSD's block file (default 4 GiB). In a
+#                 RAM filesystem the files can end up fully allocated, the
+#                 cluster then taking OSD x (this + 640 MiB of db and wal).
 set -ex
 . "$(dirname "$0")/env.sh"
 POOL_TYPE=${POOL_TYPE:-erasure} ZONES=${ZONES:-1} POOL=${POOL:-chaos} OSD=${OSD:-8} \
@@ -56,7 +59,7 @@ if [ "$CRIMSON" = 1 ]; then
     levels="osd:osd=1/20 osd:ms=0/5
             mon:mon=1/20 mon:ms=0/5 mon:paxos=1/10 mon:osd=1/20 mon:auth=1/20 mon:mgrc=1/20"
 else
-    env -u CEPH_KEYRING -u CEPH_CONF CEPH_PORT=${CEPH_PORT:-30000} CEPH_ARGS='--bluestore_block_size=4294967296 --bluestore_block_wal_size=134217728 --bluestore_block_db_size=536870912' MON=3 OSD=$OSD MDS=0 MGR=1 RGW=0 ../src/vstart.sh -n -d --without-dashboard \
+    env -u CEPH_KEYRING -u CEPH_CONF CEPH_PORT=${CEPH_PORT:-30000} CEPH_ARGS="--bluestore_block_size=${CHAOS_BLOCK_SIZE:-4294967296} --bluestore_block_wal_size=134217728 --bluestore_block_db_size=536870912" MON=3 OSD=$OSD MDS=0 MGR=1 RGW=0 ../src/vstart.sh -n -d --without-dashboard \
         -o 'osd_pool_default_pg_autoscale_mode=off'
     # Daemon log levels go in the config database, so that restarted daemons
     # keep them. ceph.conf would override it, so its monitor debug lines go;
