@@ -1337,6 +1337,23 @@ class CephadmServe:
         unreachable_hosts = {
             h.hostname for h in self.mgr.cache.get_unreachable_hosts()
         }
+
+        def _has_scheduled_action(dd: orchestrator.DaemonDescription) -> bool:
+            if dd.hostname is None or dd.daemon_type is None:
+                return False
+            return self.mgr.cache.get_scheduled_daemon_action(
+                dd.hostname, dd.name()) is not None
+
+        # Process user-scheduled actions (e.g. `ceph orch daemon redeploy`)
+        # before dependency-driven reconfigurations: explicit user requests
+        # must not be starved by reconfig work on other daemons -- e.g. a
+        # broken daemon whose reconfig keeps failing, or the reconfiguration
+        # storm that typically follows an mgr failover. Sort only after
+        # daemons_by_service is built above: get_active_daemon() selects the
+        # active daemon positionally ([0] for e.g. prometheus/alertmanager/
+        # loki, [-1] for grafana), so sorting earlier would change which
+        # daemon is considered active (dd.is_active).
+        daemons.sort(key=lambda dd: not _has_scheduled_action(dd))
         for dd in daemons:
             # orphan?
             spec = self.mgr.spec_store.active_specs.get(dd.service_name(), None)
