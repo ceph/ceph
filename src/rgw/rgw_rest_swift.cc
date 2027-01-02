@@ -3065,7 +3065,7 @@ int RGWHandler_REST_SWIFT::init_from_header(rgw::sal::Driver* driver,
   std::string p;
 
   if (req_name.starts_with('?')) {
-    p = req_name;
+    p = req_name.substr(1);
   } else {
     p = s->info.request_params;
   }

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <iomanip>  // for std::setprecision, std::fixed
 #include <string>
+#include <boost/algorithm/string/replace.hpp>
 #include <boost/tokenizer.hpp>
 
 #include "common/ceph_json.h"
@@ -889,16 +890,27 @@ int NameVal::parse()
   return ret; 
 }
 
+// decode a query parameter's name or value as get_v4_canonical_qs() does:
+// '+' is read as "%20", then the text is url-decoded
+static std::string decode_query_component(const std::string& s)
+{
+  if (s.find('+') == std::string::npos) {
+    return url_decode(s);
+  }
+  std::string encoded = s;
+  boost::replace_all(encoded, "+", "%20");
+  return url_decode(encoded);
+}
+
 int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
 {
   int pos = 0;
   bool end = false;
+  // the name, before lower-casing, that gave each argument its value
+  std::map<std::string, std::string> spellings;
 
   if (str.empty())
     return 0;
-
-  if (str[pos] == '?')
-    pos++;
 
   while (!end) {
     int fpos = str.find('&', pos);
@@ -906,11 +918,19 @@ int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
        end = true;
        fpos = str.size();
     }
-    std::string nameval = url_decode(str.substr(pos, fpos - pos), true);
-    NameVal nv(std::move(nameval));
+    // read the parameter as get_v4_canonical_qs() does, so that a request is
+    // served with the parameters its signature covers: an empty parameter is
+    // left out, and the name and the value are split at the first '=' and
+    // then decoded apart
+    if (fpos == pos) {
+      pos = fpos + 1;
+      continue;
+    }
+    NameVal nv(str.substr(pos, fpos - pos));
     int ret = nv.parse();
     if (ret >= 0) {
-      string& name = nv.get_name();
+      string name = decode_query_component(nv.get_name());
+      string spelling = name;
       if (name.find("X-Amz-") != string::npos) {
         std::for_each(name.begin(),
           name.end(),
@@ -920,7 +940,16 @@ int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
             }
         });
       }
-      string& val = nv.get_val();
+      // two spellings of a name that lower-cases to one argument are two
+      // parameters in the canonical query, sorted by name. take the value of
+      // the spelling that sorts last, so that the order in which they are
+      // sent does not choose the value
+      auto [i, inserted] = spellings.try_emplace(name, spelling);
+      const bool later = inserted || !(spelling < i->second);
+      if (later) {
+        i->second = std::move(spelling);
+      }
+      string val = decode_query_component(nv.get_val());
       static constexpr std::initializer_list<const char*>
           sensitive_keyword_list = {"password"};
       bool is_sensitive = false;
@@ -932,7 +961,9 @@ int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
       }
       ldpp_dout(dpp, 10) << "name: " << name
                          << " val: " << (is_sensitive ? "****" : val) << dendl;
-      append(name, val);
+      if (later) {
+        append(name, val);
+      }
     }
 
     pos = fpos + 1;
@@ -940,6 +971,22 @@ int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
 
   return 0;
 }
+
+namespace {
+// the admin API sub-resources, which choose an admin operation
+constexpr std::array<std::string_view, 9> admin_subresource_names = {
+  "subuser", "key", "caps", "index", "policy", "quota", "list", "object", "sync"
+};
+
+int admin_subresource_index(std::string_view name)
+{
+  const auto i = std::ranges::find(admin_subresource_names, name);
+  if (i == admin_subresource_names.end()) {
+    return -1;
+  }
+  return i - admin_subresource_names.begin();
+}
+} // anonymous namespace
 
 void RGWHTTPArgs::remove(const string& name)
 {
@@ -956,6 +1003,12 @@ void RGWHTTPArgs::remove(const string& name)
   auto subres_iter = sub_resources.find(name);
   if (subres_iter != std::end(sub_resources)) {
     sub_resources.erase(subres_iter);
+  }
+
+  if (const auto i = admin_subresource_index(name); i >= 0) {
+    admin_subresources &= ~(1u << i);
+    admin_subresources_without_value &= ~(1u << i);
+    file_admin_subresources();
   }
 }
 
@@ -1003,18 +1056,34 @@ void RGWHTTPArgs::append(const string& name, const string& val)
       sub_resources[name] = val;
       has_resp_modifier = true;
     }
-  } else if  ((name.compare("subuser") == 0) ||
-              (name.compare("key") == 0) ||
-              (name.compare("caps") == 0) ||
-              (name.compare("index") == 0) ||
-              (name.compare("policy") == 0) ||
-              (name.compare("quota") == 0) ||
-              (name.compare("list") == 0) ||
-              (name.compare("object") == 0) ||
-              (name.compare("sync") == 0)) {
-    if (!admin_subresource_added) {
+  } else if (const auto i = admin_subresource_index(name); i >= 0) {
+    // the admin API names an operation with a parameter given without a
+    // value, as in "?key&uid=u1&subuser=s1", and some operations take the
+    // same names as arguments with a value. a SigV4 signature does not cover
+    // the order of the parameters, so the order must not choose the
+    // operation: file every name given without a value or, if each one has
+    // a value, every name given
+    admin_subresources |= 1u << i;
+    if (val.empty()) {
+      admin_subresources_without_value |= 1u << i;
+    }
+    file_admin_subresources();
+  }
+}
+
+void RGWHTTPArgs::file_admin_subresources()
+{
+  unsigned filed = admin_subresources_without_value ?
+      admin_subresources_without_value : admin_subresources;
+  // always file policy: the S3 bucket handler serves it whenever it is given,
+  // and the SigV2 string to sign names what is filed
+  filed |= admin_subresources & (1u << admin_subresource_index("policy"));
+  for (std::size_t i = 0; i < admin_subresource_names.size(); i++) {
+    const std::string name{admin_subresource_names[i]};
+    if (filed & (1u << i)) {
       sub_resources[name] = "";
-      admin_subresource_added = true;
+    } else {
+      sub_resources.erase(name);
     }
   }
 }
