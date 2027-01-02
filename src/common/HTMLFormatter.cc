@@ -94,7 +94,7 @@ template <typename T>
 void HTMLFormatter::dump_template(std::string_view name, T arg)
 {
   print_spaces();
-  m_ss << "<li>" << name << ": " << arg << "</li>";
+  m_ss << "<li>" << xml_stream_escaper(name) << ": " << arg << "</li>";
   if (m_pretty)
     m_ss << "\n";
 }
@@ -125,7 +125,7 @@ void HTMLFormatter::dump_string_with_attrs(std::string_view name, std::string_vi
   std::string attrs_str;
   get_attrs_str(&attrs, attrs_str);
   print_spaces();
-  m_ss << "<li>" << e << ": " << xml_stream_escaper(s) << attrs_str << "</li>";
+  m_ss << "<li>" << xml_stream_escaper(e) << ": " << xml_stream_escaper(s) << attrs_str << "</li>";
   if (m_pretty)
     m_ss << "\n";
 }
@@ -134,7 +134,7 @@ std::ostream& HTMLFormatter::dump_stream(std::string_view name)
 {
   print_spaces();
   m_pending_string_name = "li";
-  m_ss << "<li>" << name << ": ";
+  m_ss << "<li>" << xml_stream_escaper(name) << ": ";
   return m_pending_string;
 }
 
@@ -156,10 +156,10 @@ void HTMLFormatter::dump_format_va(std::string_view name, const char *ns, bool q
   std::string e(name);
   print_spaces();
   if (ns) {
-    m_ss << "<li xmlns=\"" << ns << "\">" << e << ": "
+    m_ss << "<li xmlns=\"" << ns << "\">" << xml_stream_escaper(e) << ": "
 	 << xml_stream_escaper(std::string_view(buf.data(), len)) << "</li>";
   } else {
-    m_ss << "<li>" << e << ": "
+    m_ss << "<li>" << xml_stream_escaper(e) << ": "
 	 << xml_stream_escaper(std::string_view(buf.data(), len)) << "</li>";
   }
 

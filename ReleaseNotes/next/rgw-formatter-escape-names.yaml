@@ -1,0 +1,15 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The names of JSON members, and of XML and HTML elements, are now
+          escaped the way values are. A name that needs no escaping is written as
+          before. Such names can come from data, for example a bucket's tag keys
+          in `radosgw-admin bucket stats` and in the admin API's bucket info. For
+          a name that contains a double quote, a backslash or a control character,
+          a JSON parser now reads exactly that name. Before, the output did not
+          parse, or parsed to other members. A DEL character in a name is written
+          as `\u007f`. An XML document with a name that contains markup
+          characters is now not well-formed. Before, it could be well-formed but
+          describe other elements.
