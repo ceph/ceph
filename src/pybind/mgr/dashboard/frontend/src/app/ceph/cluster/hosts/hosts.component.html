@@ -92,6 +92,9 @@
   #hostNameTpl
   let-row="data.row"
 >
+  @if (row.cdExecuting) {
+    <cds-inline-loading></cds-inline-loading>
+  }
   <span data-testid="hostname">
     <a
       cdsLink
@@ -108,6 +111,9 @@
     >
       ({{ row.addr }})
     </span>
+  }
+  @if (row.cdExecuting) {
+    <span class="text-muted italic">({{ row.cdExecuting }})</span>
   }
 </ng-template>
 
