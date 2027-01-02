@@ -68,6 +68,13 @@ public:
     static const int STATE_DIRTYPOOL   = (1<<2);
     static const int STATE_NEED_SNAPFLUSH = (1<<3);
     static const int STATE_EPHEMERAL_RANDOM = (1<<4);
+    /* The inode without its xattrs and old inodes: the path context of an
+     * event, or an inode whose xattrs and old inodes are not read back
+     * yet after a replay.  Replay keeps those of an inode in the
+     * cache, and fills them in from the backing store or the auth MDS
+     * for an inode that it adds (see MDCache::fill_context_only_inodes).
+     */
+    static constexpr int STATE_CONTEXT_ONLY = (1<<5);
     std::string  dn;         // dentry
     std::string alternate_name;
     snapid_t dnfirst, dnlast;
@@ -114,6 +121,7 @@ public:
     bool is_dirty_pool() const { return (state & STATE_DIRTYPOOL); }
     bool need_snapflush() const { return (state & STATE_NEED_SNAPFLUSH); }
     bool is_export_ephemeral_random() const { return (state & STATE_EPHEMERAL_RANDOM); }
+    bool is_context_only() const { return (state & STATE_CONTEXT_ONLY); }
 
     void print(std::ostream& out) const {
       out << " fullbit dn " << dn << " [" << dnfirst << "," << dnlast << "] dnv " << dnv
@@ -135,7 +143,10 @@ public:
 	state_string.append(marked_already ? "+dirty_parent" : "dirty_parent");
 	if (is_dirty_pool())
 	  state_string.append("+dirty_pool");
+	marked_already = true;
       }
+      if (is_context_only())
+	state_string.append(marked_already ? "+context_only" : "context_only");
       return state_string;
     }
   };
@@ -290,9 +301,19 @@ public:
     void _encode_bits(uint64_t features) const {
       using ceph::encode;
       if (!dn_decoded) return;
+      // the decoded dentries are the current ones: an event encoded more
+      // than once (e.g. for mds_debug_subtree_map_stats) gets them once
+      dnbl.clear();
       encode(dfull, dnbl, features);
       encode(dremote, dnbl);
       encode(dnull, dnbl);
+    }
+    // Encode the dentries now and keep only the encoded form, so a later
+    // encode() just copies it.  The lump is not used after this except to
+    // be encoded (or decoded again on demand).
+    void encode_bits_ahead(uint64_t features) const {
+      _encode_bits(features);
+      dn_decoded = false;
     }
     void _decode_bits() const { 
       using ceph::decode;
@@ -347,6 +368,10 @@ private:
 
  public:
   void encode(bufferlist& bl, uint64_t features) const;
+  // Encode the dentries of every lump ahead of encode(), spread over
+  // nthreads threads; encode() then gives the same bytes as without it.
+  void encode_lumps_parallel(uint64_t features, unsigned nthreads) const;
+  size_t num_lumps() const { return lump_map.size(); }
   void decode(bufferlist::const_iterator& bl);
   void get_inodes(std::set<inodeno_t> &inodes) const;
   const auto& get_touched_inodes(void) const {
@@ -465,6 +490,12 @@ private:
     if (in->is_ephemeral_rand()) {
       state |= fullbit::STATE_EPHEMERAL_RANDOM;
     }
+    // An inode whose xattrs and old inodes are not read back yet (see
+    // MDCache::start_context_only_fill) is journaled without them as well,
+    // dirty or not: a replay then keeps or fills them in, rather than
+    // taking the empty ones.
+    if (in->state_test(CInode::STATE_CONTEXTONLY))
+      state |= fullbit::STATE_CONTEXT_ONLY;
 
     const auto& pi = in->get_projected_inode();
     ceph_assert(pi->version > 0);
@@ -478,10 +509,17 @@ private:
       sr->encode(snapbl);
 
     lump.nfull++;
-    lump.add_dfull(dn->get_name(), dn->get_alternate_name(), dn->first, dn->last,
-                   dn->get_projected_version(), pi, in->dirfragtree,
-                   in->get_projected_xattrs(), in->symlink, in->oldest_snap, snapbl,
-                   state, in->get_old_inodes());
+    if (state & fullbit::STATE_CONTEXT_ONLY) {
+      lump.add_dfull(dn->get_name(), dn->get_alternate_name(), dn->first, dn->last,
+		     dn->get_projected_version(), pi, in->dirfragtree,
+		     CInode::xattr_map_const_ptr(), in->symlink, in->oldest_snap,
+		     snapbl, state, CInode::old_inode_map_const_ptr());
+    } else {
+      lump.add_dfull(dn->get_name(), dn->get_alternate_name(), dn->first, dn->last,
+		     dn->get_projected_version(), pi, in->dirfragtree,
+		     in->get_projected_xattrs(), in->symlink, in->oldest_snap, snapbl,
+		     state, in->get_old_inodes());
+    }
 
     // make note of where this inode was last journaled
 
@@ -493,6 +531,12 @@ private:
   void add_dentry(CDentry *dn, bool dirty) {
     dirlump& lump = add_dir(dn->get_dir(), false);
     add_dentry(lump, dn, dirty, false, false);
+  }
+  // the clean primary dentry of a dir on the path of an event
+  void add_context_dentry(CDentry *dn, bool context_only) {
+    ceph_assert(dn->get_projected_linkage()->is_primary());
+    add_primary_dentry(add_dir(dn->get_dir(), false), dn, nullptr,
+		       context_only ? fullbit::STATE_CONTEXT_ONLY : 0);
   }
   void add_import_dentry(CDentry *dn) {
     bool dirty_parent = false;

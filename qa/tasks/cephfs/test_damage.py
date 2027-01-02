@@ -475,6 +475,46 @@ class TestDamage(CephFSTestCase):
         # damaged guy if I want.
         self.mount_a.touch("subdir/file_to_be_damaged")
 
+    def test_damaged_dentry_scatterstat(self):
+        """
+        That a change journaled into a dirfrag that the MDS took as
+        complete without a damaged dentry does not trip the
+        mds_debug_scatterstat check of its stats, which teuthology turns
+        on for every MDS: the stats still count the damaged dentry.
+        """
+        self.config_set('mds', 'mds_debug_scatterstat', True)
+        self.mount_a.run_shell_payload(
+            "mkdir -p subdir/sub && touch subdir/file_undamaged subdir/file_to_be_damaged")
+        subdir_ino = self.mount_a.path_to_ino("subdir")
+        self.mount_a.umount_wait()
+        self.fs.flush()
+        self.fs.fail()
+
+        junk = "deadbeef" * 10
+        dirfrag_obj = "{0:x}.00000000".format(subdir_ino)
+        self.fs.radosm(["setomapval", dirfrag_obj, "file_to_be_damaged_head", junk])
+
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        name = self.fs.get_rank()['name']
+        self.mount_a.mount_wait()
+        # the listing fetches subdir: complete, without the damaged dentry
+        self.assertEqual(sorted(self.mount_a.ls("subdir/")), ["file_undamaged", "sub"])
+        self.assertEqual(self.mount_a.getfattr("./subdir", "ceph.dir.files"), "2")
+
+        # the rstat of sub, then the one of subdir change: the MDS checks
+        # the stats of subdir when it journals that
+        self.mount_a.run_shell_payload("touch subdir/sub/f1 subdir/sub/f2 && sync")
+        time.sleep(10)
+        self.fs.flush()
+
+        info = self.fs.get_rank()
+        self.assertEqual(info['name'], name, "the MDS failed over")
+        self.assertEqual(info['state'], 'up:active')
+        damage = self.fs.rank_tell(["damage", "ls"])
+        self.assertEqual(len(damage), 1, damage)
+        self.assertEqual(damage[0]['damage_type'], 'dentry')
+
     def test_open_ino_errors(self):
         """
         That errors encountered during opening inos are properly propagated

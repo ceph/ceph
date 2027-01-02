@@ -48,7 +48,8 @@ class OpenFileTable(CephFSTestCase):
 
     def test_perf_counters(self):
         """
-        Opening a file should increment omap_total_updates by 1.
+        Opening a file writes the anchors of the file and of the root
+        to the open file table, and closing it removes the file's.
         """
 
         self.set_conf("mds", "osd_deep_scrub_large_omap_object_key_threshold", "1")
@@ -61,13 +62,18 @@ class OpenFileTable(CephFSTestCase):
         
         # Open the file
         p = self.mount_a.open_background("omap_counter_test_file")
-        self.wait_until_true(lambda: self._check_oft_counter('omap_total_updates', 2), timeout=120)
+        self.wait_until_true(lambda: self._check_oft_counter('omap_total_kv_pairs', 2), timeout=120)
         
         perf_dump = self.fs.mds_asok(['perf', 'dump'])
         omap_total_updates_1 = perf_dump['oft']['omap_total_updates']
         log.info("omap_total_updates_1:{}".format(omap_total_updates_1))
         
-        self.assertTrue((omap_total_updates_1 - omap_total_updates_0) == 2)
+        # The open dirties both anchors, and creating the file dirties
+        # them again when the link is journaled.  A commit of the table
+        # (the MDS log commits it whenever it is dirty, every second) can
+        # come between the two and write both anchors twice.
+        self.assertGreaterEqual(omap_total_updates_1 - omap_total_updates_0, 2)
+        self.assertLessEqual(omap_total_updates_1 - omap_total_updates_0, 4)
         
         # Now close the file
         self.mount_a.kill_background(p)
