@@ -309,11 +309,19 @@ bool operator ==(const ARN& l, const ARN& r) {
 	  (l.resource == r.resource));
 }
 bool operator <(const ARN& l, const ARN& r) {
-  return ((l.partition < r.partition) ||
-	  (l.service < r.service) ||
-	  (l.region < r.region) ||
-	  (l.account < r.account) ||
-	  (l.resource < r.resource));
+  if (l.partition != r.partition) {
+    return l.partition < r.partition;
+  }
+  if (l.service != r.service) {
+    return l.service < r.service;
+  }
+  if (l.region != r.region) {
+    return l.region < r.region;
+  }
+  if (l.account != r.account) {
+    return l.account < r.account;
+  }
+  return l.resource < r.resource;
 }
 
 // The candidate is not allowed to have wildcards. The only way to

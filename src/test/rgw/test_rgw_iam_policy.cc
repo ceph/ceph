@@ -999,6 +999,98 @@ string PolicyTest::example7 = R"(
   }
 }
 )";
+namespace {
+// Lists every name as a principal and as a resource, in a statement with
+// Principal and Resource and in one with NotPrincipal and NotResource.
+string list_policy(const std::vector<string>& names)
+{
+  string principals;
+  string resources;
+  for (const auto& n : names) {
+    if (!principals.empty()) {
+      principals += ',';
+      resources += ',';
+    }
+    principals += fmt::format("\"{}\"", n);
+    resources += fmt::format("\"arn:aws:s3:::bucket/{}\"", n);
+  }
+  return fmt::format(R"({{"Version": "2012-10-17", "Statement": [
+    {{"Effect": "Deny", "Principal": {{"AWS": [{0}]}},
+      "Action": "s3:GetObject", "Resource": [{1}]}},
+    {{"Effect": "Deny", "NotPrincipal": {{"AWS": [{0}]}},
+      "Action": "s3:GetObject", "NotResource": [{1}]}}]}})",
+    principals, resources);
+}
+}
+
+TEST_F(PolicyTest, ParseLongListsInAnyOrder) {
+  constexpr std::size_t count = 50000;
+  std::vector<string> names;
+  for (std::size_t i = 0; i < count; ++i) {
+    names.push_back(fmt::format("name{:06}", i));
+  }
+  using clock = std::chrono::steady_clock;
+
+  auto start = clock::now();
+  const Policy ascending(cct.get(), &arbitrary_tenant, list_policy(names), true);
+  const auto ascending_time = clock::now() - start;
+  ASSERT_EQ(ascending.statements.size(), 2U);
+  EXPECT_EQ(ascending.statements[0].princ.size(), count);
+  EXPECT_EQ(ascending.statements[0].resource.size(), count);
+  EXPECT_EQ(ascending.statements[1].noprinc.size(), count);
+  EXPECT_EQ(ascending.statements[1].notresource.size(), count);
+
+  std::vector<string> descending(names.rbegin(), names.rend());
+  std::vector<string> mixed;
+  for (std::size_t i = 0; i < count; ++i) {
+    mixed.push_back(names[i * 7919 % count]); // 7919 is prime to count
+  }
+  for (const auto& order : {descending, mixed}) {
+    start = clock::now();
+    const Policy p(cct.get(), &arbitrary_tenant, list_policy(order), true);
+    const auto time = clock::now() - start;
+    ASSERT_EQ(p.statements.size(), 2U);
+    for (std::size_t i = 0; i < 2; ++i) {
+      const auto& s = p.statements[i];
+      const auto& a = ascending.statements[i];
+      EXPECT_TRUE(s.princ == a.princ);
+      EXPECT_TRUE(s.noprinc == a.noprinc);
+      EXPECT_TRUE(s.resource == a.resource);
+      EXPECT_TRUE(s.notresource == a.notresource);
+    }
+    // Generous: in descending order, the time used to grow with the
+    // square of the count, several hundred times the ascending time here.
+    EXPECT_LT(time, std::max<clock::duration>(10 * ascending_time,
+                                              std::chrono::seconds(5)));
+  }
+}
+
+TEST_F(PolicyTest, ParseResourcesOfSeveralServicesInAnyOrder) {
+  // Each pair differs in its service and its resource in opposite
+  // directions, and each ARN is listed twice.
+  std::vector<string> arns = {"arn:aws:iam:::z", "arn:aws:iam:::z",
+                              "arn:aws:s3:::b", "arn:aws:s3:::b",
+                              "arn:aws:sns:::m", "arn:aws:sns:::m"};
+  auto policy = [this](const std::vector<string>& resources) {
+    string list;
+    for (const auto& r : resources) {
+      list += fmt::format("{}\"{}\"", list.empty() ? "" : ",", r);
+    }
+    return Policy(cct.get(), &arbitrary_tenant,
+                  fmt::format(R"({{"Version": "2012-10-17", "Statement": [
+                    {{"Effect": "Allow", "Principal": "*",
+                      "Action": "s3:GetObject", "Resource": [{}]}}]}})", list),
+                  true);
+  };
+  const auto first = policy(arns);
+  ASSERT_EQ(first.statements[0].resource.size(), 3U);
+  while (std::next_permutation(arns.begin(), arns.end())) {
+    const auto p = policy(arns);
+    EXPECT_EQ(p.statements[0].resource.size(), 3U);
+    EXPECT_TRUE(p.statements[0].resource == first.statements[0].resource);
+  }
+}
+
 class IPPolicyTest : public ::testing::Test {
 protected:
   intrusive_ptr<CephContext> cct;
