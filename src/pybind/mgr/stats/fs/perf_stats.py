@@ -11,7 +11,7 @@ from typing import List, Dict, Set
 from mgr_module import CommandResult
 
 from datetime import datetime, timedelta
-from threading import Lock, Condition, Thread, Timer
+from threading import Lock, Condition, Thread, Timer, current_thread
 from ipaddress import ip_address
 
 PERF_STATS_VERSION = 2
@@ -150,7 +150,8 @@ class FSPerfStats(object):
     def __init__(self, module):
         self.module = module
         self.log = module.log
-        self.prev_rank0_gid = None
+        # rank 0 MDS gid of each file system, keyed by fscid
+        self.rank0_gids = {}  # type: Dict[int, int]
         self.mx_last_updated = 0.0
         # report processor thread
         self.report_processor = Thread(target=self.run)
@@ -214,30 +215,54 @@ class FSPerfStats(object):
             gid_state = FSPerfStats.get_rank0_mds_gid_state(self.module.get('fs_map'))
             if not gid_state:
                 return
-            for value in gid_state:
-                rank0_gid, state = value
-                if (rank0_gid and rank0_gid != self.prev_rank0_gid and state == 'up:active'):
-                    #the new rank0 MDS is up:active
-                    ua_last_updated = time.monotonic()
-                    if (self.rqtimer and self.rqtimer.is_alive()):
-                        self.rqtimer.cancel()
-                    self.rqtimer = Timer(REREGISTER_TIMER_INTERVAL,
-                                         self.re_register_queries,
-                                         args=(rank0_gid, ua_last_updated,))
-                    self.rqtimer.start()
+            new_rank0 = False
+            for fscid, rank0_gid, state in gid_state:
+                if state != 'up:active' or rank0_gid == self.rank0_gids.get(fscid):
+                    continue
+                self.rank0_gids[fscid] = rank0_gid
+                new_rank0 = True
+            # forget file systems that are gone (or have no rank 0) so that
+            # the map does not grow and a recreated one is seen as new.
+            current = set(fscid for fscid, _, _ in gid_state)
+            for fscid in list(self.rank0_gids.keys()):
+                if fscid not in current:
+                    del self.rank0_gids[fscid]
+            # without a user query there is nothing to re-register, and
+            # mx_last_updated would never advance to let the timer finish.
+            if not new_rank0 or not self.user_queries:
+                return
+            #the new rank0 MDS is up:active
+            ua_last_updated = time.monotonic()
+            if (self.rqtimer and self.rqtimer.is_alive()):
+                self.rqtimer.cancel()
+            self.rqtimer = Timer(REREGISTER_TIMER_INTERVAL,
+                                 self.re_register_queries,
+                                 args=(ua_last_updated,))
+            self.rqtimer.start()
 
-    def re_register_queries(self, rank0_gid, ua_last_updated):
+    def re_register_queries(self, ua_last_updated):
         #reregister queries if the metrics are the latest. Otherwise reschedule the timer and
         #wait for the empty metrics
         with self.lock:
+            # cancel() does nothing once the timer has fired, so a callback
+            # that was waiting for the lock while notify_fsmap() replaced
+            # self.rqtimer must not reschedule itself: nothing could cancel
+            # that chain afterwards.
+            if current_thread() is not self.rqtimer:
+                return
+            if not self.user_queries:
+                # the queries expired; registering a new one sends it to the
+                # current MDSs anyway.
+                self.rqtimer = None
+                return
             if self.mx_last_updated >= ua_last_updated:
                 self.log.debug("reregistering queries...")
                 self.module.reregister_mds_perf_queries()
-                self.prev_rank0_gid = rank0_gid
+                self.rqtimer = None
             else:
                 #reschedule the timer
                 self.rqtimer = Timer(REREGISTER_TIMER_INTERVAL,
-                                     self.re_register_queries, args=(rank0_gid, ua_last_updated,))
+                                     self.re_register_queries, args=(ua_last_updated,))
                 self.rqtimer.start()
 
     @staticmethod
@@ -248,7 +273,7 @@ class FSPerfStats(object):
             if mds_map is not None:
                 for mds_id, mds_status in mds_map['info'].items():
                     if mds_status['rank'] == 0:
-                        gid_state.append([mds_status['gid'], mds_status['state']])
+                        gid_state.append([fs['id'], mds_status['gid'], mds_status['state']])
         if gid_state:
             return gid_state
         logger.warn("No rank0 mds in the fsmap")
