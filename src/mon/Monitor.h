@@ -781,9 +781,11 @@ public:
 
   static void _generate_command_map(cmdmap_t& cmdmap,
                                     std::map<std::string,std::string> &param_str_map);
+  /// see mon_command_for_prefix()
   static const MonCommand *_get_moncommand(
     const std::string &cmd_prefix,
-    const std::vector<MonCommand>& cmds);
+    const std::vector<MonCommand>& cmds,
+    const MonCommand *mgr_cmd = nullptr);
   bool _allowed_command(MonSession *s, const std::string& module,
 			const std::string& prefix,
                         const cmdmap_t& cmdmap,

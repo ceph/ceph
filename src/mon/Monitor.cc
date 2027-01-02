@@ -92,6 +92,7 @@
 #include "LogMonitor.h"
 #include "AuthMonitor.h"
 #include "MgrMonitor.h"
+#include "MgrProxyCaps.h"
 #include "MgrStatMonitor.h"
 #include "ConfigMonitor.h"
 #include "KVMonitor.h"
@@ -3455,14 +3456,10 @@ void Monitor::_generate_command_map(cmdmap_t& cmdmap,
 
 const MonCommand *Monitor::_get_moncommand(
   const string &cmd_prefix,
-  const vector<MonCommand>& cmds)
+  const vector<MonCommand>& cmds,
+  const MonCommand *mgr_cmd)
 {
-  for (auto& c : cmds) {
-    if (c.cmdstring.compare(0, cmd_prefix.size(), cmd_prefix) == 0) {
-      return &c;
-    }
-  }
-  return nullptr;
+  return mon_command_for_prefix(cmd_prefix, cmds, mgr_cmd);
 }
 
 bool Monitor::_allowed_command(MonSession *s, const string &module,
@@ -3670,23 +3667,18 @@ void Monitor::handle_command(MonOpRequestRef op)
   const auto& mgr_cmds = mgrmon()->get_command_descs();
   const MonCommand *mgr_cmd = nullptr;
   if (!mgr_cmds.empty()) {
-    mgr_cmd = _get_moncommand(prefix, mgr_cmds);
+    mgr_cmd = mgr_command_for_prefix(prefix, mgr_cmds);
   }
-  leader_cmd = _get_moncommand(prefix, leader_mon_commands);
+  leader_cmd = _get_moncommand(prefix, leader_mon_commands, mgr_cmd);
   if (!leader_cmd) {
-    leader_cmd = mgr_cmd;
-    if (!leader_cmd) {
-      reply_command(op, -EINVAL, "command not known", 0);
-      return;
-    }
+    reply_command(op, -EINVAL, "command not known", 0);
+    return;
   }
   // validate command is in our map & matches, or forward if it is allowed
   const MonCommand *mon_cmd = _get_moncommand(
     prefix,
-    get_local_commands(quorum_mon_features));
-  if (!mon_cmd) {
-    mon_cmd = mgr_cmd;
-  }
+    get_local_commands(quorum_mon_features),
+    mgr_cmd);
   if (!is_leader()) {
     if (!mon_cmd) {
       if (leader_cmd->is_noforward()) {
@@ -3749,15 +3741,28 @@ void Monitor::handle_command(MonOpRequestRef op)
     return;
   }
 
-  if (!_allowed_command(session, service, prefix, cmdmap,
-                        param_str_map, mon_cmd)) {
+  bool allowed = _allowed_command(session, service, prefix, cmdmap,
+                                  param_str_map, mon_cmd);
+  string denied = "access denied";
+  // the manager runs a command forwarded to it on this monitor's session,
+  // so the client's manager cap is checked here
+  if (allowed && mon_cmd->is_mgr() && service == "mgr" &&
+      !mgr_proxy_capable(g_ceph_context, *this, session->entity_name,
+                         session->caps, *mon_cmd, prefix, param_str_map,
+                         session->get_peer_socket_addr())) {
+    allowed = false;
+    denied = "access denied: does your client key have mgr caps? See "
+             "http://docs.ceph.com/en/latest/mgr/administrator/"
+             "#client-authentication";
+  }
+  if (!allowed) {
     dout(1) << __func__ << " access denied" << dendl;
     if (prefix != "config set" && prefix != "config-key set")
       (cmd_is_rw ? audit_clog->info() : audit_clog->debug())
         << "from='" << session->name << " " << session->addrs << "' "
         << "entity='" << session->entity_name << "' "
         << "cmd=" << m->cmd << ":  access denied";
-    reply_command(op, -EACCES, "access denied", 0);
+    reply_command(op, -EACCES, denied, 0);
     return;
   }
 
