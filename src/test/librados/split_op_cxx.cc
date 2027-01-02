@@ -6,6 +6,7 @@
 #include "test/librados/testcase_cxx.h"
 #include "crimson_utils.h"
 #include "cls/fifo/cls_fifo_ops.h"
+#include "cls/rbd/cls_rbd_ops.h"
 #include "cls/version/cls_version_ops.h"
 #include "erasure-code/consistency/RadosCommands.h"
 #include "common/ceph_json.h"
@@ -85,7 +86,42 @@ protected:
   }
 };
 
-typedef RadosTestECPP LibRadosSplitOpECPP;
+class LibRadosSplitOpECPP : public RadosTestECPP {
+protected:
+  void exec_reading_object_with_read(uint64_t read_offset, int split_ios) {
+    const uint64_t stripe_unit = get_ec_stripe_unit();
+
+    const std::string id = make_pattern_bl(4 * ec_k * stripe_unit).to_str();
+    bufferlist obj_bl;
+    encode(id, obj_bl);
+    ObjectWriteOperation write1;
+    write1.write(0, obj_bl);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write1));
+    ensure_log_committed("foo", 0, obj_bl.length());
+
+    ObjectReadOperation read;
+    bufferlist exec_inbl, exec_outbl, read_bl;
+    int exec_rval = -1;
+    int read_rval = -1;
+    read.exec(::cls::rbd::method::get_id, exec_inbl, &exec_outbl, &exec_rval);
+    read.read(read_offset, stripe_unit, &read_bl, &read_rval);
+    bufferlist result_bl;
+    ASSERT_TRUE(AssertOperateWithSplitOp(0, split_ios, "foo", &read,
+                                         &result_bl, balanced_read_flags));
+
+    ASSERT_EQ(0, exec_rval);
+    std::string read_id;
+    auto iter = exec_outbl.cbegin();
+    decode(read_id, iter);
+    ASSERT_TRUE(id == read_id) << "get_id returned " << read_id.size()
+                               << " bytes, expected " << id.size();
+
+    ASSERT_EQ(0, read_rval);
+    bufferlist expected_bl;
+    expected_bl.substr_of(obj_bl, read_offset, stripe_unit);
+    ASSERT_TRUE(expected_bl.contents_equal(read_bl));
+  }
+};
 
 TEST_P(LibRadosSplitOpPP, BigRead) {
   SKIP_IF_CRIMSON();
@@ -455,6 +491,23 @@ TEST_P(LibRadosSplitOpECPP, ReadSecondShardWithVersion) {
   ObjectReadOperation read;
   read.read(get_ec_stripe_unit(), get_ec_stripe_unit(), NULL, NULL);
   ASSERT_TRUE(AssertOperateWithSplitOp(0, 2, "foo", &read, &bl, balanced_read_flags));
+}
+
+TEST_P(LibRadosSplitOpECPP, ExecReadingObjectWithReadOfFirstShard) {
+  SKIP_IF_CRIMSON();
+  if (!fast_ec) {
+    GTEST_SKIP() << "object classes cannot read legacy EC objects";
+  }
+  ASSERT_NO_FATAL_FAILURE(exec_reading_object_with_read(0, 1));
+}
+
+TEST_P(LibRadosSplitOpECPP, ExecReadingObjectWithReadOfSecondShard) {
+  SKIP_IF_CRIMSON();
+  if (!fast_ec) {
+    GTEST_SKIP() << "object classes cannot read legacy EC objects";
+  }
+  ASSERT_NO_FATAL_FAILURE(
+    exec_reading_object_with_read(get_ec_stripe_unit(), 2));
 }
 
 TEST_P(LibRadosSplitOpECPP, XattrReads) {

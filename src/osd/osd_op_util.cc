@@ -78,6 +78,10 @@ void OpInfo::set_rmw_flags(int flags) {
   rmw_flags |= flags;
 }
 
+void OpInfo::clear_rmw_flags(int flags) {
+  rmw_flags &= ~flags;
+}
+
 void OpInfo::set_read() { set_rmw_flags(CEPH_OSD_RMW_FLAG_READ); }
 void OpInfo::set_write() { set_rmw_flags(CEPH_OSD_RMW_FLAG_WRITE); }
 void OpInfo::set_class_read(const bool is_erasure) {
@@ -97,6 +101,7 @@ void OpInfo::set_force_rwordered() { set_rmw_flags(CEPH_OSD_RMW_FLAG_RWORDERED);
 void OpInfo::set_returnvec() { set_rmw_flags(CEPH_OSD_RMW_FLAG_RETURNVEC); }
 void OpInfo::set_read_data() { set_rmw_flags(CEPH_OSD_RMW_FLAG_READ_DATA); }
 void OpInfo::set_ec_direct_read() { set_rmw_flags(CEPH_OSD_RMW_FLAG_EC_DIRECT_READ); }
+void OpInfo::clear_ec_direct_read() { clear_rmw_flags(CEPH_OSD_RMW_FLAG_EC_DIRECT_READ); }
 void OpInfo::set_ec_sync_read() { set_rmw_flags(CEPH_OSD_RMW_FLAG_EC_SYNC_READ); }
 void OpInfo::set_primary_only() { set_rmw_flags(CEPH_OSD_RMW_FLAG_PRIMARY_ONLY); }
 bool OpInfo::is_primary_only() const { return check_rmw(CEPH_OSD_RMW_FLAG_PRIMARY_ONLY); }
