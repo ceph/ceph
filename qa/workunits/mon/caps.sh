@@ -32,6 +32,26 @@ expect()
   return 0
 }
 
+# A monitor that a new quorum left behind keeps authenticating from its old
+# auth database until its lease times out, so a deleted entity can still be
+# accepted for a few seconds.
+expect_deleted()
+{
+  cmd=$1
+
+  echo $cmd
+  for i in $(seq 1 30); do
+    eval $cmd >&/dev/null
+    ret=$?
+    [[ $ret -eq 13 ]] && return 0
+    sleep 1
+  done
+
+  echo "Error: Expected return 13, got $ret"
+  [[ $exit_on_error -eq 1 ]] && exit 1
+  return 1
+}
+
 expect "ceph auth get-or-create client.bazar > $tmp.bazar.keyring" 0
 expect "ceph -k $tmp.bazar.keyring --user bazar quorum_status" 13
 ceph auth del client.bazar
@@ -55,7 +75,7 @@ expect "ceph -k $tmp.foo.keyring --user foo pg dump" $ETIMEDOUT
 export CEPH_ARGS=''
 
 ceph auth del client.foo
-expect "ceph -k $tmp.foo.keyring --user foo quorum_status" 13
+expect_deleted "ceph -k $tmp.foo.keyring --user foo quorum_status"
 
 c="'allow command service with prefix=list, allow command quorum_status'"
 expect "ceph auth get-or-create client.bar mon $c > $tmp.bar.keyring" 0
@@ -71,7 +91,7 @@ expect "ceph -k $tmp.bar.keyring --user bar pg dump" $ETIMEDOUT
 export CEPH_ARGS=''
 
 ceph auth del client.bar
-expect "ceph -k $tmp.bar.keyring --user bar quorum_status" 13
+expect_deleted "ceph -k $tmp.bar.keyring --user bar quorum_status"
 
 rm $tmp.bazar.keyring $tmp.foo.keyring $tmp.bar.keyring
 
