@@ -13,9 +13,16 @@ on:
       - synchronize
       - reopened
       - labeled
-# No "paths" filter: "Check release notes" is a required check. A filter
-# skips the whole workflow, then GitHub reports no status and waits for the
-# check forever. The first step finds out if a release note file changed.
+# Serialize runs per pull request so an older run does not overwrite the
+# commit status of a newer run. Do not cancel an active run when an
+# unrelated label triggers this workflow.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+# No "paths" filter: "Check release notes" is a required commit status. A
+# filter skips the whole workflow, then GitHub reports no status and waits
+# for the check forever. The check job finds out if a release note file
+# changed.
 permissions:
   contents: read
   pull-requests: read
@@ -25,18 +32,54 @@ defaults:
   run:
     shell: bash
 jobs:
+  # Set the required "Check release notes" commit status to pending while
+  # the check runs. Unrelated label events skip all jobs and leave the
+  # commit status unchanged. This job checks out nothing and runs no file
+  # of the pull request.
+  set-pending-status:
+    name: "Mark release notes check pending"
+    runs-on: ubuntu-latest
+    if: >-
+      github.repository == 'ceph/ceph' &&
+      (github.event.action != 'labeled' ||
+       github.event.label.name == 'retest-release-notes')
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Set pending commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if ! [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::GitHub gave a commit ID that is not valid: $HEAD_SHA"
+            exit 1
+          fi
+          gh api --method POST "repos/$REPO/statuses/$HEAD_SHA" \
+            -f state=pending \
+            -f context="Check release notes" \
+            -f description="Checking release notes..." \
+            -f target_url="$RUN_URL" > /dev/null
+
   check-release-notes:
     # SECURITY: this job never runs a file of the pull request. It runs the
     # script and the requirements.txt of the base branch. The note files of
     # the pull request are only data for that script. Do not add a step that
     # runs a file of the "pr" checkout, and do not give a secret to a step.
-    name: "Check release notes"
+    # Do not name this job "Check release notes": that name is the required
+    # commit status context updated by the status jobs.
+    name: "Run release notes check"
     runs-on: ubuntu-latest
     if: >-
       github.repository == 'ceph/ceph' &&
       (github.event.action != 'labeled' ||
        github.event.label.name == 'retest-release-notes')
     timeout-minutes: 10
+    outputs:
+      check: ${{ steps.changes.outputs.check }}
     steps:
       # These are the paths of the former "paths" filter. A rename counts
       # for its old path too. Each later step runs only if
@@ -245,27 +288,84 @@ jobs:
             --release-dir pr/ReleaseNotes/release \
             --changelog-dir pr/ReleaseNotes/changelog
 
-  # Remove the label, so that a user can add it again for the next check.
-  # This job has write permission. Thus it checks out nothing and runs no
-  # file of the pull request.
-  remove-retest-label:
-    name: "Remove the retest-release-notes label"
+  # Report the final "Check release notes" commit status after both the
+  # pending status job and the check job finish. Waiting for both prevents
+  # the pending status from overwriting the final status. Also remove the
+  # retest label so that a user can add it again. This job has write
+  # permissions, so it checks out nothing and runs no file of the pull
+  # request.
+  report-status:
+    name: "Report release notes check status"
     runs-on: ubuntu-latest
-    needs: check-release-notes
+    needs:
+      - set-pending-status
+      - check-release-notes
     if: >-
       always() &&
       github.repository == 'ceph/ceph' &&
-      github.event.action == 'labeled' &&
-      github.event.label.name == 'retest-release-notes'
+      (github.event.action != 'labeled' ||
+       github.event.label.name == 'retest-release-notes')
     timeout-minutes: 5
     permissions:
+      statuses: write
       pull-requests: write
     steps:
-      - name: Remove the label
+      - name: Set final commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CHECK_RESULT: ${{ needs.check-release-notes.result }}
+          CHECK_RAN: ${{ needs.check-release-notes.outputs.check }}
+        run: |
+          if ! [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::GitHub gave a commit ID that is not valid: $HEAD_SHA"
+            exit 1
+          fi
+          case "$CHECK_RESULT" in
+            success)
+              state=success
+              if [ "$CHECK_RAN" = no ]; then
+                description="No release note files changed."
+              else
+                description="Release notes check passed."
+              fi
+              ;;
+            failure)
+              state=failure
+              description="Release notes check failed. See the workflow run logs."
+              ;;
+            cancelled)
+              state=error
+              description="Release notes check was cancelled."
+              ;;
+            *)
+              state=error
+              description="Release notes check did not complete."
+              ;;
+          esac
+          gh api --method POST "repos/$REPO/statuses/$HEAD_SHA" \
+            -f state="$state" \
+            -f context="Check release notes" \
+            -f description="$description" \
+            -f target_url="$RUN_URL" > /dev/null
+
+      - name: Remove the retest-release-notes label
+        if: >-
+          always() &&
+          github.event.action == 'labeled' &&
+          github.event.label.name == 'retest-release-notes'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          gh api --method DELETE \
-            "repos/$REPO/issues/$PR_NUMBER/labels/retest-release-notes" > /dev/null
+          err=$(gh api --method DELETE \
+            "repos/$REPO/issues/$PR_NUMBER/labels/retest-release-notes" \
+            2>&1 >/dev/null) || {
+            if [[ "$err" != *"404"* ]]; then
+              echo "$err" >&2
+              exit 1
+            fi
+          }

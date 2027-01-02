@@ -495,13 +495,17 @@ the release branches. A release branch does not need its own copy of the
 workflow. A pull request to an older branch that is not in the list gets
 no check.
 
-``Check release notes`` is a required status check, so the workflow must
-report a status for each pull request. Thus the workflow has no ``paths``
-filter. Its first step lists the files that the pull request changes. If
-none of them is in ``ReleaseNotes/``, ``PendingReleaseNotes`` or
-``doc/_ext/ceph_release_notes.py``, the job runs no check and passes. A
-renamed file counts for its old path too. A pull request of 3000 or more
-files, more than the GitHub API lists, is always checked.
+``Check release notes`` is a required commit status check, so the workflow
+must report a status for each pull request. The workflow updates the
+``Check release notes`` commit status on the head commit of the pull
+request, separate from the workflow jobs. Adding an unrelated label skips
+the workflow jobs and leaves the ``Check release notes`` status unchanged.
+The workflow has no ``paths`` filter. Its first step lists the files that
+the pull request changes. If none of them is in ``ReleaseNotes/``,
+``PendingReleaseNotes`` or ``doc/_ext/ceph_release_notes.py``, the job runs
+no check and reports success. A renamed file counts for its old path too. A
+pull request of 3000 or more files, more than the GitHub API lists, is
+always checked.
 
 The workflow uses the script and ``ReleaseNotes/requirements.txt`` of the
 base branch. It runs the ``check`` command once on the merge of the pull
