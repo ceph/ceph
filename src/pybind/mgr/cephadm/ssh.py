@@ -284,10 +284,6 @@ class SSHManager:
 
         with self.redirect_log(host, addr):
             try:
-                ssh_options = asyncssh.SSHClientConnectionOptions(
-                    keepalive_interval=self.mgr.ssh_keepalive_interval,
-                    keepalive_count_max=self.mgr.ssh_keepalive_count_max
-                )
                 # the identity loaded by _reconfig_ssh(); the key file if
                 # it could not be loaded (the error is then reported here)
                 client_keys: Sequence[Union[str, "SSHKeyPair"]]
@@ -297,7 +293,11 @@ class SSHManager:
                     client_keys = [self.mgr.tkey.name]
                 conn = await asyncssh.connect(addr, username=self.mgr.ssh_user, client_keys=client_keys,
                                               known_hosts=None, config=[self.mgr.ssh_config_fname],
-                                              preferred_auth=['publickey'], options=ssh_options)
+                                              preferred_auth=['publickey'],
+                                              # not via SSHClientConnectionOptions: built alone,
+                                              # it loads every default key and ~/.ssh/config
+                                              keepalive_interval=self.mgr.ssh_keepalive_interval,
+                                              keepalive_count_max=self.mgr.ssh_keepalive_count_max)
             except OSError:
                 raise
             except asyncssh.Error:

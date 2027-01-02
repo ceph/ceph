@@ -242,6 +242,24 @@ class TestSSHIdentity:
         for call in mock_connect.call_args_list:
             assert call.kwargs['client_keys'] is client_keys
 
+    @mock.patch("asyncssh.connect")
+    def test_keepalive_passed_to_connect(self, mock_connect, cephadm_module):
+        # a separate SSHClientConnectionOptions would load every default key
+        if not AsyncMock:
+            return
+        mock_connect.side_effect = async_side_effect(mock.MagicMock())
+        self._set_identity(cephadm_module, asyncssh.generate_private_key('ssh-ed25519'))
+        cephadm_module.ssh_keepalive_interval = 7
+        cephadm_module.ssh_keepalive_count_max = 2
+        with mock.patch("asyncssh.SSHClientConnectionOptions") as options:
+            cephadm_module.wait_async(
+                cephadm_module.ssh._remote_connection('host1', '1::4'))
+            options.assert_not_called()
+        kwargs = mock_connect.call_args.kwargs
+        assert kwargs['keepalive_interval'] == 7
+        assert kwargs['keepalive_count_max'] == 2
+        assert 'options' not in kwargs
+
     def test_identity_with_certificate(self, cephadm_module):
         key = asyncssh.generate_private_key('ssh-ed25519')
         ca = asyncssh.generate_private_key('ssh-ed25519')
