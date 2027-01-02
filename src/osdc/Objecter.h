@@ -2512,6 +2512,8 @@ public:
     OpComp on_reg_commit;
     OpComp on_notify_finish;
     uint64_t notify_id{0};
+    /// when its timeout is over; it starts when an OSD first takes the notify
+    std::optional<ceph::coarse_mono_time> notify_deadline;
 
     fu2::unique_function<void(boost::system::error_code,
 			      uint64_t notify_id,
@@ -2790,6 +2792,7 @@ public:
 		      ceph::shunique_lock<ceph::shared_mutex>& sul);
   void _send_linger(LingerOp *info,
 		    ceph::shunique_lock<ceph::shared_mutex>& sul);
+  void _set_remaining_notify_timeout(LingerOp *info, osdc_opvec& ops);
   void _linger_commit(LingerOp *info, boost::system::error_code ec,
 		      ceph::buffer::list& outbl);
   void _linger_reconnect(LingerOp *info, boost::system::error_code ec);

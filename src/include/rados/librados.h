@@ -2659,6 +2659,12 @@ CEPH_RADOS_API int rados_notify(rados_ioctx_t io, const char *o, uint64_t ver,
  * will be set even when rados_notify() returns an error code (like
  * -ETIMEDOUT).
  *
+ * Note: The timeout is not an upper limit for this call.  It starts
+ * when an OSD takes the notify.  When the placement group of the object
+ * peers again, the notify is sent to the watchers again, and they have
+ * what is left of the timeout to answer, but at least 10 seconds, or
+ * all of the timeout if that is shorter.
+ *
  * @param io the pool the object is in
  * @param completion what to do when operation has been attempted
  * @param o the name of the object
