@@ -525,6 +525,41 @@ done
         self._setup_tree(random=1.0)
         self._wait_random_subtrees(100, status=self.status, rank="all")
 
+    def test_ephemeral_random_recreate(self):
+        """
+        That a new directory is still randomly pinned after its export to a
+        rank that already had a replica of its dentry.
+        """
+
+        count = 50
+
+        def get_exported():
+            return [self.fs.rank_asok(['perf', 'dump', 'mds', 'exported'],
+                                      rank=r)['mds']['exported']
+                    for r in range(3)]
+
+        # The ranks that import the directories get replicas of their dentries.
+        # They trim them soon after a directory is removed, so create it again
+        # right away.
+        self._setup_tree(random=1.0, count=count)
+        self._wait_random_subtrees(count, status=self.status, rank="all")
+        self.mount_a.run_shell_payload(f"""
+set -e
+for ((i = 0; i < {count}; i++)); do
+    rm tree/$i/file
+    rmdir tree/$i
+    mkdir tree/$i
+    echo file > tree/$i/file
+done
+""")
+        self._wait_random_subtrees(count, status=self.status, rank="all")
+
+        # The pins are checked every 5 seconds.
+        time.sleep(15)
+        before = get_exported()
+        time.sleep(20)
+        self.assertEqual(get_exported(), before)
+
     def test_ephemeral_random_max(self):
         """
         That the config mds_export_ephemeral_random_max is not exceeded.
