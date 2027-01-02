@@ -1113,6 +1113,15 @@ class OSDThrasher(Thrasher):
                 self.log("chose to kill {n} OSDs".format(n=most_killable))
                 acting_set = self.get_rand_pg_acting_set(pool_id)
                 assert most_killable < len(acting_set)
+                if (len(set(acting_set)) < len(acting_set) or
+                        any(osd not in self.live_osds for osd in acting_set)):
+                    # an osd holding two shards (transient in EC), or a hole
+                    # (CRUSH_ITEM_NONE): killing it twice fails, and killing
+                    # m osds could take more than m shards
+                    self.log("acting set {a} has a repeated or dead osd, "
+                             "choosing again".format(a=acting_set))
+                    time.sleep(5)
+                    continue
                 # kill the selected osds first, then mark them out. This makes
                 # the error inject a single 'atomic' failure. It simulates what
                 # happens if multiple OSDs fail over a couple of minutes and
