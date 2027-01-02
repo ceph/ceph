@@ -28,6 +28,10 @@
     display: flex;
   }
 
+  &-tab-toggle {
+    display: inline-block;
+  }
+
   &-tab-selected {
     border-block-end: 2px solid var(--cds-border-interactive) !important;
 

@@ -171,26 +171,29 @@
         class="overview-health-card-tab"
         [class.overview-health-card-tab-selected]="activeSection === 'system'"
       >
-        <div class="cds-mb-1"><cd-icon [type]="vm?.overallSystemSev"></cd-icon></div>
-        <cds-tooltip-definition
-          [highContrast]="true"
-          [openOnHover]="true"
-          [dropShadow]="true"
-          class="cds-ml-2"
-          [caret]="true"
-          (click)="toggleSection('system')"
-          data-test-id="systems-tab"
-          description=""
-          i18n-description
-        >
-          <span
-            class="cds-mr-1"
-            [class.cds--type-heading-compact-01]="activeSection === 'system'"
-            i18n
+        <div class="cds-mb-1">
+          <cd-icon
+            [type]="vm?.overallSystemSev"
+            [ariaLabel]="severityLabels[vm?.overallSystemSev]"
+          ></cd-icon>
+        </div>
+        <span class="cds-ml-2 overview-health-card-tab-toggle">
+          <button
+            type="button"
+            class="cds--definition-term"
+            [attr.aria-expanded]="activeSection === 'system'"
+            (click)="toggleSection('system')"
+            data-test-id="systems-tab"
           >
-            Systems
-          </span>
-        </cds-tooltip-definition>
+            <span
+              class="cds-mr-1"
+              [class.cds--type-heading-compact-01]="activeSection === 'system'"
+              i18n
+            >
+              Systems
+            </span>
+          </button>
+        </span>
       </div>
     } @else {
       <cds-skeleton-text [lines]="1"></cds-skeleton-text>
@@ -201,25 +204,28 @@
         class="overview-health-card-tab"
         [class.overview-health-card-tab-selected]="activeSection === 'hardware'"
       >
-        <div class="cds-mb-1"><cd-icon [type]="hwData.overallSeverity"></cd-icon></div>
-        <cds-tooltip-definition
-          [highContrast]="true"
-          [openOnHover]="true"
-          [dropShadow]="true"
-          class="cds-ml-2"
-          [caret]="true"
-          (click)="toggleSection('hardware')"
-          description=""
-          i18n-description
-        >
-          <span
-            class="cds-mr-1"
-            [class.cds--type-heading-compact-01]="activeSection === 'hardware'"
-            i18n
+        <div class="cds-mb-1">
+          <cd-icon
+            [type]="hwData.overallSeverity"
+            [ariaLabel]="severityLabels[hwData.overallSeverity]"
+          ></cd-icon>
+        </div>
+        <span class="cds-ml-2 overview-health-card-tab-toggle">
+          <button
+            type="button"
+            class="cds--definition-term"
+            [attr.aria-expanded]="activeSection === 'hardware'"
+            (click)="toggleSection('hardware')"
           >
-            Hardware
-          </span>
-        </cds-tooltip-definition>
+            <span
+              class="cds-mr-1"
+              [class.cds--type-heading-compact-01]="activeSection === 'hardware'"
+              i18n
+            >
+              Hardware
+            </span>
+          </button>
+        </span>
       </div>
     }
     <!-- RESILIENCY TAB -->
@@ -228,25 +234,28 @@
         class="overview-health-card-tab"
         [class.overview-health-card-tab-selected]="activeSection === 'resiliency'"
       >
-        <div class="cds-mb-1"><cd-icon [type]="vm?.resiliencyHealth?.icon"></cd-icon></div>
-        <cds-tooltip-definition
-          [highContrast]="true"
-          [openOnHover]="true"
-          [dropShadow]="true"
-          class="cds-ml-2"
-          [caret]="true"
-          (click)="toggleSection('resiliency')"
-          description=""
-          i18n-description
-        >
-          <span
-            class="cds-mr-1"
-            [class.cds--type-heading-compact-01]="activeSection === 'resiliency'"
-            i18n
+        <div class="cds-mb-1">
+          <cd-icon
+            [type]="vm?.resiliencyHealth?.icon"
+            [ariaLabel]="severityLabels[vm?.resiliencyHealth?.icon]"
+          ></cd-icon>
+        </div>
+        <span class="cds-ml-2 overview-health-card-tab-toggle">
+          <button
+            type="button"
+            class="cds--definition-term"
+            [attr.aria-expanded]="activeSection === 'resiliency'"
+            (click)="toggleSection('resiliency')"
           >
-            Data resiliency
-          </span>
-        </cds-tooltip-definition>
+            <span
+              class="cds-mr-1"
+              [class.cds--type-heading-compact-01]="activeSection === 'resiliency'"
+              i18n
+            >
+              Data resiliency
+            </span>
+          </button>
+        </span>
       </div>
     } @else {
       <cds-skeleton-text [lines]="1"></cds-skeleton-text>
@@ -276,7 +285,10 @@
                 [class.border-subtle-right]="!isLast"
               >
                 <span class="overview-health-card-icon-and-text">
-                  <cd-icon [type]="vm?.[item.key]?.severity"></cd-icon>
+                  <cd-icon
+                    [type]="vm?.[item.key]?.severity"
+                    [ariaLabel]="severityLabels[vm?.[item.key]?.severity]"
+                  ></cd-icon>
                   <span
                     class="cds--type-body-compact-01"
                     [data-test-id]="item.label"
@@ -330,7 +342,10 @@
                       </span>
                       <span class="overview-health-card-hardware-status">
                         @for (status of row.statusCounts; track status.icon) {
-                          <cd-icon [type]="status.icon"></cd-icon>
+                          <cd-icon
+                            [type]="status.icon"
+                            [ariaLabel]="severityLabels[status.icon]"
+                          ></cd-icon>
                           <span class="cds--type-body-compact-01">
                             {{ status.count }}
                           </span>

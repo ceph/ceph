@@ -45,6 +45,15 @@ export const SeverityIconMap = {
   3: 'inProgress'
 };
 
+// Text equivalents for the status icons, for icons that are not next to a text label.
+export const SeverityLabelMap: Record<string, string> = {
+  success: $localize`Healthy`,
+  warning: $localize`Warning`,
+  warningAltFilled: $localize`Warning`,
+  error: $localize`Critical`,
+  inProgress: $localize`In progress`
+};
+
 export type HealthStatus = 'HEALTH_OK' | 'HEALTH_WARN' | 'HEALTH_ERR';
 
 export type HealthCardTabSection = 'system' | 'hardware' | 'resiliency';
