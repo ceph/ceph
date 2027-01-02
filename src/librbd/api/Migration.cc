@@ -508,8 +508,9 @@ int Migration<I>::prepare(librados::IoCtx& io_ctx,
     cls::rbd::MIGRATION_STATE_PREPARING, ""};
   src_image_ctx->image_lock.unlock_shared();
 
+  NoOpProgressContext prog_ctx;
   Migration migration(src_image_ctx, dst_image_ctx, dst_migration_spec,
-                      opts, nullptr);
+                      opts, &prog_ctx);
   r = migration.prepare();
 
   return r;
@@ -582,8 +583,9 @@ int Migration<I>::prepare_import(
     0, false, cls::rbd::MIRROR_IMAGE_MODE_JOURNAL, true,
     cls::rbd::MIGRATION_STATE_PREPARING, ""};
 
+  NoOpProgressContext prog_ctx;
   Migration migration(src_image_ctx, dst_image_ctx, dst_migration_spec,
-                      opts, nullptr);
+                      opts, &prog_ctx);
   return migration.prepare_import();
 }
 
@@ -919,6 +921,9 @@ int Migration<I>::prepare_import() {
 
   int r = create_dst_image(&m_dst_image_ctx);
   if (r < 0) {
+    // the import source is never modified, so only the destination image
+    // has to be rolled back
+    m_src_image_ctx = nullptr;
     abort();
     return r;
   }
@@ -1003,6 +1008,13 @@ int Migration<I>::abort() {
   group_info_t group_info;
   group_info.pool = -1;
 
+  if (m_dst_image_ctx == nullptr) {
+    // create_dst_image() failed after it had created the destination image
+    // and closed its image context
+    m_dst_image_ctx = I::create(m_dst_image_name, m_dst_image_id, nullptr,
+                                m_dst_io_ctx, false);
+  }
+
   r = m_dst_image_ctx->state->open(OPEN_FLAG_IGNORE_MIGRATING);
   if (r < 0) {
     ldout(m_cct, 1) << "failed to open destination image: " << cpp_strerror(r)
@@ -1012,6 +1024,7 @@ int Migration<I>::abort() {
     BOOST_SCOPE_EXIT_TPL(&m_dst_image_ctx) {
       if (m_dst_image_ctx != nullptr) {
         m_dst_image_ctx->state->close();
+        m_dst_image_ctx = nullptr; // prevent prepare from closing it again
       }
     } BOOST_SCOPE_EXIT_END;
 
@@ -1032,15 +1045,17 @@ int Migration<I>::abort() {
       return -EBUSY;
     }
 
-    // ensure destination image is now read-only
-    r = set_state(cls::rbd::MIGRATION_STATE_ABORTING, "");
-    if (r < 0) {
-      return r;
+    if (m_dst_migration_set) {
+      // ensure destination image is now read-only
+      r = set_state(cls::rbd::MIGRATION_STATE_ABORTING, "");
+      if (r < 0) {
+        return r;
+      }
     }
 
     SteppedProgressContext progress_ctx(
       m_prog_ctx, (m_src_image_ctx != nullptr ? 2 : 1));
-    if (m_src_image_ctx != nullptr) {
+    if (m_src_image_ctx != nullptr && m_dst_migration_set) {
       // copy dst HEAD -> src HEAD
       revert_data(m_dst_image_ctx, m_src_image_ctx, &progress_ctx);
       progress_ctx.next_step();
@@ -1519,6 +1534,10 @@ int Migration<I>::create_dst_image(I** image_ctx) {
     return r;
   }
 
+  // until the migration header is set on the destination image, there is no
+  // data or children to move back to the source image on abort
+  m_dst_migration_set = false;
+
   auto dst_image_ctx = *image_ctx;
   dst_image_ctx->id = m_dst_image_id;
   *image_ctx = nullptr; // prevent prepare from cleaning up the ImageCtx
@@ -1584,6 +1603,7 @@ int Migration<I>::create_dst_image(I** image_ctx) {
                  << dendl;
     return r;
   }
+  m_dst_migration_set = true;
 
   if (m_dst_migration_spec.source_spec.empty()) {
     r = update_group(m_src_image_ctx, dst_image_ctx);
