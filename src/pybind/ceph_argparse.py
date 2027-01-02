@@ -642,20 +642,35 @@ class CephChoices(CephArgtype):
 
 class CephBool(CephArgtype):
     """
-    A boolean argument, values may be case insensitive 'true', 'false', '0',
-    '1'.  In keyword form, value may be left off (implies true).
+    A boolean argument. Values are case-insensitive 'true', 'false', 'yes',
+    'no', '1', and '0'. In keyword form the value may be omitted, which
+    implies true, or given as '--name value' or '--name=value'. An explicit
+    false value ('false', 'no', '0') is false.
     """
+    true_values = ('true', 'yes', '1')
+    false_values = ('false', 'no', '0')
+
     def __init__(self, strings='', **kwargs):
         self.strings = strings.split('|')
 
     def valid(self, s, partial=False):
         lower_case = s.lower()
-        if lower_case in ['true', '1']:
+        if lower_case in self.true_values:
             self.val = True
-        elif lower_case in ['false', '0']:
+        elif lower_case in self.false_values:
             self.val = False
         else:
-            raise ArgumentValid("{0} not one of 'true', 'false'".format(s))
+            accepted = ', '.join(self.true_values + self.false_values)
+            raise ArgumentValid("{0} not one of {1}".format(s, accepted))
+
+    @classmethod
+    def looks_like_value(cls, s):
+        """True when s is an explicit boolean literal this type accepts."""
+        if s is None:
+            return False
+        lower_case = str(s).lower()
+        return (lower_case in cls.true_values or
+                lower_case in cls.false_values)
 
     def __str__(self):
         return '<bool>'
@@ -1213,7 +1228,17 @@ def validate(args: List[str],
                         kwarg_desc = arg_descs_by_name.get(kwarg_k, None)
                         if kwarg_desc:
                             if kwarg_desc.t == CephBool:
-                                kwarg_v = 'true'
+                                # A bare "--flag" means true. "--flag 0" (also
+                                # false/no/true/yes/1) must use that value
+                                # instead of leaving it for the next positional.
+                                # Only a boolean literal is consumed, so a
+                                # following real positional is left alone.
+                                if (myargs and
+                                        not str(myargs[0]).startswith('-') and
+                                        CephBool.looks_like_value(myargs[0])):
+                                    kwarg_v = myargs.pop(0)
+                                else:
+                                    kwarg_v = 'true'
                             elif len(myargs):  # Some trailing arguments exist
                                 kwarg_v = myargs.pop(0)
                             else:

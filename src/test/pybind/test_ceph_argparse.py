@@ -1401,6 +1401,112 @@ class TestValidate(unittest.TestCase):
         self.assertEqual(result.get('force'), '--force')
 
 
+class TestCephBoolExplicitValues(unittest.TestCase):
+    """
+    Boolean flags accept an optional value. A bare flag is true, but an
+    explicit false value in either "--flag value" or "--flag=value" form
+    must be honored and must not be handed to the next positional.
+    """
+
+    def setUp(self):
+        self.sig = parse_funcsig([
+            'fs', 'subvolume', 'create',
+            {'name': 'vol_name', 'type': 'CephString'},
+            {'name': 'sub_name', 'type': 'CephString'},
+            {'name': 'size', 'type': 'CephInt', 'req': False},
+            {'name': 'group_name', 'type': 'CephString', 'req': False},
+            {'name': 'namespace_isolated', 'type': 'CephBool', 'req': False},
+            {'name': 'casesensitive', 'type': 'CephBool', 'req': False},
+        ])
+
+    def _parse(self, args):
+        return validate(['fs', 'subvolume', 'create'] + args, self.sig)
+
+    def test_equals_form_honors_falsey_and_truthy(self):
+        cases = (
+            ('0', False),
+            ('false', False),
+            ('no', False),
+            ('NO', False),
+            ('1', True),
+            ('true', True),
+            ('yes', True),
+        )
+        for value, expected in cases:
+            result = self._parse(
+                ['cephfs', 'test', '--casesensitive=' + value])
+            self.assertIs(result['casesensitive'], expected, value)
+            self.assertEqual(result['sub_name'], 'test')
+            self.assertNotIn('size', result)
+
+    def test_space_form_honors_explicit_values(self):
+        cases = (
+            ('0', False),
+            ('false', False),
+            ('no', False),
+            ('1', True),
+            ('true', True),
+            ('yes', True),
+        )
+        for value, expected in cases:
+            result = self._parse(
+                ['cephfs', 'test', '--casesensitive', value])
+            self.assertIs(result['casesensitive'], expected, value)
+            self.assertEqual(result['sub_name'], 'test')
+            self.assertNotIn('size', result)
+            self.assertNotIn('group_name', result)
+
+    def test_bare_flag_defaults_true(self):
+        result = self._parse(['cephfs', 'test', '--casesensitive'])
+        self.assertIs(result['casesensitive'], True)
+        self.assertEqual(result['sub_name'], 'test')
+
+    def test_bare_flag_does_not_consume_following_positional(self):
+        result = self._parse(
+            ['cephfs', 'test', '--casesensitive', 'mygroup'])
+        self.assertIs(result['casesensitive'], True)
+        self.assertEqual(result['sub_name'], 'test')
+        self.assertEqual(result['group_name'], 'mygroup')
+
+    def test_explicit_false_is_not_used_as_positional_name(self):
+        # "ceph fs subvolume create cephfs --casesensitive 0" must not
+        # create a subvolume named "0".
+        self.assertRaises(
+            ArgumentMissing,
+            self._parse, ['cephfs', '--casesensitive', '0'])
+
+    def test_positional_before_bare_flag_is_unchanged(self):
+        result = self._parse(['cephfs', '0', '--casesensitive'])
+        self.assertEqual(result['sub_name'], '0')
+        self.assertIs(result['casesensitive'], True)
+
+    def test_numeric_positional_is_not_stolen_by_a_later_flag(self):
+        result = self._parse(
+            ['cephfs', 'test', '10', '--casesensitive', '0'])
+        self.assertEqual(result['size'], 10)
+        self.assertIs(result['casesensitive'], False)
+
+    def test_following_flag_is_not_consumed_as_a_value(self):
+        result = self._parse([
+            'cephfs', 'test', '--casesensitive', '--namespace-isolated'])
+        self.assertIs(result['casesensitive'], True)
+        self.assertIs(result['namespace_isolated'], True)
+
+    def test_each_flag_keeps_its_own_explicit_value(self):
+        result = self._parse([
+            'cephfs', 'test',
+            '--namespace-isolated', 'no',
+            '--casesensitive', '0'])
+        self.assertIs(result['namespace_isolated'], False)
+        self.assertIs(result['casesensitive'], False)
+        self.assertEqual(result['sub_name'], 'test')
+
+    def test_invalid_boolean_value_is_rejected(self):
+        self.assertRaises(
+            ArgumentValid,
+            self._parse, ['cephfs', 'test', '--casesensitive=rhubarb'])
+
+
 if __name__ == '__main__':
     unittest.main()
 
