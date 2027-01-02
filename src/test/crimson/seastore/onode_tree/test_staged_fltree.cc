@@ -203,6 +203,149 @@ TEST_F(a_basic_test_t, 2_node_sizes)
   });
 }
 
+// A level-tail internal node with no keyed slots still has its tail child.
+// lower_bound() must follow that child instead of asserting keys() != 0.
+template <typename NodeT>
+void check_empty_internal_tail_lower_bound(context_t c)
+{
+  constexpr match_stage_t stage = NodeT::STAGE;
+  auto fresh = INTR_WITH_PARAM(NodeT::allocate, c, true, 1u).unsafe_get();
+  ASSERT_TRUE(fresh.impl->is_keys_empty());
+  ASSERT_TRUE(fresh.impl->is_level_tail());
+  const laddr_t tail = laddr_t::from_raw_uint(0x5a5a);
+  fresh.mut.copy_in_absolute(
+      const_cast<laddr_packed_t*>(fresh.impl->get_tail_value()), tail);
+
+  auto expect_tail = [&](MatchHistory& history) {
+    auto result = fresh.impl->lower_bound(
+        key_hobj_t(make_ghobj(1, 2, 3, "ns", "oid", 4, 5)), history);
+    EXPECT_TRUE(result.is_end());
+    ASSERT_NE(result.p_value, nullptr);
+    EXPECT_TRUE(result.p_value->value == tail);
+    EXPECT_EQ(result.mstat, MSTAT_END);
+  };
+
+  {
+    MatchHistory history;
+    expect_tail(history);
+    if constexpr (stage == STAGE_TOP) {
+      ASSERT_TRUE(history.get<stage>().has_value());
+      EXPECT_EQ(*history.get<stage>(), MatchKindCMP::GT);
+    } else {
+      EXPECT_FALSE(history.get<stage>().has_value());
+    }
+  }
+  {
+    MatchHistory history;
+    if constexpr (stage <= STAGE_STRING) {
+      history.set<STAGE_LEFT>(MatchKindCMP::EQ);
+    }
+    if constexpr (stage == STAGE_RIGHT) {
+      history.set<STAGE_STRING>(MatchKindCMP::EQ);
+    }
+    expect_tail(history);
+    ASSERT_TRUE(history.get<stage>().has_value());
+    EXPECT_EQ(*history.get<stage>(), MatchKindCMP::GT);
+  }
+  {
+    MatchHistory history;
+    if constexpr (stage <= STAGE_STRING) {
+      history.set<STAGE_LEFT>(MatchKindCMP::EQ);
+    }
+    if constexpr (stage == STAGE_RIGHT) {
+      history.set<STAGE_STRING>(MatchKindCMP::EQ);
+    }
+    history.set<stage>(MatchKindCMP::EQ);
+    expect_tail(history);
+    EXPECT_EQ(*history.get<stage>(), MatchKindCMP::EQ);
+  }
+}
+
+TEST_F(a_basic_test_t, empty_internal_tail_lower_bound)
+{
+  run_async([] {
+    auto nm = NodeExtentManager::create_dummy(IS_DUMMY_SYNC);
+    auto t = make_test_transaction();
+    ValueBuilderImpl<UnboundedValue> vb;
+    context_t c{*nm, vb, *t};
+    check_empty_internal_tail_lower_bound<InternalNode0>(c);
+    if (::testing::Test::HasFatalFailure()) {
+      return;
+    }
+    check_empty_internal_tail_lower_bound<InternalNode1>(c);
+    if (::testing::Test::HasFatalFailure()) {
+      return;
+    }
+    check_empty_internal_tail_lower_bound<InternalNode2>(c);
+    if (::testing::Test::HasFatalFailure()) {
+      return;
+    }
+    check_empty_internal_tail_lower_bound<InternalNode3>(c);
+  });
+}
+
+// list_onodes() walks with get_next(), which enters the next subtree through
+// lookup_smallest(). A keyless level-tail internal node has no begin() slot,
+// so that walk must follow the tail child instead of asserting.
+TEST_F(a_basic_test_t, empty_internal_tail_lookup_smallest)
+{
+  run_async([] {
+    auto nm = NodeExtentManager::create_dummy(IS_DUMMY_SYNC);
+    auto t = make_test_transaction();
+    ValueBuilderImpl<UnboundedValue> vb;
+    context_t c{*nm, vb, *t};
+    laddr_hint_t hint;
+    hint.addr = L_ADDR_MIN;
+    hint.condition = laddr_conflict_condition_t::all_at_object_content;
+    hint.policy = laddr_conflict_policy_t::linear_search;
+
+    auto leaf = with_trans_intr(*t, [&](auto& tr) {
+      context_t c_tr{*nm, vb, tr};
+      return LeafNode0::allocate(c_tr, hint, true, 0);
+    }).unsafe_get();
+    auto ghobj = make_ghobj(1, 2, 3, "ns", "oid", 4, 5);
+    key_hobj_t key(ghobj);
+    value_config_t vconf;
+    vconf.magic = UnboundedValue::TREE_CONF.value_magic;
+    vconf.payload_size = 8;
+    leaf.impl->prepare_mutate(c);
+    search_position_t insert_pos = search_position_t::end();
+    MatchHistory history;
+    auto leaf_lb = leaf.impl->lower_bound(key, history);
+    auto [insert_stage, insert_size] = leaf.impl->evaluate_insert(
+        key, vconf, history, leaf_lb.mstat, insert_pos);
+    leaf.impl->insert(key, vconf, insert_pos, insert_stage, insert_size);
+
+    auto internal = with_trans_intr(*t, [&](auto& tr) {
+      context_t c_tr{*nm, vb, tr};
+      return InternalNodeImpl::allocate(
+          c_tr, hint, field_type_t::N0, true, 1);
+    }).unsafe_get();
+    ASSERT_TRUE(internal.impl->is_keys_empty());
+    ASSERT_TRUE(internal.impl->is_level_tail());
+    internal.mut.copy_in_absolute(
+        const_cast<laddr_packed_t*>(internal.impl->get_tail_value()),
+        leaf.impl->laddr());
+    auto* raw = internal.impl.get();
+    Ref<Node> node(new InternalNode(raw, std::move(internal.impl)));
+
+    auto cursor = with_trans_intr(*t, [&](auto& tr) {
+      context_t c_tr{*nm, vb, tr};
+      return node->lookup_smallest(c_tr);
+    }).unsafe_get();
+    ASSERT_FALSE(cursor->is_end());
+    ASSERT_TRUE(cursor->get_key_view(UnboundedValue::TREE_CONF.value_magic) == key);
+
+    auto stats = with_trans_intr(*t, [&](auto& tr) {
+      context_t c_tr{*nm, vb, tr};
+      return node->get_tree_stats(c_tr);
+    }).unsafe_get();
+    EXPECT_EQ(stats.num_kvs_leaf, 1u);
+    EXPECT_EQ(stats.num_nodes_internal, 1u);
+    cursor.reset();
+  });
+}
+
 struct b_dummy_tree_test_t : public seastar_test_suite_t {
   TransactionRef ref_t;
   std::unique_ptr<UnboundedBtree> tree;
@@ -225,6 +368,104 @@ struct b_dummy_tree_test_t : public seastar_test_suite_t {
     return seastar::now();
   }
 };
+
+// Erase into a keyless level-tail internal node, then look up and list across
+// it. The list walk enters that node from the left sibling's last leaf.
+TEST_F(b_dummy_tree_test_t, empty_internal_tail_tree_walk)
+{
+  run_async([this] {
+    constexpr value_size_t payload_size = 1800;
+    UnboundedBtree::tree_value_config_t conf{payload_size};
+    std::set<ghobject_t> keys;
+    auto insert_key = [&](const ghobject_t& key) {
+      auto [cursor, inserted] = INTR_R(tree->insert, *ref_t, key, conf).unsafe_get();
+      ASSERT_TRUE(inserted);
+      keys.insert(key);
+      cursor.invalidate();
+    };
+
+    uint32_t crush = 0;
+    while (INTR(tree->height, *ref_t).unsafe_get() < 3 || keys.size() < 240) {
+      insert_key(make_ghobj(0, 1, crush++, "ns", "oid", 0, 1000));
+      ASSERT_LT(crush, 2000u);
+      if (::testing::Test::HasFatalFailure()) {
+        return;
+      }
+    }
+
+    // Merge absorbs a keyless tail node when the left sibling has room for
+    // the tail pointer. Fill that sibling until the merge cannot fit.
+    bool filled = false;
+    std::optional<ghobject_t> fill_pivot;
+    gen_t fill_generation = 0;
+    for (int i = 0; i < 400; ++i) {
+      auto scan = INTR(tree->test_scan_keyless, *ref_t).unsafe_get();
+      ASSERT_TRUE(scan.left_sibling_present);
+      if (scan.left_sibling_free < sizeof(laddr_packed_t)) {
+        filled = true;
+        break;
+      }
+      // A key larger than the left sibling's pivot is routed to the right
+      // node. Insert just below the pivot so the key stays in the left sibling.
+      if (!fill_pivot || scan.left_sibling_largest != *fill_pivot) {
+        fill_pivot = scan.left_sibling_largest;
+        fill_generation = scan.left_sibling_largest.generation;
+      }
+      ASSERT_GT(fill_generation, 0u);
+      auto fill = scan.left_sibling_largest;
+      fill.generation = --fill_generation;
+      ASSERT_LT(fill, scan.left_sibling_largest);
+      ASSERT_LT(fill, scan.right_tail_smallest);
+      insert_key(fill);
+      if (::testing::Test::HasFatalFailure()) {
+        return;
+      }
+    }
+    ASSERT_TRUE(filled);
+
+    test_keyless_scan_t scan;
+    for (int i = 0; i < 400; ++i) {
+      scan = INTR(tree->test_scan_keyless, *ref_t).unsafe_get();
+      if (scan.found) {
+        break;
+      }
+      ASSERT_GE(INTR(tree->height, *ref_t).unsafe_get(), 3u);
+      ASSERT_FALSE(keys.empty());
+      auto last = *keys.rbegin();
+      ASSERT_EQ(INTR_R(tree->erase, *ref_t, last).unsafe_get(), 1u);
+      keys.erase(last);
+      if (::testing::Test::HasFatalFailure()) {
+        return;
+      }
+    }
+    ASSERT_TRUE(scan.found);
+    ASSERT_TRUE(scan.left_sibling_present);
+
+    auto found = INTR_R(tree->lower_bound, *ref_t, scan.right_tail_smallest).unsafe_get();
+    ASSERT_FALSE(found.is_end());
+    EXPECT_EQ(found.get_ghobj(), scan.right_tail_smallest);
+    found.invalidate();
+
+    auto cursor = INTR_R(tree->find, *ref_t, scan.left_sibling_largest).unsafe_get();
+    ASSERT_FALSE(cursor.is_end());
+    cursor = INTR(cursor.get_next, *ref_t).unsafe_get();
+    ASSERT_FALSE(cursor.is_end());
+    EXPECT_EQ(cursor.get_ghobj(), scan.right_tail_smallest);
+    cursor.invalidate();
+
+    cursor = INTR(tree->begin, *ref_t).unsafe_get();
+    size_t listed = 0;
+    while (!cursor.is_end()) {
+      ASSERT_TRUE(keys.count(cursor.get_ghobj()));
+      ++listed;
+      cursor = INTR(cursor.get_next, *ref_t).unsafe_get();
+    }
+    EXPECT_EQ(listed, keys.size());
+
+    auto stats = INTR(tree->get_stats_slow, *ref_t).unsafe_get();
+    EXPECT_EQ(stats.num_kvs_leaf, keys.size());
+  });
+}
 
 TEST_F(b_dummy_tree_test_t, 3_random_insert_erase_leaf_node)
 {

@@ -502,13 +502,40 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
       const key_hobj_t& key, MatchHistory& history,
       key_view_t* index_key=nullptr, marker_t={}) const override {
     auto& node_stage = extent.read();
-    if constexpr (NODE_TYPE == node_type_t::LEAF) {
-      if (unlikely(is_keys_empty())) {
+    if (unlikely(is_keys_empty())) {
+      if constexpr (NODE_TYPE == node_type_t::LEAF) {
         history.set<STAGE_LEFT>(MatchKindCMP::LT);
         return lookup_result_t<NODE_TYPE>::end();
+      } else {
+        // A level-tail internal node stores its rightmost child in the tail
+        // slot, which is not a key. Erasing the last keyed child leaves
+        // keys()==0 while that tail child is still present (has_single_value()).
+        // The node stays in the tree when merge cannot absorb it, including
+        // when it is the only child of a parent that itself cannot merge.
+        // Every key routes to the tail child: the same result as a search
+        // that falls off the end of a non-empty level-tail node.
+        assert(is_level_tail());
+        constexpr match_stage_t stage = STAGE;
+        bool higher_ok = true;
+        if constexpr (stage < STAGE_TOP) {
+          constexpr match_stage_t higher_stage =
+              static_cast<match_stage_t>(stage + 1);
+          const auto& higher = history.get<higher_stage>();
+          higher_ok = higher.has_value() && *higher == MatchKindCMP::EQ;
+        }
+        const auto& cur = history.get<stage>();
+        // stage::lower_bound() records GT when the search falls off this
+        // stage. MatchHistory::set() allows that only when the previous
+        // stage is EQ, and it asserts if this stage is already EQ. Leave an
+        // ancestor's EQ match in place; the tail child continues it.
+        if (higher_ok && (!cur.has_value() || *cur != MatchKindCMP::EQ)) {
+          history.set<stage>(MatchKindCMP::GT);
+        }
+        auto result = lookup_result_t<NODE_TYPE>::end();
+        result.p_value = node_stage.get_end_p_laddr();
+        return result;
       }
     }
-    assert(!is_keys_empty());
 
     typename stage_t::result_t result_raw;
     if (index_key) {
