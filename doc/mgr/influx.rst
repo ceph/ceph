@@ -96,9 +96,10 @@ To make use of the debugging option in the module:
      [mgr]
         debug_mgr = 20  
 
-- Run ``ceph mgr self-test module influx`` (requires the ``selftest`` module)
-  to print the pool and daemon statistics that the module collects,
-  without sending them.
+- Enable the ``selftest`` module, then run
+  ``ceph mgr self-test module influx`` to invoke the influx module's
+  ``self_test()`` handler and print the pool and daemon statistics it
+  collects, without sending them.
 - Run ``ceph influx send`` to make the module send its statistics at once.
   The command replies ``Sending data to Influx`` even when sending fails.
   Failures are written to the Manager log. Some also raise health checks,
