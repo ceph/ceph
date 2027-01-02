@@ -1301,3 +1301,27 @@ void ConfigMonitor::propose_global_options(const map<string,string>& values,
   mon.kvmon()->propose_pending();
   propose_pending();
 }
+
+bool ConfigMonitor::remove_section_options(const string& section,
+                                           const string& description)
+{
+  ceph_assert(is_writeable());
+  ceph_assert(mon.kvmon()->is_writeable());
+  const string prefix = section + "/";
+  bool changed = false;
+  for (const auto& entry : current) {
+    const auto& key = entry.first;
+    if (key.starts_with(prefix)) {
+      pending[key].reset();
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return false;
+  }
+  pending_description = description;
+  encode_pending_to_kvmon();
+  mon.kvmon()->propose_pending();
+  propose_pending();
+  return true;
+}
