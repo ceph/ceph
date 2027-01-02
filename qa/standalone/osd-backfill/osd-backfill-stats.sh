@@ -55,6 +55,27 @@ function above_margin() {
     return $(( $check >= $target && $check <= $target + $margin ? 0 : 1 ))
 }
 
+# Backfill runs on the acting primary of the pg_temp that the PG's primary
+# asks for once it has seen the new map and peered. The mon sends a new map
+# to one random OSD, so the PG's OSDs may only hear of it at a heartbeat,
+# seconds later: wait for the pg_temp rather than read the primary too early.
+function get_backfill_primary() {
+    local poolname=$1
+    local objectname=$2
+    local i map
+
+    for i in $(seq 1 60) ; do
+        map=$(ceph --format json osd map $poolname $objectname 2>/dev/null)
+        if echo "$map" | jq -e '.up != .acting' > /dev/null ; then
+            echo "$map" | jq '.acting_primary'
+            return 0
+        fi
+        sleep 1
+    done
+    echo "No pg_temp for $objectname: $map" >&2
+    return 1
+}
+
 FIND_UPACT='grep "pg[[]${PG}.*backfilling.*PeeringState::update_calc_stats " $log | tail -1 | sed "s/.*[)] \([[][^ p]*\).*$/\1/"'
 FIND_FIRST='grep "pg[[]${PG}.*backfilling.*PeeringState::update_calc_stats $which " $log | grep -F " ${UPACT}${addp}" | grep -v est | head -1 | sed "s/.* \([0-9]*\)$/\1/"'
 FIND_LAST='grep "pg[[]${PG}.*backfilling.*PeeringState::update_calc_stats $which " $log | tail -1 | sed "s/.* \([0-9]*\)$/\1/"'
@@ -359,7 +380,7 @@ function TEST_backfill_out2() {
     ceph osd out osd.${primary}
     # Primary might change before backfill starts
     sleep 2
-    primary=$(get_primary $poolname obj1)
+    primary=$(get_backfill_primary $poolname obj1) || return 1
     ceph osd unset nobackfill
     ceph tell osd.$primary get_latest_osdmap
     ceph tell osd.$primary debug kick_recovery_wq 0
@@ -417,7 +438,7 @@ function TEST_backfill_sizeup4_allout() {
     ceph osd pool set $poolname size 4
     # Primary might change before backfill starts
     sleep 2
-    primary=$(get_primary $poolname obj1)
+    primary=$(get_backfill_primary $poolname obj1) || return 1
     ceph osd unset nobackfill
     ceph tell osd.$primary get_latest_osdmap
     ceph tell osd.$primary debug kick_recovery_wq 0
@@ -481,7 +502,7 @@ function TEST_backfill_remapped() {
 
     # primary may change due to invalidating the old pg_temp, which was [1,2,0],
     # but up_primary (3) chooses [0,1] for acting.
-    primary=$(get_primary $poolname obj1)
+    primary=$(get_backfill_primary $poolname obj1) || return 1
 
     ceph osd unset nobackfill
     ceph tell osd.$primary get_latest_osdmap
@@ -543,7 +564,7 @@ function TEST_backfill_ec_all_out() {
     done
     # Primary might change before backfill starts
     sleep 2
-    primary=$(get_primary $poolname obj1)
+    primary=$(get_backfill_primary $poolname obj1) || return 1
     ceph osd unset nobackfill
     ceph tell osd.$primary get_latest_osdmap
     ceph tell osd.$primary debug kick_recovery_wq 0
@@ -594,7 +615,7 @@ function TEST_backfill_ec_prim_out() {
     ceph osd out osd.$primary
     # Primary might change before backfill starts
     sleep 2
-    primary=$(get_primary $poolname obj1)
+    primary=$(get_backfill_primary $poolname obj1) || return 1
     ceph osd unset nobackfill
     ceph tell osd.$primary get_latest_osdmap
     ceph tell osd.$primary debug kick_recovery_wq 0
@@ -653,7 +674,7 @@ function TEST_backfill_ec_down_all_out() {
     done
     # Primary might change before backfill starts
     sleep 2
-    primary=$(get_primary $poolname obj1)
+    primary=$(get_backfill_primary $poolname obj1) || return 1
     ceph osd unset nobackfill
     ceph tell osd.$primary get_latest_osdmap
     ceph tell osd.$primary debug kick_recovery_wq 0
@@ -738,7 +759,7 @@ function TEST_backfill_ec_down_out() {
     ceph osd out osd.${otherosd}
     # Primary might change before backfill starts
     sleep 2
-    primary=$(get_primary $poolname obj1)
+    primary=$(get_backfill_primary $poolname obj1) || return 1
     ceph osd unset nobackfill
     ceph tell osd.$primary get_latest_osdmap
     ceph tell osd.$primary debug kick_recovery_wq 0
