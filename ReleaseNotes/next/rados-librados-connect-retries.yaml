@@ -1,0 +1,14 @@
+release-notes:
+  section:
+    mgr:
+      notes:
+        - |
+          A module's connection to the monitors is now retried up to 5 times, so a
+          monitor election is less likely to leave the module failed. To disable
+          this, set `rados_connect_retries` to `0` for `mgr`.
+    rados:
+      notes:
+        - |
+          `connect()` can now retry after a transient failure, such as during a
+          monitor election. Set `rados_connect_retries` (default `0`, no retries)
+          and `rados_connect_retry_interval` (the delay in seconds).
