@@ -82,6 +82,70 @@ TEST(TestARN, Empty)
   }
 }
 
+// a pattern as the policy parser stores it for a policy of `tenant`: an
+// empty or `*` account is replaced by the policy's tenant
+static ARN tenant_pattern(const std::string& s, const std::string& tenant)
+{
+  auto arn = ARN::parse(s, true);
+  if (!arn) {
+    ADD_FAILURE() << "cannot parse " << s;
+    return ARN(Partition::aws, Service::s3, "", "", "");
+  }
+  if (arn->account.empty() || arn->account == "*") {
+    arn->account = tenant;
+  }
+  return *arn;
+}
+
+static bool matches(const ARN& pattern, const std::string& candidate)
+{
+  auto arn = ARN::parse(candidate);
+  if (!arn) {
+    ADD_FAILURE() << "cannot parse " << candidate;
+    return false;
+  }
+  return pattern.match(*arn);
+}
+
+TEST(TestARN, MatchAccountCase)
+{
+  for (const auto& s : {"*", "arn:aws:s3:::*", "arn:aws:s3::T2:*"}) {
+    const ARN p = tenant_pattern(s, "T2");
+    EXPECT_TRUE(matches(p, "arn:aws:s3::T2:bucket"));
+    EXPECT_TRUE(matches(p, "arn:aws:s3::T2:bucket/key"));
+    EXPECT_FALSE(matches(p, "arn:aws:s3::t2:bucket"));
+    EXPECT_FALSE(matches(p, "arn:aws:s3::t2:bucket/key"));
+    EXPECT_FALSE(matches(p, "arn:aws:s3::t3:bucket/key"));
+  }
+
+  const ARN any = tenant_pattern("*", "T2");
+  EXPECT_TRUE(matches(any, "arn:aws:iam::T2:role/r"));
+  EXPECT_FALSE(matches(any, "arn:aws:iam::t2:role/r"));
+  EXPECT_TRUE(matches(any, "arn:aws:sns:zg:T2:topic"));
+  EXPECT_FALSE(matches(any, "arn:aws:sns:zg:t2:topic"));
+
+  // a tenant name that differs from an account id only in case
+  const ARN acct = tenant_pattern("*", "rgw12345678901234567");
+  EXPECT_TRUE(matches(acct, "arn:aws:iam::rgw12345678901234567:role/r"));
+  EXPECT_FALSE(matches(acct, "arn:aws:iam::RGW12345678901234567:role/r"));
+
+  // the empty tenant
+  const ARN none = tenant_pattern("arn:aws:s3:::*", "");
+  EXPECT_TRUE(matches(none, "arn:aws:s3:::bucket/key"));
+  EXPECT_FALSE(matches(none, "arn:aws:s3::T2:bucket/key"));
+}
+
+TEST(TestARN, MatchAccountWildcards)
+{
+  const ARN all = tenant_pattern("arn:aws:s3::*:*", "*");
+  EXPECT_TRUE(matches(all, "arn:aws:s3::T2:bucket"));
+  EXPECT_TRUE(matches(all, "arn:aws:s3::t2:bucket"));
+
+  const ARN one = tenant_pattern("arn:aws:s3::T?:*", "T?");
+  EXPECT_TRUE(matches(one, "arn:aws:s3::T2:bucket"));
+  EXPECT_FALSE(matches(one, "arn:aws:s3::t2:bucket"));
+}
+
 const int WILDCARD_ENTRIES = 3;
 
 const std::string wildcard_str[WILDCARD_ENTRIES] = {"arn:aws:s3:*:*:resource",

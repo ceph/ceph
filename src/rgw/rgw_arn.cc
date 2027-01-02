@@ -334,7 +334,9 @@ bool ARN::match(const ARN& candidate) const {
     return false;
   }
 
-  if (!match_wildcards(account, candidate.account, MATCH_CASE_INSENSITIVE)) {
+  // the account is a tenant name or an account id. tenant names that
+  // differ only in case belong to different tenants
+  if (!match_wildcards(account, candidate.account, 0)) {
     return false;
   }
 
