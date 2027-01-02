@@ -126,6 +126,14 @@ export class CrushNodeSelectionClass extends CdForm {
     return domains;
   }
 
+  /**
+   * Recompute devices and deviceCount from the current failure-domain and
+   * device-class controls. Use after silent form patches (emitEvent: false).
+   */
+  protected refreshCrushDevices(): void {
+    this.updateDevices();
+  }
+
   initCrushNodeSelection(
     nodes: CrushNode[],
     rootControl: AbstractControl,
@@ -242,5 +250,17 @@ export class CrushNodeSelectionClass extends CdForm {
       deviceType === ''
         ? this.allDevices.length
         : this.allDevices.filter((type) => type === deviceType).length;
+  }
+
+  /** Recalculate device lists/counts after patching crush form fields. */
+  protected syncCrushDeviceCountFromForm(): void {
+    const failureDomain = this.controls.failure.value;
+    if (failureDomain && this.failureDomains[failureDomain]) {
+      this.updateDevices(failureDomain);
+    }
+    const deviceClass = this.controls.device.value;
+    if (deviceClass) {
+      this.onDeviceChange(deviceClass);
+    }
   }
 }

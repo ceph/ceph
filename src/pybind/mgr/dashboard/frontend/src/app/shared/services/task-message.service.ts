@@ -171,6 +171,13 @@ export class TaskMessageService {
         '17': $localize`Name is already used by ${this.ecp(metadata)}.`
       })
     ),
+    'ecp/edit': this.newTaskMessage(
+      this.commonOperations.update,
+      (metadata) => this.ecp(metadata),
+      (metadata) => ({
+        '17': $localize`Name is already used by ${this.ecp(metadata)}.`
+      })
+    ),
     'ecp/delete': this.newTaskMessage(this.commonOperations.delete, (metadata) =>
       this.ecp(metadata)
     ),
