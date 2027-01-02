@@ -708,8 +708,13 @@ void RGWOp_Key_Create::execute(optional_yield y)
   RESTArgs::get_string(s, "access-key", access_key, &access_key);
   RESTArgs::get_string(s, "secret-key", secret_key, &secret_key);
   RESTArgs::get_string(s, "key-type", key_type_str, &key_type_str);
-  RESTArgs::get_bool(s, "generate-key", gen_key, &gen_key);
   RESTArgs::get_bool(s, "active", active, &active, &active_specified);
+  /* Keep the secret when only toggling active on an existing key (admin guide). */
+  bool gen_key_default = true;
+  if (!access_key.empty() && active_specified && secret_key.empty()) {
+    gen_key_default = false;
+  }
+  RESTArgs::get_bool(s, "generate-key", gen_key_default, &gen_key);
 
   op_state.set_user_id(uid);
   op_state.set_subuser(subuser);
