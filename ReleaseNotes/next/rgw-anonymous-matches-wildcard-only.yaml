@@ -1,0 +1,14 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The bucket policy principals `arn:aws:iam:::root`, `""` and
+          `arn:aws:iam:::user/anonymous` no longer match unauthenticated requests;
+          only the wildcard principal `"*"` does. A statement that allows one of
+          these principals no longer allows unauthenticated requests, and a Deny
+          statement that names one of them no longer applies to unauthenticated
+          requests: it no longer refuses, for example, an unauthenticated read of a
+          public-read object. To refuse unauthenticated requests, write a Deny
+          statement whose principal is `"*"`; it applies to authenticated requests
+          as well.
