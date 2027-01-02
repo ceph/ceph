@@ -75,12 +75,31 @@ void RGWObjectLock::decode_json(JSONObj *obj) {
 void RGWObjectLock::decode_xml(XMLObj *obj) {
   string enabled_str;
   RGWXMLDecoder::decode_xml("ObjectLockEnabled", enabled_str, obj, true);
-  if (enabled_str.compare("Enabled") != 0) {
+  const bool disabled = (enabled_str == "Disabled");
+  if (enabled_str != "Enabled" && !disabled) {
     throw RGWXMLDecoder::err("invalid ObjectLockEnabled value");
-  } else {
-    enabled = true;
   }
-  rule_exist = RGWXMLDecoder::decode_xml("Rule", rule, obj);
+  // Object lock on a bucket cannot be turned off; configuration updates only
+  // change default retention.
+  enabled = true;
+
+  XMLObj *rule_obj = obj->find_first("Rule");
+  if (!rule_obj) {
+    if (disabled) {
+      throw RGWXMLDecoder::err("invalid ObjectLockEnabled value");
+    }
+    rule_exist = false;
+    return;
+  }
+  if (!rule_obj->find_first("DefaultRetention")) {
+    rule_exist = false;
+    return;
+  }
+  if (disabled) {
+    throw RGWXMLDecoder::err("invalid ObjectLockEnabled value");
+  }
+  rule_exist = true;
+  rule.decode_xml(rule_obj);
 }
 
 void RGWObjectLock::dump_xml(Formatter *f) const {
