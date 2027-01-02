@@ -5,6 +5,8 @@ import random
 import logging
 import errno
 
+from collections import Counter
+
 from teuthology.contextutil import safe_while, MaxWhileTries
 from teuthology.exceptions import CommandFailedError
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
@@ -546,6 +548,96 @@ class TestMDSMetrics(TestMetrics):
         finally:
             # cleanup test directories
             self._cleanup_test_dirs()
+
+    def _client_counter_label_sets(self, counter_dump):
+        # one (client, rank) pair for each per-client counter set
+        key = f"mds_client_metrics-{self.fs.name}"
+        return [(c['labels']['client'], c['labels']['rank'])
+                for c in counter_dump.get(key, [])]
+
+    def _clients_with_counters_for_rank(self, counter_dump, rank):
+        return set(client for client, r in self._client_counter_label_sets(counter_dump)
+                   if r == str(rank))
+
+    def _num_clients(self, counter_dump):
+        return counter_dump['mds_client_metrics'][0]['counters']['num_clients']
+
+    def _assert_no_stale_client_counters(self, counter_dump):
+        # num_clients counts the {client, rank} pairs that rank 0 tracks, and
+        # only a tracked pair has a counter set, so any set beyond that count
+        # is stale
+        label_sets = self._client_counter_label_sets(counter_dump)
+        num_clients = self._num_clients(counter_dump)
+        log.debug(f"num_clients={num_clients}, per-client counter sets={label_sets}")
+        duplicates = [s for s, n in Counter(label_sets).items() if n > 1]
+        self.assertEqual(duplicates, [],
+                         f"duplicate per-client counter sets: {duplicates}")
+        self.assertLessEqual(len(label_sets), num_clients,
+                             f"{len(label_sets)} per-client counter sets for "
+                             f"{num_clients} tracked clients: {label_sets}")
+
+    def test_client_counters_after_rank_failover(self):
+        """
+        That a failover of a non-zero rank leaves no stale or duplicate
+        per-client counter sets in rank 0's counter dump, and that a rank
+        which stops for good leaves none of its sets behind
+        """
+        clients = {f'client.{self.mount_a.get_global_id()}',
+                   f'client.{self.mount_b.get_global_id()}'}
+
+        # grow the mds cluster and give both clients a session on rank 1
+        self.fs.grow(2)
+        self._spread_directory_on_all_ranks(self.fs.id)
+
+        try:
+            with safe_while(sleep=1, tries=60,
+                            action='wait for rank 1 client counters') as proceed:
+                while proceed():
+                    self._do_spread_io_all_clients()
+                    dump = self.fs.rank_tell(["counter", "dump"])
+                    if clients <= self._clients_with_counters_for_rank(dump, 1):
+                        break
+        except MaxWhileTries:
+            self.fail(f"not every client in {sorted(clients)} has rank 1 counters: "
+                      f"{self._client_counter_label_sets(dump)}")
+        self._assert_no_stale_client_counters(dump)
+
+        # fail rank 1 over to the standby
+        gid = self.fs.get_rank(rank=1)['gid']
+        self.fs.rank_fail(rank=1)
+        self.fs.wait_for_state('up:active', rank=1, timeout=60)
+        self.assertNotEqual(self.fs.get_rank(rank=1)['gid'], gid)
+
+        # rank 0 culled rank 1's clients before rank 1 went active again, so a
+        # set left from the old rank 1 is a surplus set even before the new
+        # rank 1 reports, and a duplicate after
+        try:
+            with safe_while(sleep=1, tries=60,
+                            action='wait for rank 1 client counters after failover') as proceed:
+                while proceed():
+                    self._do_spread_io_all_clients()
+                    dump = self.fs.rank_tell(["counter", "dump"])
+                    if clients <= self._clients_with_counters_for_rank(dump, 1):
+                        break
+        except MaxWhileTries:
+            self.fail(f"not every client in {sorted(clients)} has rank 1 counters "
+                      f"after the failover: {self._client_counter_label_sets(dump)}")
+        self._assert_no_stale_client_counters(dump)
+
+        # stop rank 1 for good; its clients' sets must go away too
+        self._cleanup_test_dirs()
+        self.fs.shrink(1)
+        try:
+            with safe_while(sleep=1, tries=30,
+                            action='wait for rank 1 client counters to go away') as proceed:
+                while proceed():
+                    dump = self.fs.rank_tell(["counter", "dump"])
+                    if not self._clients_with_counters_for_rank(dump, 1):
+                        break
+        except MaxWhileTries:
+            self.fail(f"rank 1 client counters remain after shrinking: "
+                      f"{self._client_counter_label_sets(dump)}")
+        self._assert_no_stale_client_counters(dump)
 
     def test_non_existing_mds_rank(self):
         def verify_filtered_metrics(metrics):
