@@ -2486,6 +2486,7 @@ private:
 
   // cap flushing
   ceph_tid_t last_flush_tid = 1;
+  ceph_tid_t last_sync_flush_tid = 0;  // highest flush tid a caller waits for
 
   xlist<Inode*> delayed_list;
   int num_flushing_caps = 0;
