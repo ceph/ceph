@@ -710,6 +710,132 @@ function TEST_auto_repair_bluestore_failed_norecov() {
 }
 
 #
+# Scrub repairs the damaged objects only after the whole PG was scrubbed. Until
+# then, clients are free to modify objects that were already scrubbed.
+# Verify that repairing such an object does not ask for the version seen by the
+# scrub: no shard holds that version anymore, and the object would end up as
+# 'unfound'.
+#
+# Two objects are damaged: one has a read error on the Primary, and the other
+# has it on a replica. Both are modified after the errors were detected, and
+# before the scrub ends.
+#
+# Refs: https://tracker.ceph.com/issues/51194
+#
+function modify_damaged_objs_during_scrub() {
+    local dir=$1
+    local client_op=$2 # 'overwrite' or 'delete'
+    local -A cluster_conf=(
+        ['osds_num']="3"
+        ['pgs_in_pool']="1"
+        ['pool_name']="testpool"
+        # small chunks & long sleeps: keep the scrub running long after the
+        # first objects were handled. Note: mclock ignores osd_scrub_sleep.
+        ['extras']=" --osd_scrub_auto_repair=true --osd_op_queue=wpq \
+            --osd_scrub_chunk_min=1 --osd_scrub_chunk_max=1 --osd_scrub_sleep=2"
+    )
+    standard_scrub_cluster $dir cluster_conf || return 1
+    local poolname=${cluster_conf['pool_name']}
+
+    dd if=/dev/urandom of=$dir/ORIGINAL bs=1024 count=8 || return 1
+    dd if=/dev/urandom of=$dir/MODIFIED bs=1024 count=8 || return 1
+    local i
+    for i in $(seq 1 30) ; do
+        rados --pool $poolname put obj$i $dir/ORIGINAL || return 1
+    done
+
+    # objects are listed in the order they are scrubbed. Damage the first two.
+    local -a objs=($(rados --pool $poolname ls | head -2))
+    test ${#objs[@]} = 2 || return 1
+    inject_eio rep data $poolname ${objs[0]} $dir 0 || return 1 # the Primary
+    inject_eio rep data $poolname ${objs[1]} $dir 1 || return 1 # a replica
+
+    local pgid=$(get_pg $poolname ${objs[0]})
+    local primary=$(get_primary $poolname ${objs[0]})
+    local primary_log=$dir/osd.${primary}.log
+    local last_scrub_stamp="$(get_last_scrub_stamp $pgid)"
+    # must be a "regular" (periodic) deep scrub, for auto-repair to be applied
+    ceph tell $pgid schedule-deep-scrub || return 1
+
+    # modify each of the objects once its error was detected
+    local obj
+    for obj in ${objs[@]} ; do
+        local detected="false"
+        for i in $(seq 1 150) ; do
+            if grep -q ":::${obj}:head : candidate had a read error" $primary_log ; then
+                detected="true"
+                break
+            fi
+            sleep 0.2
+        done
+        test $detected = "true" || return 1
+
+        case $client_op in
+            overwrite)
+                timeout 30 rados --pool $poolname put $obj $dir/MODIFIED || return 1
+                ;;
+            delete)
+                timeout 30 rados --pool $poolname rm $obj || return 1
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+    done
+
+    # the test is meaningless if the scrub has already ended
+    if grep -q "log_channel(cluster).* repair .* fixed" $primary_log ; then
+        echo "ERROR: the scrub ended before the objects were modified"
+        return 1
+    fi
+    # no need to wait for the rest of the sleeps
+    ceph tell osd.* config set osd_scrub_sleep 0 || return 1
+    wait_for_scrub $pgid "$last_scrub_stamp" || return 1
+
+    # wait for the recovery. Not using wait_for_clean(), as it would only fail
+    # after a long timeout if there are unfound objects.
+    local state=""
+    for i in $(seq 1 60) ; do
+        state=$(ceph pg $pgid query | jq -r '.state')
+        if [[ $state == *unfound* ]] ; then
+            echo "ERROR: unfound objects following the repair (state: $state)"
+            ceph pg $pgid list_unfound
+            grep "log_channel(cluster).*ERR" $dir/osd.*.log
+            return 1
+        fi
+        [[ $state == "active+clean" ]] && break
+        sleep 1
+    done
+    test "$state" = "active+clean" || return 1
+
+    for obj in ${objs[@]} ; do
+        if [ $client_op = "overwrite" ] ; then
+            timeout 30 rados --pool $poolname get $obj $dir/COPY || return 1
+            cmp $dir/MODIFIED $dir/COPY || return 1
+        else
+            # should not be resurrected by the repair
+            rados --pool $poolname ls | grep -qx $obj && return 1
+        fi
+    done
+
+    # all copies should now match
+    local osd
+    for osd in $(get_osds $poolname ${objs[0]}) ; do
+        set_config osd $osd bluestore_debug_inject_read_err false || return 1
+    done
+    pg_deep_scrub $pgid || return 1
+    test $(rados list-inconsistent-obj $pgid | jq '.inconsistents | length') = 0 || return 1
+}
+
+function TEST_auto_repair_obj_overwritten_during_scrub() {
+    modify_damaged_objs_during_scrub $1 overwrite || return 1
+}
+
+function TEST_auto_repair_obj_deleted_during_scrub() {
+    modify_damaged_objs_during_scrub $1 delete || return 1
+}
+
+#
 # An operator-requested repair that cannot repair anything must still
 # leave the details of the damaged objects in the scrub store. I.e. a PG
 # that is left 'inconsistent+failed_repair' must not have an empty

@@ -1463,6 +1463,11 @@ protected:
 public:
  const pg_info_t& get_pg_info(ScrubberPasskey) const final { return info; }
 
+ eversion_t get_committed_to(ScrubberPasskey) const final
+ {
+   return recovery_state.get_pg_committed_to();
+ }
+
  OSDService* get_pg_osd(ScrubberPasskey) const { return osd; }
 
  void force_object_missing(ScrubberPasskey,

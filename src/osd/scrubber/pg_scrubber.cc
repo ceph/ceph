@@ -645,6 +645,17 @@ void PgScrubber::request_rescrubbing()
   trgt.sched_info.schedule.not_before = clock_now;
 }
 
+void PgScrubber::request_after_repair_scrub()
+{
+  dout(10) << fmt::format("{}: job on entry: {}", __func__, *m_scrub_job)
+           << dendl;
+  auto& trgt = m_scrub_job->get_target(scrub_level_t::deep);
+  trgt.up_urgency_to(urgency_t::after_repair);
+  const auto clock_now = ceph_clock_now();
+  trgt.sched_info.schedule.scheduled_at = clock_now;
+  trgt.sched_info.schedule.not_before = clock_now;
+}
+
 
 /*
  * Implementation:
@@ -1148,6 +1159,14 @@ bool PgScrubber::write_blocked_by_scrub(const hobject_t& soid)
 
   get_osd_perf_counters()->inc(unlabeled_cntrs_idx.write_blocked);
   return true;
+}
+
+void PgScrubber::note_submitted_updates(
+  const std::vector<pg_log_entry_t>& entries)
+{
+  if (m_be && is_primary()) {
+    m_be->note_submitted_updates(entries);
+  }
 }
 
 bool PgScrubber::range_intersects_scrub(const hobject_t& start,
@@ -1987,19 +2006,28 @@ void PgScrubber::scrub_finish()
     m_osds->clog->error() << fmt::to_string(err_msg);
   }
 
+  // was any copy marked as missing, to be fixed by a recovery?
+  bool recovery_needed = false;
+  // damaged objects were found, but there is nothing to recover: all of them
+  // were deleted since, or cannot be safely repaired at this time
+  bool nothing_to_recover = false;
+
   // note that the PG_STATE_REPAIR might have changed above
   if (m_be->authoritative_peers_count() && m_is_repair) {
 
-    state_clear(PG_STATE_CLEAN);
     // we know we have a problem, so it's OK to set the user-visible flag
     // even if we only reached here via auto-repair
     state_set(PG_STATE_REPAIR);
     update_op_mode_text();
     m_be->update_repair_status(true);
-    m_fixed_count += m_be->scrub_process_inconsistent();
+    const auto marked_copies = m_be->scrub_process_inconsistent();
+    m_fixed_count += marked_copies;
+    recovery_needed = marked_copies > 0;
+    nothing_to_recover = !recovery_needed;
+    if (recovery_needed) {
+      state_clear(PG_STATE_CLEAN);
+    }
   }
-
-  bool has_error = (m_be->authoritative_peers_count() > 0) && m_is_repair;
 
   {
     stringstream oss;
@@ -2036,7 +2064,7 @@ void PgScrubber::scrub_finish()
       dout(20) << __func__ << " All may be fixed" << dendl;
     }
 
-    if (has_error) {
+    if (recovery_needed) {
 
       // Copies were marked missing, and a recovery will be initiated (below).
       // Arrange for a deep-scrub after the recovery, to get the updated error
@@ -2047,6 +2075,16 @@ void PgScrubber::scrub_finish()
 		      "{}: setting for deep-scrub-after-repair ({} errors. {} "
 		      "errors fixed)",
 		      __func__, m_shallow_errors + m_deep_errors, m_fixed_count)
+	       << dendl;
+
+    } else if (nothing_to_recover) {
+
+      // The error counts might be outdated. The deep scrub requested below
+      // will set the correct ones, and will mark the repair as failed if
+      // any error is still there.
+      dout(10) << fmt::format(
+		      "{}: {} damaged objects, but no copy to recover",
+		      __func__, m_be->authoritative_peers_count())
 	       << dendl;
 
     } else if (m_shallow_errors || m_deep_errors) {
@@ -2061,7 +2099,7 @@ void PgScrubber::scrub_finish()
 
   emit_scrub_result();
 
-  if (has_error) {
+  if (recovery_needed) {
     m_pg->queue_peering_event(PGPeeringEventRef(
       std::make_shared<PGPeeringEvent>(get_osdmap_epoch(),
 				       get_osdmap_epoch(),
@@ -2076,6 +2114,8 @@ void PgScrubber::scrub_finish()
   m_active_target.reset();
   if (do_auto_scrub) {
     request_rescrubbing();
+  } else if (nothing_to_recover) {
+    request_after_repair_scrub();
   }
   // determine the next scrub time
   update_scrub_job();

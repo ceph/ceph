@@ -361,7 +361,24 @@ class ScrubBackend {
   objs_fix_list_t scrub_compare_maps(bool max_reached,
 				     Scrub::SnapMapReaderI& snaps_getter);
 
+  /**
+   * mark the damaged copies as missing, to be fixed by recovery.
+   *
+   * @returns the number of copies marked. Might be 0, if all the damaged
+   * objects were deleted since they were scrubbed, or cannot be repaired now
+   * (see version_to_recover()).
+   */
   int scrub_process_inconsistent();
+
+  /**
+   * Keep track of updates to objects already found to be damaged.
+   *
+   * The repair is performed only when the scrub of the whole PG is done. Until
+   * then, clients may modify or delete objects in chunks already scrubbed. The
+   * version seen by the scrub would then no longer be held by any shard, and
+   * trying to recover it will end with an unfound object.
+   */
+  void note_submitted_updates(const std::vector<pg_log_entry_t>& entries);
 
   const omap_stat_t& this_scrub_omapstats() const { return m_omap_stats; }
 
@@ -394,6 +411,12 @@ class ScrubBackend {
 
   /// Mapping: object with errors -> the selected good peer
   std::map<hobject_t, auth_peer_t> m_auth_peer;
+
+  /**
+   * The damaged objects (i.e. - those in m_auth_peer) that were updated after
+   * being scrubbed, with their latest version. No version if deleted.
+   */
+  std::map<hobject_t, std::optional<eversion_t>> m_updated_since_scrubbed;
 
   // EC related:
   /// size of the EC digest map, calculated based on the EC configuration
@@ -506,10 +529,25 @@ class ScrubBackend {
                            bool has_snapset,
                            const pg_shard_t &shard);
 
+  /**
+   * The version of a damaged object that should be recovered: the one seen by
+   * the scrub, unless the object was updated since.
+   *
+   * @returns nullopt if the object should not be repaired:
+   * - the object was deleted; or
+   * - its latest update was not yet committed by all shards. A shard might be
+   *   asked for that version before having it; or
+   * - the version is one that the PG has not reached yet, which means that the
+   *   object-info of the selected copy cannot be trusted.
+   */
+  std::optional<eversion_t> version_to_recover(
+      const hobject_t& soid,
+      const ScrubMap::object& ok_object_smap);
+
   void repair_object(
       const hobject_t& soid,
       pg_shard_t ok_shard,
-      const ScrubMap::object& ok_object_smap,
+      eversion_t version,
       const std::set<pg_shard_t>& bad_peers);
 
   /**

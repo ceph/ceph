@@ -270,6 +270,10 @@ struct PgScrubBeListener {
                                     eversion_t version) = 0;
   virtual const pg_info_t& get_pg_info(ScrubberPasskey) const = 0;
 
+  /// all updates up to (and including) this version were committed by all
+  /// the acting set
+  virtual eversion_t get_committed_to(ScrubberPasskey) const = 0;
+
   // query the PG backend for the on-disk size of an object
   virtual uint64_t logical_to_ondisk_size(uint64_t logical_size,
                                  shard_id_t shard_id,
@@ -521,6 +525,15 @@ struct ScrubPgIF {
   /// add to scrub statistics, but only if the soid is below the scrub start
   virtual void stats_of_handled_objects(const object_stat_sum_t& delta_stats,
 					const hobject_t& soid) = 0;
+
+  /**
+   * The Primary is about to submit a transaction with these log entries.
+   *
+   * Damaged objects are only repaired when the scrub ends. The scrubber must
+   * know of any change made to such an object in the meantime.
+   */
+  virtual void note_submitted_updates(
+    const std::vector<pg_log_entry_t>& entries) = 0;
 
   /**
    * clears both internal scrub state, and some PG-visible flags:

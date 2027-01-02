@@ -374,18 +374,23 @@ int ScrubBackend::scrub_process_inconsistent()
 
   for (const auto& [hobj, auth_peer] : m_auth_peer) {
 
+    const auto version = version_to_recover(hobj, auth_peer.first);
+    if (!version) {
+      continue;
+    }
+
     auto missing_entry = m_missing.find(hobj);
 
     if (missing_entry != m_missing.end()) {
       repair_object(
-          hobj, auth_peer.second, auth_peer.first,
+          hobj, auth_peer.second, *version,
           missing_entry->second);
       fixed_cnt += missing_entry->second.size();
     }
 
     if (m_inconsistent.contains(hobj)) {
       repair_object(
-          hobj, auth_peer.second, auth_peer.first,
+          hobj, auth_peer.second, *version,
 	  m_inconsistent[hobj]);
       fixed_cnt += m_inconsistent[hobj].size();
     }
@@ -394,17 +399,54 @@ int ScrubBackend::scrub_process_inconsistent()
 }
 
 
-void ScrubBackend::repair_object(
-    const hobject_t& soid,
-    pg_shard_t ok_peer,
-    const ScrubMap::object& ok_object_smap,
-    const set<pg_shard_t>& bad_peers)
+void ScrubBackend::note_submitted_updates(
+    const std::vector<pg_log_entry_t>& entries)
 {
-  dout(10)
-      << fmt::format(
-	     "repair_object {} bad_peers osd.{{{}}}, peer used as auth: {}",
-	     soid, bad_peers, ok_peer)
-      << dendl;
+  // this function is called for each write. But there are almost never any
+  // damaged objects.
+  if (!m_repair || m_auth_peer.empty()) {
+    return;
+  }
+
+  for (const auto& e : entries) {
+    if (e.is_error() || !m_auth_peer.contains(e.soid)) {
+      continue;
+    }
+    dout(10) << fmt::format(
+		    "{}: damaged object {} was {} (version: {})", __func__,
+		    e.soid, (e.is_delete() ? "deleted" : "modified"), e.version)
+	     << dendl;
+    m_updated_since_scrubbed[e.soid] =
+	e.is_delete() ? std::nullopt : std::make_optional(e.version);
+  }
+}
+
+
+std::optional<eversion_t> ScrubBackend::version_to_recover(
+    const hobject_t& soid,
+    const ScrubMap::object& ok_object_smap)
+{
+  if (const auto upd = m_updated_since_scrubbed.find(soid);
+      upd != m_updated_since_scrubbed.end()) {
+
+    const auto& version = upd->second;
+    if (!version) {
+      dout(5) << fmt::format(
+		     "{}: {} was deleted. Nothing to repair", __func__, soid)
+	      << dendl;
+      return std::nullopt;
+    }
+    const auto committed_to = m_pg.get_committed_to(ScrubberPasskey{});
+    if (*version > committed_to) {
+      dout(5) << fmt::format(
+		     "{}: not repairing {}: update {} is not committed yet "
+		     "(committed: {})",
+		     __func__, soid, *version, committed_to)
+	      << dendl;
+      return std::nullopt;
+    }
+    return version;
+  }
 
   object_info_t oi;
   try {
@@ -421,6 +463,31 @@ void ScrubBackend::repair_object(
     ceph_abort();
   }
 
+  const auto last_update = m_pg.get_pg_info(ScrubberPasskey{}).last_update;
+  if (oi.version > last_update) {
+    clog.error() << fmt::format(
+	"{} {} soid {} : not repaired, as the version of the selected copy "
+	"({}) is newer than the PG's last update ({})",
+	m_formatted_id, m_mode_desc, soid, oi.version, last_update);
+    return std::nullopt;
+  }
+  return oi.version;
+}
+
+
+void ScrubBackend::repair_object(
+    const hobject_t& soid,
+    pg_shard_t ok_peer,
+    eversion_t version,
+    const set<pg_shard_t>& bad_peers)
+{
+  dout(10)
+      << fmt::format(
+	     "repair_object {} bad_peers osd.{{{}}}, peer used as auth: {}, "
+	     "version: {}",
+	     soid, bad_peers, ok_peer, version)
+      << dendl;
+
   if (bad_peers.contains(m_pg_whoami)) {
     // We should only be scrubbing if the PG is clean.
     ceph_assert(!m_pg.is_waiting_for_unreadable_object());
@@ -428,7 +495,7 @@ void ScrubBackend::repair_object(
              << dendl;
   }
 
-  m_pg.force_object_missing(ScrubberPasskey{}, bad_peers, soid, oi.version);
+  m_pg.force_object_missing(ScrubberPasskey{}, bad_peers, soid, version);
 }
 
 

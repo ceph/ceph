@@ -91,6 +91,10 @@ class MockPgScrubBeListener : public Scrub::PgScrubBeListener {
 
   const pg_info_t& get_pg_info(ScrubberPasskey) const override { return info; }
 
+  eversion_t get_committed_to(ScrubberPasskey) const override {
+    return info.last_update;
+  }
+
   uint64_t logical_to_ondisk_size(uint64_t logical_size, shard_id_t shard_id,
                                   bool object_is_legacy_ec) const override {
     return backend->be_get_ondisk_size(logical_size, shard_id_t(shard_id),

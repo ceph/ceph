@@ -68,6 +68,16 @@ class TestScrubBackend : public ScrubBackend {
   auto get_omap_stats() const { return m_omap_stats; }
   using ScrubBackend::get_error_counts;
 
+  /// the (only) damaged object found
+  hobject_t get_sole_damaged() const
+  {
+    ceph_assert(m_auth_peer.size() == 1);
+    return m_auth_peer.begin()->first;
+  }
+
+  /// set the version of all the objects in the scrub-map of this shard
+  void set_faked_versions(pg_shard_t shard, eversion_t version);
+
   const std::vector<pg_shard_t>& all_but_me() const { return m_acting_but_me; }
 
   /// populate the scrub-maps set for the 'chunk' being scrubbed
@@ -97,9 +107,22 @@ class TestPg : public PgScrubBeListener {
 			    const std::set<pg_shard_t>& peer,
 			    const hobject_t& oid,
 			    eversion_t version) final
-  {}
+  {
+    m_marked_missing[oid] = {peer, version};
+  }
+
+  /// the copies marked as missing by the scrubber, and the versions to recover
+  std::map<hobject_t, std::pair<std::set<pg_shard_t>, eversion_t>>
+      m_marked_missing;
 
   const pg_info_t& get_pg_info(ScrubberPasskey) const final { return m_info; }
+
+  eversion_t get_committed_to(ScrubberPasskey) const final
+  {
+    return m_committed_to;
+  }
+
+  eversion_t m_committed_to;
 
   virtual uint64_t logical_to_ondisk_size(uint64_t logical_size,
                                           shard_id_t shard_id,
@@ -689,6 +712,18 @@ void TestTScrubberBe::fake_a_scrub_set(
   }
 }
 
+void TestScrubBackend::set_faked_versions(pg_shard_t shard, eversion_t version)
+{
+  for (auto& [hobj, smap_obj] : faked_smap(shard).objects) {
+    bufferlist bl = smap_obj.attrs.at(OI_ATTR);
+    object_info_t oi{bl};
+    oi.version = version;
+    bufferlist updated;
+    oi.encode(updated, CEPH_FEATURES_ALL);
+    smap_obj.attrs.insert_or_assign(OI_ATTR, updated);
+  }
+}
+
 void TestScrubBackend::insert_faked_smap(pg_shard_t shard, const ScrubMap& smap)
 {
   ASSERT_TRUE(this_chunk.has_value());
@@ -842,6 +877,126 @@ TEST_F(TestTScrubberBe_data_2, smaps_clone_size)
   EXPECT_EQ(fix_list.size(), 0);  // snap-mapper fix should be empty
 
   EXPECT_EQ(incons.size(), 1);	// one inconsistency
+}
+
+
+/**
+ * Repairing objects that were updated by clients after being scrubbed, but
+ * before the end of the scrub (https://tracker.ceph.com/issues/51194).
+ *
+ * One object in the dataset is damaged (on osd.0).
+ */
+class TestTScrubberBeRepairUpdated : public TestTScrubberBe_data_2 {
+ public:
+  hobject_t damaged;
+  const eversion_t scrubbed_version{10, 20};
+
+  void SetUp() override
+  {
+    TestTScrubberBe_data_2::SetUp();
+    // the objects in the dataset have no version
+    for (const auto& shard : acting_shards) {
+      sbe->set_faked_versions(shard, scrubbed_version);
+    }
+    set_pg_version(scrubbed_version);
+    sbe->update_repair_status(true);
+    // the scrub itself, then the summary issued when starting the repair
+    logger.set_expected_err_count(2);
+    auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+    ASSERT_EQ(incons.size(), 1);
+    ASSERT_EQ(sbe->authoritative_peers_count(), 1);
+    damaged = sbe->get_sole_damaged();
+  }
+
+  /// the PG log head, with everything committed
+  void set_pg_version(eversion_t v)
+  {
+    info.last_update = v;
+    test_pg->m_committed_to = v;
+  }
+
+  eversion_t later(int by) const
+  {
+    return eversion_t{
+	scrubbed_version.epoch + 1, scrubbed_version.version + by};
+  }
+
+  void client_op(int op, const hobject_t& oid, eversion_t v)
+  {
+    sbe->note_submitted_updates({pg_log_entry_t{
+	op, oid, v, scrubbed_version, v.version, osd_reqid_t{}, utime_t{}, 0}});
+  }
+
+  void expect_repaired_to(eversion_t v)
+  {
+    EXPECT_EQ(sbe->scrub_process_inconsistent(), 1);
+    ASSERT_EQ(test_pg->m_marked_missing.size(), 1);
+    const auto& [oid, marked] = *test_pg->m_marked_missing.begin();
+    EXPECT_EQ(oid, damaged);
+    EXPECT_EQ(marked.first.size(), 1);
+    EXPECT_EQ(marked.first.begin()->osd, 0);
+    EXPECT_EQ(marked.second, v);
+  }
+
+  void expect_not_repaired()
+  {
+    EXPECT_EQ(sbe->scrub_process_inconsistent(), 0);
+    EXPECT_TRUE(test_pg->m_marked_missing.empty());
+  }
+};
+
+TEST_F(TestTScrubberBeRepairUpdated, not_updated)
+{
+  expect_repaired_to(scrubbed_version);
+}
+
+TEST_F(TestTScrubberBeRepairUpdated, other_object_updated)
+{
+  auto other = damaged;
+  other.oid.name += "_other";
+  client_op(pg_log_entry_t::MODIFY, other, later(1));
+  set_pg_version(later(1));
+  expect_repaired_to(scrubbed_version);
+}
+
+TEST_F(TestTScrubberBeRepairUpdated, modified)
+{
+  client_op(pg_log_entry_t::MODIFY, damaged, later(1));
+  client_op(pg_log_entry_t::MODIFY, damaged, later(2));
+  set_pg_version(later(5));
+  expect_repaired_to(later(2));
+}
+
+TEST_F(TestTScrubberBeRepairUpdated, deleted)
+{
+  client_op(pg_log_entry_t::MODIFY, damaged, later(1));
+  client_op(pg_log_entry_t::DELETE, damaged, later(2));
+  set_pg_version(later(2));
+  expect_not_repaired();
+}
+
+TEST_F(TestTScrubberBeRepairUpdated, deleted_and_recreated)
+{
+  client_op(pg_log_entry_t::DELETE, damaged, later(1));
+  client_op(pg_log_entry_t::MODIFY, damaged, later(2));
+  set_pg_version(later(2));
+  expect_repaired_to(later(2));
+}
+
+TEST_F(TestTScrubberBeRepairUpdated, update_not_committed)
+{
+  client_op(pg_log_entry_t::MODIFY, damaged, later(2));
+  set_pg_version(later(2));
+  test_pg->m_committed_to = later(1);
+  expect_not_repaired();
+}
+
+// the object-info of the selected copy has a version not reached by the PG
+TEST_F(TestTScrubberBeRepairUpdated, version_from_the_future)
+{
+  logger.set_expected_err_count(3);
+  info.last_update = eversion_t{10, 19};
+  expect_not_repaired();
 }
 
 class TestTScrubberBeECCorruptShards : public TestTScrubberBe {

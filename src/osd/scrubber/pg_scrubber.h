@@ -426,6 +426,9 @@ class PgScrubber : public ScrubPgIF,
     ceph_assert(false);
   }
 
+  void note_submitted_updates(
+    const std::vector<pg_log_entry_t>& entries) final;
+
   /**
    * finalize the parameters of the initiated scrubbing session:
    */
@@ -928,6 +931,15 @@ class PgScrubber : public ScrubPgIF,
    * initiate a deep-scrub after the current scrub ended with errors.
    */
   void request_rescrubbing();
+
+  /**
+   * initiate a deep-scrub to refresh the errors data, following a repair scrub
+   * that ended with no copy marked for recovery (e.g. as the damaged objects
+   * were deleted while we were scrubbing).
+   * Note the urgency used: 'after-repair' scrubs never repair. Thus - they do
+   * not trigger further scrubs, whatever they find.
+   */
+  void request_after_repair_scrub();
 
   /**
    * combine cluster & pool configuration options into a single struct

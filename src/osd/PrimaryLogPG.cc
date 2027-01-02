@@ -12474,6 +12474,7 @@ void PrimaryLogPG::issue_repop(RepGather *repop, OpContext *ctx)
   for (auto &&entry: ctx->log) {
     projected_log.add(entry);
   }
+  m_scrubber->note_submitted_updates(ctx->log);
 
   recovery_state.pre_submit_op(
     soid,
