@@ -66,3 +66,17 @@ options:
   - ceph-exporter
   flags:
   - runtime
+- name: exporter_enable_process_metrics
+  type: bool
+  level: advanced
+  desc: If true, collect process metrics (CPU, memory, threads) of Ceph daemons.
+  long_desc: Process metrics are read from /proc/<pid> of each daemon, where the
+    pid is taken from the daemon's pid_file. pid_file has no default, and
+    neither the shipped systemd units nor cephadm set it, so daemons deployed
+    that way have no pid file and process metrics are not available for them.
+    Set this to false to skip the pid lookup entirely.
+  default: true
+  services:
+  - ceph-exporter
+  flags:
+  - runtime
