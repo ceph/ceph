@@ -1489,6 +1489,98 @@ TEST_F(RocksDBResharding, change_reshard) {
   }
 }
 
+TEST_F(RocksDBResharding, reject_open_with_missing_cf) {
+  // 1. Interrupted reshard where a real data CF shard (Ad-0) was dropped while
+  //    Ad-1 remains: open_read_only() must return -EIO instead of opening with
+  //    a nullptr slot in cf_handles (which asserts in DBImplReadOnly::NewIterator).
+  ASSERT_EQ(0, db->create_and_open(cout, "Ad(2)"));
+  generate_data();
+  data_to_db();
+  db->close();
+
+  {
+    rocksdb::Options opt;
+    std::vector<std::string> cfs;
+    ASSERT_TRUE(rocksdb::DB::ListColumnFamilies(opt, "kv_test_temp_dir", &cfs).ok());
+    std::vector<rocksdb::ColumnFamilyDescriptor> cf_descs;
+    for (const auto& name : cfs) {
+      cf_descs.emplace_back(name, rocksdb::ColumnFamilyOptions());
+    }
+    std::vector<rocksdb::ColumnFamilyHandle*> handles;
+    rocksdb::DB* raw_db = nullptr;
+    ASSERT_TRUE(rocksdb::DB::Open(opt, "kv_test_temp_dir", cf_descs, &handles, &raw_db).ok());
+    for (size_t i = 0; i < cf_descs.size(); ++i) {
+      if (cf_descs[i].name == "Ad-0") {
+	ASSERT_TRUE(raw_db->DropColumnFamily(handles[i]).ok());
+      }
+      raw_db->DestroyColumnFamilyHandle(handles[i]);
+    }
+    delete raw_db;
+  }
+
+  // With resharding lock marker appended (simulating reshard_cleanup failure
+  // after dropping Ad-0): read-only open must return -EIO instead of leaving
+  // a nullptr handle that crashes get_iterator().
+  {
+    std::ofstream ofs("sharding/def", std::ios::app);
+    ASSERT_TRUE(ofs.good());
+    ofs << " reshardingXcommencingXlocked";
+  }
+  int r = db->open_read_only(cout);
+  if (r == 0) {
+    // Reproduces the exact DBImplReadOnly::NewIterator assertion on unpatched code.
+    auto it = db->get_iterator("Ad");
+    db->close();
+  }
+  EXPECT_EQ(-EIO, r);
+  EXPECT_EQ(-EIO, db->open(cout));
+
+  // Without resharding lock marker: both read-write and read-only open must
+  // return -EIO (previously read-write hit ceph_assert(recreate_mode)).
+  {
+    std::ofstream ofs("sharding/def", std::ios::trunc);
+    ASSERT_TRUE(ofs.good());
+    ofs << "Ad(2)";
+  }
+  EXPECT_EQ(-EIO, db->open(cout));
+  EXPECT_EQ(-EIO, db->open_read_only(cout));
+}
+
+TEST_F(RocksDBResharding, readonly_open_during_interrupted_reshard) {
+  ASSERT_EQ(0, db->create_and_open(cout, "Ad(2) Evade(2)"));
+  generate_data();
+  data_to_db();
+  db->close();
+
+  // Interrupted before any column family is dropped (only resharding lock
+  // marker is missing): read-write open is rejected, read-only open succeeds.
+  {
+    RocksDBStore::resharding_ctrl ctrl;
+    ctrl.keys_per_batch = 1;
+    ctrl.unittest_fail_after_first_batch = true;
+    ASSERT_EQ(db->reshard("Evade(2)", &ctrl), -1000);
+  }
+  EXPECT_EQ(-EIO, db->open(cout));
+  ASSERT_EQ(0, db->open_read_only(cout));
+  db->close();
+
+  // Interrupted after reshard_cleanup dropped Ad-0/Ad-1 but before sharding/def
+  // was updated: both read-write and read-only open must return -EIO, and
+  // resuming reshard() still recovers cleanly.
+  {
+    RocksDBStore::resharding_ctrl ctrl;
+    ctrl.unittest_fail_after_successful_processing = true;
+    ASSERT_EQ(db->reshard("Evade(2)", &ctrl), -1002);
+  }
+  EXPECT_EQ(-EIO, db->open(cout));
+  EXPECT_EQ(-EIO, db->open_read_only(cout));
+
+  ASSERT_EQ(0, db->reshard("Evade(2)"));
+  ASSERT_EQ(0, db->open(cout));
+  check_db();
+  db->close();
+}
+
 typedef std::mt19937 gen_type;
 
 class RocksDBSplitRange : public ::testing::Test {

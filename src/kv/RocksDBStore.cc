@@ -1206,14 +1206,14 @@ int RocksDBStore::do_open(ostream &out,
     bool recreate_mode = status.ok() && sharding_recreate_text == "1";
 
     ceph_assert(!recreate_mode || !open_readonly);
-    if (recreate_mode == false && missing_cfs.size() != 0) {
-      // We do not accept when there are missing column families, except case that we are during resharding.
-      // We can get into this case if resharding was interrupted. It gives a chance to continue.
-      // Opening DB is only allowed in read-only mode.
-      if (open_readonly == false &&
-	  std::find_if(missing_cfs.begin(), missing_cfs.end(),
-		       [](const rocksdb::ColumnFamilyDescriptor& c) { return c.name == resharding_column_lock; }
-		       ) != missing_cfs.end()) {
+    if (recreate_mode == false && !missing_cfs.empty()) {
+      // We do not accept missing column families, except when opening read-only
+      // and the only missing entry is the resharding lock marker (no data
+      // column families have been dropped yet).
+      bool only_reshard_lock_missing =
+	missing_cfs.size() == 1 &&
+	missing_cfs[0].name == resharding_column_lock;
+      if (!open_readonly || !only_reshard_lock_missing) {
 	derr << __func__ << " missing column families: " << missing_cfs_shard << dendl;
 	return -EIO;
       }
@@ -3775,7 +3775,8 @@ int RocksDBStore::reshard_cleanup(const RocksDBStore::columns_t& current_columns
     ceph_assert(!it->Valid());
 
     if (rocksdb::Status status = db->DropColumnFamily(handle.get()); !status.ok()) {
-      derr << __func__ << " Failed to drop column: "  << name << dendl;
+      derr << __func__ << " Failed to drop column: " << name
+	   << ": " << status.ToString() << dendl;
       return -EINVAL;
     }
   }
