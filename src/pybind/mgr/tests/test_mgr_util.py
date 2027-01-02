@@ -1,4 +1,5 @@
 import datetime
+from threading import Lock
 from unittest.mock import MagicMock, patch
 import mgr_util
 
@@ -18,6 +19,15 @@ import pytest
 )
 def test_pretty_timedelta(delta: datetime.timedelta, out: str):
     assert mgr_util.to_pretty_timedelta(delta) == out
+
+
+def test_lock_timeout_log_releases_on_exception():
+    lock = Lock()
+    with pytest.raises(ValueError):
+        with mgr_util.lock_timeout_log(lock):
+            assert lock.locked()
+            raise ValueError
+    assert not lock.locked()
 
 
 class TestCephFsEarmarkResolver:

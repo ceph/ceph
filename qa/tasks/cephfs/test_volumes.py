@@ -5631,6 +5631,52 @@ class TestPausePurging(TestVolumesHelper):
         self.config_set('mgr', self.CONF_OPT, False)
         self._wait_for_trash_empty()
 
+    def _test_fs_removed_while_purge_thread_waits(self, connected):
+        v = self.volname
+        if connected:
+            # purge a subvolume, which leaves the purge threads with an open
+            # connection to the file system
+            self.run_ceph_cmd(f'fs subvolume create {v} sv0')
+            self.run_ceph_cmd(f'fs subvolume rm {v} sv0')
+            self._wait_for_trash_empty()
+        for m in self.mounts:
+            m.umount_wait()
+
+        self.run_ceph_cmd(f'fs subvolume create {v} sv1')
+        self.config_set('mgr', self.CONF_OPT, True)
+        self.run_ceph_cmd(f'fs subvolume rm {v} sv1')
+
+        # The purge threads look for the trashed subvolume and wait for an
+        # MDS.
+        self.fs.fail()
+        self.config_set('mgr', self.CONF_OPT, False)
+        time.sleep(10)
+
+        self.fs.recreate()
+        self.fs.wait_for_daemons()
+
+        # The timeout is an error of the command, not a hang of the test.
+        self.run_ceph_cmd(f'fs subvolume create {v} sv2', timeout=120)
+        self.run_ceph_cmd(f'fs subvolume rm {v} sv2', timeout=120)
+
+        self.mount_a.mount_wait()
+
+    def test_fs_removed_while_purge_thread_mounts_it(self):
+        '''
+        Test that a purge thread that is mounting a file system when that file
+        system is removed doesn't hang until the mount times out (5 minutes):
+        that would block all later "ceph fs subvolume rm" commands, on any
+        volume.
+        '''
+        self._test_fs_removed_while_purge_thread_waits(connected=False)
+
+    def test_fs_removed_while_purge_thread_uses_it(self):
+        '''
+        Same as above for a purge thread that has the file system mounted,
+        which would hang forever.
+        '''
+        self._test_fs_removed_while_purge_thread_waits(connected=True)
+
     def _get_trashed_sv_path(self, sv, sv_path):
         uuid = self.mount_a.get_shell_stdout('sudo ls volumes/_deleting').\
             strip()
