@@ -26,6 +26,7 @@
 
 #include <errno.h>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <array>
 
@@ -61,6 +62,7 @@
 struct health_check_map_t;
 class Messenger;
 class MonMap;
+class MMonProbe;
 
 using namespace TOPNSPC::common;
 
@@ -651,6 +653,10 @@ private:
    */
   void handle_ping(MonOpRequestRef op);
 
+  // An offline injection assigns its own epoch. Confirm it at most once.
+  std::optional<epoch_t> injected_monmap_epoch;
+  bool undo_monmap_injection(MonMap& candidate);
+
   Context *probe_timeout_event = nullptr;  // for probing
 
   void reset_probe_timeout();
@@ -887,6 +893,8 @@ public:
    */
   void handle_probe_probe(MonOpRequestRef op);
   void handle_probe_reply(MonOpRequestRef op);
+  enum class ProbeResult { ignore, proceed, bootstrap };
+  ProbeResult update_monmap_from_probe(const MMonProbe& reply);
 
   // request routing
   struct RoutedRequest {
@@ -1049,6 +1057,7 @@ private:
 
   void update_log_clients();
   int sanitize_options();
+  void prepare_initial_monmap(const std::list<std::string>& members);
   int preinit();
   int init();
   void init_paxos();

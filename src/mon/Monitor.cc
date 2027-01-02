@@ -831,6 +831,27 @@ int Monitor::sanitize_options()
   return r;
 }
 
+void Monitor::prepare_initial_monmap(const list<string>& members)
+{
+  // Only filter mkfs and --inject-monmap seeds. A restart before joining
+  // can also load a map learned from the cluster.
+  if (const auto epoch = monmap->get_epoch()) {
+    // --inject-monmap records its locally assigned epoch in monmap:latest.
+    if (store->get("monmap", "latest") != epoch) {
+      return;
+    }
+    injected_monmap_epoch = epoch;
+  }
+
+  if (!members.empty()) {
+    dout(1) << " initial_members " << members << ", filtering seed monmap" << dendl;
+    monmap->set_initial_members(g_ceph_context, members, name,
+                                messenger->get_myaddrs(), &extra_probe_peers);
+    dout(10) << " monmap is " << *monmap << dendl;
+    dout(10) << " extra probe peers " << extra_probe_peers << dendl;
+  }
+}
+
 int Monitor::preinit()
 {
   std::unique_lock l(lock);
@@ -961,20 +982,7 @@ int Monitor::preinit()
   dout(10) << "has_ever_joined = " << (int)has_ever_joined << dendl;
 
   if (!has_ever_joined) {
-    // impose initial quorum restrictions?
-    list<string> initial_members;
-    get_str_list(g_conf()->mon_initial_members, initial_members);
-
-    if (!initial_members.empty()) {
-      dout(1) << " initial_members " << initial_members << ", filtering seed monmap" << dendl;
-
-      monmap->set_initial_members(
-	g_ceph_context, initial_members, name, messenger->get_myaddrs(),
-	&extra_probe_peers);
-
-      dout(10) << " monmap is " << *monmap << dendl;
-      dout(10) << " extra probe peers " << extra_probe_peers << dendl;
-    }
+    prepare_initial_monmap(get_str_list(g_conf()->mon_initial_members));
   } else if (!monmap->contains(name)) {
     derr << "not in monmap and have been in a quorum before; "
          << "must have been removed" << dendl;
@@ -2167,6 +2175,114 @@ void Monitor::handle_probe_probe(MonOpRequestRef op)
   return;
 }
 
+// --inject-monmap appends a local version without a Paxos commit. Undo
+// that write atomically so neither a restart nor full sync can revive it.
+bool Monitor::undo_monmap_injection(MonMap& candidate)
+{
+  const auto injected = monmap->epoch;
+  // Full sync can replace the store after preinit() saw the injection.
+  if (!candidate.epoch || candidate.fsid != monmap->fsid ||
+      store->get("monmap", "latest") != injected ||
+      store->get("monmap", "last_committed") != injected) {
+    return false;
+  }
+
+  bufferlist bl;
+  auto t = std::make_shared<MonitorDBStore::Transaction>();
+  if (const auto first = store->get("monmap", "first_committed")) {
+    // A sync can finish before we first join. Only unwind the injection
+    // over the preceding stored map, never roll back committed history.
+    if (candidate.epoch < first || candidate.epoch != injected - 1 ||
+        monmon()->get_version(candidate.epoch, bl) < 0) {
+      return false;
+    }
+    MonMap previous;
+    try {
+      previous.decode(bl);
+    } catch (const ceph::buffer::error& e) {
+      derr << "cannot decode stored monmap e" << candidate.epoch
+           << ": " << e.what() << dendl;
+      return false;
+    }
+    if (previous.fsid != candidate.fsid ||
+        !previous.equivalent_for_bootstrap(candidate)) {
+      return false;
+    }
+    candidate = std::move(previous);
+    t->put("monmap", "last_committed", candidate.epoch);
+    t->erase("mon_sync", "temp_newer_monmap");
+  } else {
+    // No committed history. Stash the quorum map as a bootstrap hint.
+    candidate.encode(bl, CEPH_FEATURES_ALL);
+    t->put("mon_sync", "temp_newer_monmap", bl);
+    t->erase("monmap", "last_committed");
+  }
+  t->erase("monmap", injected);
+  t->erase("monmap", "latest");
+  store->apply_transaction(t);
+  monmon()->refresh(nullptr);
+  return true;
+}
+
+Monitor::ProbeResult Monitor::update_monmap_from_probe(const MMonProbe& reply)
+{
+  if (!reply.has_ever_joined) {
+    return ProbeResult::proceed;
+  }
+
+  MonMap candidate;
+  try {
+    candidate.decode(reply.monmap_bl);
+  } catch (const ceph::buffer::error& e) {
+    dout(1) << " ignoring invalid monmap from " << reply.get_source_inst()
+            << ": " << e.what() << dendl;
+    return ProbeResult::ignore;
+  }
+
+  const auto local_epoch = monmap->get_epoch();
+  if (has_ever_joined && candidate.epoch <= local_epoch) {
+    return ProbeResult::proceed;
+  }
+
+  const bool from_quorum = !reply.quorum.empty();
+  const bool pending_injection = injected_monmap_epoch == local_epoch;
+  if (candidate.epoch == local_epoch) {
+    // A former member may confirm an injection once. Only the quorum
+    // can correct a map learned from a peer or a sync backup.
+    if (!from_quorum && !pending_injection) {
+      return ProbeResult::proceed;
+    }
+  } else if (candidate.epoch < local_epoch) {
+    // An older reply may name a stale leader rank. Only a quorum that
+    // has caught up with our Paxos store can undo an injection.
+    const auto floor = std::max(paxos->get_version(), sync_last_committed_floor);
+    const bool can_undo = pending_injection && from_quorum &&
+                          reply.paxos_last_version >= floor;
+    if (!can_undo || !undo_monmap_injection(candidate)) {
+      return ProbeResult::ignore;
+    }
+  }
+
+  // An eligible reply confirms a local injection even if nothing changes.
+  injected_monmap_epoch.reset();
+  if (monmap->equivalent_for_bootstrap(candidate)) {
+    return ProbeResult::proceed;
+  }
+
+  dout(10) << " got newer/committed monmap epoch " << candidate.epoch
+           << ", mine was " << local_epoch << dendl;
+  dout(20) << " new monmap is " << candidate << dendl;
+  *monmap = std::move(candidate);
+
+  // removed_ranks describes only the transition from the previous epoch.
+  const bool incremental = has_ever_joined && monmap->epoch == local_epoch + 1;
+  notify_new_monmap(false, incremental);
+  if (!incremental) {
+    elector.notify_clear_peer_state();
+  }
+  return ProbeResult::bootstrap;
+}
+
 void Monitor::handle_probe_reply(MonOpRequestRef op)
 {
   auto m = op->get_req<MMonProbe>();
@@ -2179,33 +2295,14 @@ void Monitor::handle_probe_reply(MonOpRequestRef op)
     return;
   }
 
-  // newer map, or they've joined a quorum and we haven't?
-  bufferlist mybl;
-  monmap->encode(mybl, m->get_connection()->get_features());
-  // make sure it's actually different; the checks below err toward
-  // taking the other guy's map, which could cause us to loop.
-  if (!mybl.contents_equal(m->monmap_bl)) {
-    MonMap *newmap = new MonMap;
-    newmap->decode(m->monmap_bl);
-    if (m->has_ever_joined && (newmap->get_epoch() > monmap->get_epoch() ||
-			       !has_ever_joined)) {
-      dout(10) << " got newer/committed monmap epoch " << newmap->get_epoch()
-	       << ", mine was " << monmap->get_epoch() << dendl;
-      int epoch_diff = newmap->get_epoch() - monmap->get_epoch();
-      dout(20) << " new monmap is " << *newmap  << dendl;
-      delete newmap;
-      monmap->decode(m->monmap_bl);
-      dout(20) << "has_ever_joined: " << has_ever_joined << dendl;
-      if (epoch_diff == 1 && has_ever_joined) {
-        notify_new_monmap(false);
-      } else {
-        notify_new_monmap(false, false);
-        elector.notify_clear_peer_state();
-      }
-      bootstrap();
-      return;
-    }
-    delete newmap;
+  switch (update_monmap_from_probe(*m)) {
+  case ProbeResult::ignore:
+    return;
+  case ProbeResult::bootstrap:
+    bootstrap();
+    return;
+  case ProbeResult::proceed:
+    break;
   }
 
   // rename peer?
