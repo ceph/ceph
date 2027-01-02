@@ -1954,6 +1954,30 @@ bool OSDService::try_finish_pg_delete(PG *pg, unsigned old_pg_num)
   return osd->try_finish_pg_delete(pg, old_pg_num);
 }
 
+void OSDService::pg_removal_queued()
+{
+  std::lock_guard l(pg_removals_lock);
+  ++pg_removals;
+}
+
+void OSDService::pg_removal_released()
+{
+  std::lock_guard l(pg_removals_lock);
+  ceph_assert(pg_removals > 0);
+  if (--pg_removals == 0) {
+    pg_removals_cond.notify_all();
+  }
+}
+
+void OSDService::wait_for_pg_removals()
+{
+  std::unique_lock l(pg_removals_lock);
+  if (pg_removals) {
+    dout(10) << __func__ << " " << pg_removals << dendl;
+    pg_removals_cond.wait(l, [this] { return pg_removals == 0; });
+  }
+}
+
 // ---
 
 void OSDService::set_ready_to_merge_source(PG *pg, eversion_t version)
@@ -4820,6 +4844,22 @@ int OSD::shutdown()
     for (auto pg : pgs) {
       pg->shutdown();
     }
+    // merge sources that still wait for their target are not in a slot any
+    // more, and the target will not come for them
+    decltype(merge_waiters) waiters;
+    {
+      std::lock_guard l(merge_lock);
+      waiters.swap(merge_waiters);
+    }
+    for (auto& [epoch, targets] : waiters) {
+      for (auto& [target, sources] : targets) {
+	for (auto& [source, pg] : sources) {
+	  dout(10) << "dropping merge source " << source << " of " << target
+		   << dendl;
+	  pgs.push_back(pg);
+	}
+      }
+    }
     // pg->shutdown() waits until the PG's transactions are submitted,
     // not until they commit. The map that marks this OSD down starts a
     // new interval in each PG just now, and the on-commit callback of
@@ -4832,6 +4872,8 @@ int OSD::shutdown()
 	dout(10) << "waited for the last commits of " << pg->pg_id << dendl;
       }
     }
+    // likewise for the PGs that were removed just now
+    service.wait_for_pg_removals();
   }
 
   // drain op queue again (in case PGs requeued something)
