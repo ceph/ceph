@@ -35,6 +35,7 @@
 
 #include <gtest/gtest.h>
 
+#include <boost/asio/error.hpp>
 #include <boost/asio/io_context.hpp>
 
 #include "common/Cond.h"
@@ -297,6 +298,59 @@ protected:
     EXPECT_EQ(0, done.wait_for(0));
   }
 };
+
+TEST_F(TestSplitOpMapChange, CancelOnlyMatchingSubsystem)
+{
+  auto first = new_read_op(0, 1, 0);
+  first->subsystem = 8;
+  objecter->op_submit(first);
+
+  int cancellations = 0;
+  auto second = new_read_op(0, 1, 0);
+  second->subsystem = 9;
+  second->onfinish = Objecter::Op::OpComp([&](boost::system::error_code ec) {
+    EXPECT_EQ(boost::asio::error::operation_aborted, ec);
+    ++cancellations;
+  });
+  objecter->op_submit(second);
+  poll();
+  ASSERT_EQ(2u, cons[primary]->sent.size());
+
+  objecter->subsystem_cancel(9, boost::asio::error::operation_aborted);
+  poll();
+  EXPECT_EQ(ETIMEDOUT, done.wait_for(0));
+  reply(primary, cons[primary]->sent.front());
+  EXPECT_EQ(0, done.wait_for(0));
+  EXPECT_EQ(1, cancellations);
+}
+
+TEST_F(TestSplitOpMapChange, CancelHomelessSubsystemOp)
+{
+  advance_map([this](OSDMap::Incremental& inc) {
+    inc.new_pg_temp[pgid] = {};
+  });
+  auto op = new_read_op(0, 1, 0);
+  op->subsystem = 9;
+  objecter->op_submit(op);
+  ASSERT_TRUE(op->session->is_homeless());
+
+  objecter->subsystem_cancel(9, boost::asio::error::operation_aborted);
+  EXPECT_EQ(-ECANCELED, done.wait_for(0));
+}
+
+TEST_F(TestSplitOpMapChange, CancelSplitSubsystemOp)
+{
+  auto op = new_read_op(0, 2 * chunk_size, CEPH_OSD_FLAG_BALANCE_READS);
+  op->subsystem = 9;
+  objecter->op_submit(op);
+  ASSERT_TRUE(op->split_op_tids);
+
+  // The parent stays in the session until we run the posted completion.
+  objecter->subsystem_cancel(9, boost::asio::error::operation_aborted);
+  EXPECT_EQ(ETIMEDOUT, done.wait_for(0));
+  poll();
+  EXPECT_EQ(-ECANCELED, done.wait_for(0));
+}
 
 TEST_F(TestSplitOpMapChange, ECSplitReadRedrivesWhenMinSizeChanges)
 {
