@@ -789,6 +789,9 @@ public:
   OSDShardPGSlot *pg_slot = nullptr;
 protected:
   CephContext *cct;
+  md_config_cacher_t<Option::size_t> osd_pg_log_entry_warn_size{
+    cct->_conf, "osd_pg_log_entry_warn_size"};
+  std::optional<ceph::coarse_mono_time> last_large_log_entry_warn;
 
   // locking and reference counting.
   // I destroy myself when the reference count hits zero.

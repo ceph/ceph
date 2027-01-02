@@ -138,6 +138,7 @@ enum osd_counter_idx_t {
   l_osd_pg_info,
   l_osd_pg_fastinfo,
   l_osd_pg_biginfo,
+  l_osd_pg_log_large_entries,
 
   // scrubber related. Here, as the rest of the scrub counters
   // are labeled, and histograms do not fully support labels.
