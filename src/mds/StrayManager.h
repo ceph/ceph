@@ -56,7 +56,7 @@ public:
   void set_logger(PerfCounters *l) {logger = l;}
   void activate();
 
-  bool eval_stray(CDentry *dn);
+  bool eval_stray(CDentry *dn, const MutationImpl *mut = nullptr);
 
   /**
    * Drop the reintegration and migration requests sent to an mds that
@@ -201,8 +201,13 @@ protected:
    * non-stray dentry (one of what was previously a remote
    * dentry) by issuing a rename from the stray to the other
    * dentry.
+   *
+   * This is deferred while either dentry has lock contention.  mut is the
+   * request that is finishing and led us here, if any: the locks it still
+   * holds are dropped before the rename is handled, so they do not count.
    */
-  void reintegrate_stray(CDentry *dn, CDentry *rlink);
+  void reintegrate_stray(CDentry *dn, CDentry *rlink,
+			 const MutationImpl *mut = nullptr);
 
   /**
    * Evaluate a stray dentry for purging or reintegration.
@@ -217,9 +222,10 @@ protected:
    * @returns true if the dentry will be purged (caller should never
    *          take more refs after this happens), else false.
    */
-  bool _eval_stray(CDentry *dn);
+  bool _eval_stray(CDentry *dn, const MutationImpl *mut = nullptr);
 
-  void _eval_stray_remote(CDentry *stray_dn, CDentry *remote_dn);
+  void _eval_stray_remote(CDentry *stray_dn, CDentry *remote_dn,
+			  const MutationImpl *mut = nullptr);
 
   // Has passed through eval_stray and still has refs
   elist<CDentry*> delayed_eval_stray;

@@ -9154,7 +9154,7 @@ void Server::_unlink_local_finish(const MDRequestRef& mdr,
   if (straydn && !straydn->get_projected_linkage()->is_null()) {
     // Tip off the MDCache that this dentry is a stray that
     // might be elegible for purge.
-    mdcache->notify_stray(straydn);
+    mdcache->notify_stray(straydn, mdr.get());
   }
 
   // reply
@@ -10124,7 +10124,7 @@ void Server::_rename_finish(const MDRequestRef& mdr, CDentry *srcdn, CDentry *de
   // evaluate stray before dropping locks to avoid racing with
   // concurrent link/unlink requests that may modify nlink.
   if (straydn && !straydn->get_projected_linkage()->is_null()) {
-    mdcache->notify_stray(straydn);
+    mdcache->notify_stray(straydn, mdr.get());
   }
 
   // reply
